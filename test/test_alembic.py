@@ -1,4 +1,5 @@
 import os
+import tempfile
 import typing
 import unittest
 from unittest import mock
@@ -43,6 +44,12 @@ class TestAlembicOperations(unittest.TestCase):
         cls.alembic_cfg.set_main_option(
             "script_location", os.path.join(os.path.dirname(__file__), "./alembic")
         )
+        # Write the revisions the tests generate to a directory that lives
+        # only as long as this class's database, so a later run (against a
+        # fresh database) does not pick up revisions it never applied.
+        versions_dir = tempfile.TemporaryDirectory(prefix="rls-alembic-versions-")
+        cls.addClassCleanup(versions_dir.cleanup)
+        cls.alembic_cfg.set_main_option("version_locations", versions_dir.name)
 
         cls.admin_engine = sqlalchemy.create_engine(cls.engine_url)
         cls.connection = cls.admin_engine.connect()
