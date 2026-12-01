@@ -17,7 +17,7 @@ def _split_table_name(
 
 
 def create_policies_no_commit(
-    Base: type[orm.DeclarativeMeta] | type[orm.DeclarativeBase],
+    Base: type[orm.DeclarativeMeta | orm.DeclarativeBase],
     connection: engine.Connection,
 ):
     """Enable RLS and create policies for `Base.metadata.create_all()`.

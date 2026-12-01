@@ -156,7 +156,7 @@ class RlsSessionTransaction:
     def __init__(
         self,
         transaction: orm.SessionTransaction,
-        session: "RlsSession",
+        session: RlsSession,
     ) -> None:
         self._transaction = transaction
         self._session = session
@@ -187,12 +187,12 @@ class RlsSessionTransaction:
         self._transaction.prepare()
 
     @property
-    def session(self) -> "RlsSession":
+    def session(self) -> RlsSession:
         return self._session
 
     @property
     def is_active(self) -> bool:
-        return self._transaction.is_active  # type: ignore[return-value]
+        return self._transaction.is_active
 
     @property
     def parent(self) -> orm.SessionTransaction | None:
@@ -200,7 +200,7 @@ class RlsSessionTransaction:
 
     @property
     def nested(self) -> bool:
-        return self._transaction.nested  # type: ignore[return-value]
+        return self._transaction.nested
 
 
 class RlsAsyncSessionTransaction:
@@ -233,7 +233,7 @@ class RlsAsyncSessionTransaction:
     def __init__(
         self,
         transaction: sa_asyncio.AsyncSessionTransaction,
-        session: "AsyncRlsSession",
+        session: AsyncRlsSession,
     ) -> None:
         self._transaction = transaction
         self._session = session
@@ -252,7 +252,7 @@ class RlsAsyncSessionTransaction:
 
     def __await__(
         self,
-    ) -> abc.Generator[object, object, "RlsAsyncSessionTransaction"]:
+    ) -> abc.Generator[object, object, RlsAsyncSessionTransaction]:
         # AsyncSessionTransaction (unlike the sync SessionTransaction) supports
         # being awaited directly in addition to being used as an async context
         # manager.  This makes ``tx = await session.begin()`` possible.
@@ -282,16 +282,16 @@ class RlsAsyncSessionTransaction:
         await self._session.prepare()
 
     @property
-    def session(self) -> "AsyncRlsSession":
+    def session(self) -> AsyncRlsSession:
         return self._session
 
     @property
     def is_active(self) -> bool:
-        return self._transaction.is_active  # type: ignore[return-value]
+        return self._transaction.is_active
 
     @property
     def nested(self) -> bool:
-        return self._transaction.nested  # type: ignore[return-value]
+        return self._transaction.nested
 
     @property
     def sync_transaction(self) -> orm.SessionTransaction | None:
@@ -303,7 +303,7 @@ class RlsAsyncSessionTransaction:
 
 
 class BypassRLSContext:
-    def __init__(self, session: "RlsSession"):
+    def __init__(self, session: RlsSession):
         self.session = session
 
     def __enter__(self):
@@ -320,7 +320,7 @@ class BypassRLSContext:
 
 
 class AsyncBypassRLSContext:
-    def __init__(self, session: "AsyncRlsSession"):
+    def __init__(self, session: AsyncRlsSession):
         self.session = session
 
     async def __aenter__(self):
@@ -343,7 +343,7 @@ class RlsSession(_RlsSessionState, orm.Session):
         _RlsSessionState.__init__(self, context)
         orm.Session.__init__(self, *args, **kwargs)
 
-    def begin(self, nested: bool = False) -> "RlsSessionTransaction":  # type: ignore[override]
+    def begin(self, nested: bool = False) -> RlsSessionTransaction:  # type: ignore[override]
         return RlsSessionTransaction(super().begin(nested=nested), self)
 
     def connection(self, *args, **kwargs) -> sqlalchemy.Connection:

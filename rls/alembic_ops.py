@@ -6,6 +6,7 @@ from alembic import autogenerate
 from alembic import operations as alembic_operations
 from alembic.autogenerate import api as autogenerate_api
 from alembic.operations import ops as migrate_ops
+from alembic.util import DispatchPriority
 
 from . import policy
 
@@ -45,7 +46,7 @@ class EnableRlsOp(alembic_operations.MigrateOperation):
         op = EnableRlsOp(tablename, **kw)
         operations.invoke(op)
 
-    def reverse(self) -> "DisableRlsOp":
+    def reverse(self) -> DisableRlsOp:
         # only needed to support autogenerate
         return DisableRlsOp(self.tablename, schemaname=self.schemaname)
 
@@ -147,7 +148,7 @@ class CreateRowVisibleFunctionOp(_RowVisibleFunctionOp):
             CreateRowVisibleFunctionOp(table_name, column_name, key_type, **kw)
         )
 
-    def reverse(self) -> "CreateRowVisibleFunctionOp | DropRowVisibleFunctionOp":
+    def reverse(self) -> CreateRowVisibleFunctionOp | DropRowVisibleFunctionOp:
         # The previous version of a replaced function is not known, so the
         # function is left in place.
         if self.replaces:
@@ -573,7 +574,7 @@ def compare_table_level(
 
 def _drop_policy_op(
     tablename: str, schemaname: str | None, policy_db: policy.Policy
-) -> "DropPolicyOp":
+) -> DropPolicyOp:
     return DropPolicyOp(
         table_name=tablename,
         policy_type=policy_db.policy_type.value,
@@ -590,14 +591,8 @@ def _register_late_schema_comparator(
     fn: typing.Callable[..., typing.Any],
 ) -> typing.Callable[..., typing.Any]:
     """Register ``fn`` to run after Alembic has compared all tables."""
-    try:
-        from alembic.util import DispatchPriority
-    except ImportError:  # alembic < 1.18
-        # Functions run in registration order, and Alembic registers its
-        # own table comparison when it is imported.
-        return autogenerate.comparators.dispatch_for("schema")(fn)
-    # Alembic >= 1.18 adds its own comparators after the ones registered
-    # here, so this one must run with the last priority.
+    # Alembic adds its own comparators after the ones registered here, so
+    # this one must run with the last priority.
     return autogenerate.comparators.dispatch_for(
         "schema", priority=DispatchPriority.LAST
     )(fn)
@@ -854,7 +849,7 @@ class CreatePolicyOp(_PolicyOp):
         )
         operations.invoke(op)
 
-    def reverse(self) -> "DropPolicyOp":
+    def reverse(self) -> DropPolicyOp:
         return DropPolicyOp(**self._kwargs())
 
     def to_diff_tuple(self) -> tuple:
