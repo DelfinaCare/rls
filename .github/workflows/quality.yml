@@ -32,10 +32,14 @@ jobs:
       - name: Run Mypy
         run: mypy .
   unit-tests:
+    name: unit-tests (${{ matrix.python-version }}${{ matrix.postgres-version && format(', postgres {0}', matrix.postgres-version) || '' }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ["3.14", "3.14t", "3.15", "3.15t"]
+        # Listed as a matrix key so the includes below become separate jobs
+        # instead of being merged into the "3.15" job.
+        postgres-version: [""]
         include:
           - python-version: "3.15"
             postgres-version: "16"
