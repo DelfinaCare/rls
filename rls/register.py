@@ -43,7 +43,7 @@ def _check_context_fields(
 
 
 def validate_context(
-    Base: type[orm.DeclarativeMeta] | type[orm.DeclarativeBase],
+    Base: type[orm.DeclarativeMeta | orm.DeclarativeBase],
     context_model: type[pydantic.BaseModel],
 ) -> None:
     """Check that ``context_model`` has every field read by ``Base``'s policies.
@@ -101,9 +101,9 @@ def table_policies(
 
 
 def base_wrapper(
-    Base: type[orm.DeclarativeMeta] | type[orm.DeclarativeBase],
+    Base: type[orm.DeclarativeMeta | orm.DeclarativeBase],
     context_model: type[pydantic.BaseModel] | None = None,
-) -> type[orm.DeclarativeMeta] | type[orm.DeclarativeBase]:
+) -> type[orm.DeclarativeMeta | orm.DeclarativeBase]:
     """Register ``Base`` with the RLS alembic integration.
 
     Call this in your application setup so that Alembic autogenerate has policy

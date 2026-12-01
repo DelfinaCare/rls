@@ -258,7 +258,7 @@ class Sizes:
     articles: int
 
     @classmethod
-    def scaled(cls, scale: float, accounts: int) -> "Sizes":
+    def scaled(cls, scale: float, accounts: int) -> Sizes:
         def n(base: int) -> int:
             return max(1, int(base * scale))
 

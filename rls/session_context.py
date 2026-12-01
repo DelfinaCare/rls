@@ -44,9 +44,6 @@ RenderValues = abc.Callable[[pydantic.BaseModel | None], dict[str, str]]
 
 _ValueRenderer = abc.Callable[[object], str]
 
-# ``type X = ...`` aliases (Python 3.12+).
-_TYPE_ALIAS_TYPE: type | None = getattr(typing, "TypeAliasType", None)
-
 BYPASS_STATEMENT = sqlalchemy.select(
     sqlalchemy.func.set_config(
         sqlalchemy.literal("rls.bypass_rls"),
@@ -96,8 +93,8 @@ def _annotation_types(annotation: object) -> list[object]:
     only strips a top-level ``Annotated`` from ``FieldInfo.annotation``, so
     e.g. ``Optional[PositiveInt]`` still contains one.
     """
-    if _TYPE_ALIAS_TYPE is not None and isinstance(annotation, _TYPE_ALIAS_TYPE):
-        return _annotation_types(annotation.__value__)  # type: ignore[attr-defined]
+    if isinstance(annotation, typing.TypeAliasType):
+        return _annotation_types(annotation.__value__)
     if isinstance(annotation, typing.NewType):
         return _annotation_types(annotation.__supertype__)
     origin = typing.get_origin(annotation)

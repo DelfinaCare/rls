@@ -166,9 +166,8 @@ class OptionalContextTests(unittest.TestCase):
                 )
                 self.assertEqual(_params(Context(value=None)), {"value_value": ""})
 
-    @unittest.skipUnless(hasattr(typing, "TypeAliasType"), "requires Python 3.12+")
     def test_type_alias(self):
-        MaybeId = typing.TypeAliasType("MaybeId", int | None)  # type: ignore[attr-defined]
+        type MaybeId = int | None
         Context = self._model(MaybeId)
         self.assertEqual(_params(Context(value=None)), {"value_value": ""})
         self.assertEqual(_params(Context(value=7)), {"value_value": "7"})

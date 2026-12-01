@@ -1643,7 +1643,7 @@ class RelationshipPolicyEndToEndTests(unittest.TestCase):
         with self._session(1) as sess:
             for model in (Article, Shelf):
                 deleted = sess.execute(
-                    sqlalchemy.delete(model).where(model.id.in_([2, 4]))  # type: ignore[attr-defined]
+                    sqlalchemy.delete(model).where(model.id.in_([2, 4]))
                 )
                 self.assertEqual(deleted.rowcount, 0)  # type: ignore[attr-defined]
             sess.rollback()

@@ -206,7 +206,7 @@ class RowVisibleFunction:
         return f"DROP FUNCTION IF EXISTS {self.signature}"
 
     @classmethod
-    def from_body(cls, body: str) -> "RowVisibleFunction | None":
+    def from_body(cls, body: str) -> RowVisibleFunction | None:
         """Read the function described by the marker in a function body."""
         for line in body.splitlines():
             if line.startswith(ROW_VISIBLE_FUNCTION_MARKER):
@@ -218,7 +218,7 @@ class RowVisibleFunction:
                         key_type=marker["type"],
                         schemaname=marker["schema"],
                     )
-                except (ValueError, KeyError, TypeError):
+                except ValueError, KeyError, TypeError:
                     return None
         return None
 
@@ -409,7 +409,7 @@ class Policy(pydantic.BaseModel):
         policy_type: PolicyType = PolicyType.permissive,
         check_expr: typing.Callable[..., elements.ColumnElement] | None = None,
         roles: abc.Sequence[str] | None = None,
-    ) -> "Policy":
+    ) -> Policy:
         """Build a policy from a SQLAlchemy expression.
 
         ``check_expr`` is an optional ``WITH CHECK`` expression for ``UPDATE``
@@ -464,7 +464,7 @@ class Policy(pydantic.BaseModel):
         policy_type: PolicyType = PolicyType.permissive,
         roles: abc.Sequence[str] | None = None,
         link_policies: bool = False,
-    ) -> "RelationshipPolicy":
+    ) -> RelationshipPolicy:
         """Declare a policy derived from one of the model's relationships.
 
         ``relationship`` is the name of a ``sqlalchemy.orm.relationship``
@@ -559,7 +559,7 @@ class Policy(pydantic.BaseModel):
 
 def check_unique_policy_names(
     table_name: str,
-    policies: abc.Iterable["Policy | ExternalPolicy | RelationshipPolicy"],
+    policies: abc.Iterable[Policy | ExternalPolicy | RelationshipPolicy],
 ) -> None:
     """Raise ``ValueError`` if two policies on a table share a name.
 
@@ -1057,7 +1057,7 @@ def _check_no_recursion(
 
 def resolved_policies(
     metadata: sqlalchemy.MetaData,
-) -> dict[str, list["Policy | ExternalPolicy"]]:
+) -> dict[str, list[Policy | ExternalPolicy]]:
     """Return the policies registered on ``metadata``, keyed by table name.
 
     Policies declared with ``Policy.from_relationship`` are resolved first,
