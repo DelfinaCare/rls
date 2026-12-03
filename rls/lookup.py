@@ -1,0 +1,458 @@
+"""Session lookups: cross-table policy subqueries scoped to the session.
+
+A policy such as "staff can see the rows of their practices' patients" reads
+other tables, and Postgres applies those tables' own policies inside the
+policy's subquery, recursively.  Every statement on the table then plans that
+whole tree, which can take far longer than running the statement.
+
+A ``SessionLookup`` declares such a subquery once, as the set of keys the
+session identity (its context values) gives access to, and lets the policy
+test membership with ``lookup.contains(column)``.  Its ``strategy`` decides
+how that is written:
+
+``Strategy.inline``
+    A correlated ``EXISTS`` in the policy itself, as a hand-written policy
+    would be.  No helper object.
+``Strategy.function``
+    ``column IN (SELECT <function>())``: the set is computed by a
+    ``STABLE`` SQL function, planned separately from the statement and run
+    once per statement.  Cheap to plan; it materializes the whole set.
+``Strategy.view``
+    ``EXISTS (SELECT 1 FROM <view> WHERE <view>.lookup_key = column)``: a
+    ``security_barrier`` view the planner inlines, so the lookup remains an
+    index probe per row.  The view reads the tables with its owner's
+    privileges, so it only avoids the nested policies if its owner is not
+    subject to them.
+
+See the README ("Session lookups") for when to use which.
+"""
+
+import contextvars
+import dataclasses
+import enum
+import hashlib
+import json
+import re
+import typing
+from collections import abc
+
+import sqlalchemy
+from sqlalchemy import sql
+from sqlalchemy.sql import elements
+from sqlalchemy.sql import selectable
+from sqlalchemy.sql import util as sql_util
+
+from rls import policy
+
+LOOKUP_MARKER = "rls_session_lookup "
+_HELPER_PREFIX = "rls_lookup_"
+_HASH_LENGTH = 8
+_NAME_PATTERN = re.compile(r"[a-z_][a-z0-9_]*")
+# The name of the view's single column.  It never meets a column of the
+# policy's table: the policy compares it with a table-qualified column.
+VIEW_KEY_COLUMN = "lookup_key"
+
+# The lookups used while a policy expression is being built, see ``collect``.
+_COLLECTED: contextvars.ContextVar[list[SessionLookup] | None] = contextvars.ContextVar(
+    "rls_collected_lookups", default=None
+)
+
+
+class Strategy(str, enum.Enum):
+    inline = "INLINE"
+    function = "FUNCTION"
+    view = "VIEW"
+
+
+class HelperKind(str, enum.Enum):
+    function = "FUNCTION"
+    view = "VIEW"
+
+
+def _quote_schema(schema: str) -> str:
+    return policy._IDENTIFIER_PREPARER.quote_schema(schema)
+
+
+def _sql_string(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+@dataclasses.dataclass(frozen=True)
+class HelperDDL:
+    """The statements that create and drop a lookup's helper object.
+
+    ``create`` does not include the ``COMMENT`` that marks the object as
+    managed by this package; ``statements`` does.  The comment stores
+    ``create`` and ``drop``, so a helper found in the database can be dropped
+    and recreated (e.g. by a migration's downgrade) without its declaration.
+    """
+
+    kind: HelperKind
+    name: str
+    schema: str | None
+    create: tuple[str, ...]
+    drop: str
+
+    @property
+    def qualified_name(self) -> str:
+        quoted = policy.quote_identifier(self.name)
+        if self.schema is None:
+            return quoted
+        return f"{_quote_schema(self.schema)}.{quoted}"
+
+    @property
+    def comment_target(self) -> str:
+        if self.kind is HelperKind.function:
+            return f"FUNCTION {self.qualified_name}()"
+        return f"VIEW {self.qualified_name}"
+
+    @property
+    def comment(self) -> str:
+        return LOOKUP_MARKER + json.dumps(
+            {
+                "kind": self.kind.value,
+                "name": self.name,
+                "schema": self.schema,
+                "create": list(self.create),
+                "drop": self.drop,
+            },
+            sort_keys=True,
+        )
+
+    @property
+    def statements(self) -> tuple[str, ...]:
+        comment = f"COMMENT ON {self.comment_target} IS {_sql_string(self.comment)}"
+        return (self.create[0], comment, *self.create[1:])
+
+    @classmethod
+    def from_comment(cls, comment: str | None) -> HelperDDL | None:
+        """Read the helper described by a comment written by ``comment``."""
+        if comment is None or not comment.startswith(LOOKUP_MARKER):
+            return None
+        try:
+            data = json.loads(comment[len(LOOKUP_MARKER) :])
+            return cls(
+                kind=HelperKind(data["kind"]),
+                name=data["name"],
+                schema=data["schema"],
+                create=tuple(data["create"]),
+                drop=data["drop"],
+            )
+        except ValueError, KeyError, TypeError:
+            return None
+
+
+@dataclasses.dataclass(frozen=True)
+class SessionLookup:
+    """A set of keys that the session's context values give access to.
+
+    Build it with ``SessionLookup.from_sqla`` and use it in a policy
+    expression with ``contains``.
+    """
+
+    name: str
+    strategy: Strategy
+    query_sql: str
+    key_type: str
+    comparator_names: tuple[str, ...]
+    security_definer: bool = False
+    owner: str | None = None
+    grant_to: tuple[str, ...] = ("PUBLIC",)
+    schema: str | None = None
+    # The query (its key labeled VIEW_KEY_COLUMN), to build the EXISTS of the
+    # inline strategy.
+    # Excluded from comparisons: ``==`` on SQL expressions builds SQL.
+    query: selectable.Select = dataclasses.field(
+        compare=False, repr=False, kw_only=True
+    )
+
+    @classmethod
+    def from_sqla(
+        cls,
+        name: str,
+        query: abc.Callable[..., selectable.Select],
+        condition_args: abc.Sequence[policy.ConditionArg],
+        strategy: Strategy | str = Strategy.function,
+        *,
+        security_definer: bool = False,
+        owner: str | None = None,
+        grant_to: abc.Sequence[str] = ("PUBLIC",),
+        schema: str | None = None,
+    ) -> SessionLookup:
+        """Declare a session lookup.
+
+        ``query`` receives the context values of ``condition_args`` (in
+        order) and returns a ``SELECT`` of exactly one column: the keys the
+        session can access, e.g. the ids of the patients of the current
+        provider's practices.  It must filter on the context values, and
+        should return only what the policies of the tables it reads would
+        let the session see (see the README).  A lookup returns no keys
+        while any of its context values is unset.
+
+        ``name`` is a lowercase identifier.  The helper object is named
+        ``rls_lookup_<name>_<hash>``, where the hash covers its whole
+        definition, so changing the lookup renames it and the policies that
+        use it.
+
+        ``security_definer`` (function strategy only) runs the function with
+        its owner's privileges.  ``owner`` (function and view strategies)
+        makes the given role the helper's owner; the role running the DDL
+        must be a member of it.  ``grant_to`` lists the roles that may
+        execute the function or select from the view: every role that
+        queries a table whose policies use the lookup needs it.  ``schema``
+        is the schema of the helper; by default it is created in, and its
+        tables resolved from, the connection's ``search_path``, like the
+        policies.
+        """
+        strategy = Strategy(strategy)
+        if not _NAME_PATTERN.fullmatch(name):
+            raise ValueError(
+                f"Session lookup name {name!r} must be a lowercase identifier "
+                "(letters, digits and underscores)"
+            )
+        if not condition_args:
+            raise ValueError(
+                f"Session lookup {name!r} has no condition_args: a session "
+                "lookup must be scoped to the session's context values"
+            )
+        if isinstance(grant_to, str):
+            raise TypeError("grant_to must be a sequence of role names, not a string")
+        if not grant_to:
+            raise ValueError(
+                "grant_to must not be empty: every role that queries a table "
+                "whose policies use the lookup needs access to it"
+            )
+        if security_definer and strategy is not Strategy.function:
+            raise ValueError("security_definer is only supported by Strategy.function")
+        if owner is not None and strategy is Strategy.inline:
+            raise ValueError("owner is not supported by Strategy.inline")
+        values = [
+            policy._wrap_rls_value_setting(arg.comparator_name, arg.type)
+            for arg in condition_args
+        ]
+        select = query(*values)
+        if not isinstance(select, selectable.Select):
+            raise TypeError(
+                f"The query of session lookup {name!r} must return a "
+                f"sqlalchemy Select, not {type(select).__name__}"
+            )
+        if len(select.selected_columns) != 1:
+            raise ValueError(
+                f"The query of session lookup {name!r} must select exactly one "
+                f"column (the key), not {len(select.selected_columns)}"
+            )
+        key = select.selected_columns[0]
+        key_type = key.type
+        if isinstance(key_type, sqlalchemy.types.NullType):
+            raise TypeError(
+                f"The key column of session lookup {name!r} has no type; "
+                "select a typed column or cast it"
+            )
+        # The lookup matches nothing while a context value is unset.  The
+        # check has no column references, so Postgres evaluates it once,
+        # before the rest of the query (a "One-Time Filter"), and skips the
+        # query when it fails.  This also keeps index scans from seeing the
+        # NULL (e.g. GIN rejects some array searches containing NULLs).
+        select = select.where(*(value.is_not(None) for value in values))
+        select = select.with_only_columns(
+            key.label(VIEW_KEY_COLUMN), maintain_column_froms=True
+        )
+        query_sql = str(
+            select.compile(
+                dialect=policy._POSTGRES_DIALECT,
+                compile_kwargs={"literal_binds": True},
+            )
+        )
+        comparator_names = tuple(
+            dict.fromkeys(arg.comparator_name for arg in condition_args)
+        )
+        return cls(
+            name=name,
+            strategy=strategy,
+            query_sql=query_sql,
+            key_type=key_type.compile(dialect=policy._POSTGRES_DIALECT),
+            comparator_names=comparator_names,
+            security_definer=security_definer,
+            owner=owner,
+            grant_to=tuple(grant_to),
+            schema=schema,
+            query=select,
+        )
+
+    @property
+    def helper_name(self) -> str | None:
+        """The name of the helper object, or None for ``Strategy.inline``."""
+        if self.strategy is Strategy.inline:
+            return None
+        definition = json.dumps(
+            [
+                self.strategy.value,
+                self.query_sql,
+                self.key_type,
+                self.security_definer,
+                self.owner,
+                sorted(self.grant_to),
+                self.schema,
+            ]
+        )
+        digest = hashlib.sha256(definition.encode()).hexdigest()[:_HASH_LENGTH]
+        keep = policy._MAX_IDENTIFIER_BYTES - _HASH_LENGTH - 1
+        base = f"{_HELPER_PREFIX}{self.name}".encode()[:keep].decode(errors="ignore")
+        return f"{base}_{digest}"
+
+    @property
+    def ddl(self) -> HelperDDL | None:
+        """The statements that create and drop the helper object."""
+        name = self.helper_name
+        if name is None:
+            return None
+        kind = (
+            HelperKind.function
+            if self.strategy is Strategy.function
+            else HelperKind.view
+        )
+        skeleton = HelperDDL(kind, name, self.schema, ("",), "")
+        target = skeleton.comment_target
+        roles = ", ".join(policy.render_role(role) for role in self.grant_to)
+        if kind is HelperKind.function:
+            # A SQL-standard body (BEGIN ATOMIC) is parsed when the function
+            # is created, so its tables and functions are resolved then, as
+            # in views and policies, and not on the caller's search_path.
+            # The search_path is pinned all the same.
+            security = " SECURITY DEFINER" if self.security_definer else ""
+            create = [
+                (
+                    f"CREATE FUNCTION {skeleton.qualified_name}() "
+                    f"RETURNS SETOF {self.key_type} LANGUAGE sql STABLE "
+                    f"PARALLEL SAFE{security} SET search_path = pg_catalog, pg_temp\n"
+                    f"BEGIN ATOMIC\n{self.query_sql};\nEND"
+                ),
+                f"REVOKE ALL ON {target} FROM PUBLIC",
+                f"GRANT EXECUTE ON {target} TO {roles}",
+            ]
+            drop = f"DROP FUNCTION IF EXISTS {skeleton.qualified_name}()"
+        else:
+            create = [
+                (
+                    f"CREATE VIEW {skeleton.qualified_name} "
+                    f"({policy.quote_identifier(VIEW_KEY_COLUMN)}) "
+                    f"WITH (security_barrier) AS\n{self.query_sql}"
+                ),
+                f"GRANT SELECT ON {skeleton.qualified_name} TO {roles}",
+            ]
+            drop = f"DROP VIEW IF EXISTS {skeleton.qualified_name}"
+        if self.owner is not None:
+            create.append(f"ALTER {target} OWNER TO {policy.render_role(self.owner)}")
+        return HelperDDL(kind, name, self.schema, tuple(create), drop)
+
+    def contains(self, column: elements.ColumnElement) -> elements.ColumnElement:
+        """Whether ``column`` (of the policy's table) is one of the keys.
+
+        ``column`` must be bound to the table the policy is on, so that it is
+        rendered qualified with the table's name, e.g.
+        ``sqlalchemy.table("notes", sqlalchemy.column("account_id")).c.account_id``
+        or ``Note.__table__.c.account_id``.  The policy is compiled before it
+        is attached to a table, so an unbound column would not be correlated
+        with the policy's row.
+        """
+        table = getattr(column, "table", None)
+        column_name = getattr(column, "name", None)
+        if not isinstance(table, sqlalchemy.TableClause) or column_name is None:
+            raise ValueError(
+                f"Session lookup {self.name!r}: contains() needs a column bound "
+                "to the policy's table, e.g. sqlalchemy.table('notes', "
+                "sqlalchemy.column('account_id')).c.account_id"
+            )
+        collected = _COLLECTED.get()
+        if collected is not None:
+            collected.append(self)
+        outer = sql.literal_column(
+            f"{policy.quote_table(table.name, table.schema)}."
+            f"{policy.quote_identifier(column_name)}",
+            type_=column.type,
+        )
+        match self.strategy:
+            case Strategy.inline:
+                key = self.query.selected_columns[0]
+                key = getattr(key, "element", key)
+                read = {
+                    (t.schema, t.name)
+                    for t in sql_util.find_tables(self.query, include_joins=False)
+                    if isinstance(t, sqlalchemy.TableClause)
+                }
+                if (
+                    isinstance(key, sqlalchemy.ColumnClause)
+                    and isinstance(key.table, sqlalchemy.TableClause)
+                    and (table.schema, table.name) not in read
+                ):
+                    # The correlated EXISTS a policy would be written with.
+                    return (
+                        self.query.with_only_columns(
+                            sql.literal_column("1"), maintain_column_froms=True
+                        )
+                        .where(key == outer)
+                        .exists()
+                    )
+                # Otherwise a derived table, which costs more to plan: the
+                # policy's column cannot resolve to a table the query reads,
+                # and a set-returning key (e.g. unnest()) stays out of WHERE.
+                derived = self.query.subquery(f"{_HELPER_PREFIX}{self.name}")
+                return (
+                    sqlalchemy.select(sql.literal_column("1"))
+                    .select_from(derived)
+                    .where(derived.c[VIEW_KEY_COLUMN] == outer)
+                    .exists()
+                )
+            case Strategy.function:
+                ddl = typing.cast(HelperDDL, self.ddl)
+                return outer.in_(
+                    sqlalchemy.select(
+                        sql.literal_column(f"{ddl.qualified_name}()", type_=column.type)
+                    )
+                )
+            case Strategy.view:
+                ddl = typing.cast(HelperDDL, self.ddl)
+                view = sqlalchemy.table(
+                    ddl.name,
+                    sqlalchemy.column(VIEW_KEY_COLUMN, column.type),
+                    schema=ddl.schema,
+                )
+                return (
+                    sqlalchemy.select(sql.literal_column("1"))
+                    .select_from(view)
+                    .where(view.c[VIEW_KEY_COLUMN] == outer)
+                    .exists()
+                )
+        raise AssertionError(self.strategy)
+
+
+class collect:
+    """Context manager recording the lookups ``contains`` is called on.
+
+    ``Policy.from_sqla`` uses it to store the lookups a policy uses, so that
+    their helpers are created with the policy.
+    """
+
+    def __enter__(self) -> list[SessionLookup]:
+        self._found: list[SessionLookup] = []
+        self._token = _COLLECTED.set(self._found)
+        return self._found
+
+    def __exit__(self, *exc: object) -> None:
+        _COLLECTED.reset(self._token)
+
+
+def session_lookups(metadata: sqlalchemy.MetaData) -> list[SessionLookup]:
+    """The lookups with a helper object used by the policies of ``metadata``."""
+    found: dict[str, SessionLookup] = {}
+    for policies in policy.resolved_policies(metadata).values():
+        for p in policies:
+            for used in getattr(p, "lookups", ()):
+                ddl = used.ddl
+                if ddl is not None:
+                    found.setdefault(ddl.qualified_name, used)
+    return list(found.values())
+
+
+def helper_ddls(metadata: sqlalchemy.MetaData) -> list[HelperDDL]:
+    return [typing.cast(HelperDDL, used.ddl) for used in session_lookups(metadata)]

@@ -396,7 +396,12 @@ class Policy(pydantic.BaseModel):
 
     ``comparator_names`` are the context fields the policy reads, used to
     validate the context model (see ``rls.register``).
+
+    ``lookups`` are the ``rls.lookup.SessionLookup`` objects the expressions
+    use, whose helper objects are created with the policy.
     """
+
+    model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
 
     cmd: Command = Command.all
     expr: str
@@ -405,6 +410,8 @@ class Policy(pydantic.BaseModel):
     check_expr: str | None = None
     roles: tuple[str, ...] | None = None
     comparator_names: tuple[str, ...] = ()
+    # rls.lookup.SessionLookup, which imports this module.
+    lookups: tuple[typing.Any, ...] = ()
 
     @pydantic.model_validator(mode="after")
     def _check_policy(self) -> typing.Self:
@@ -443,14 +450,18 @@ class Policy(pydantic.BaseModel):
         policy expressions when storing them, so alembic autogenerate detects
         changes by comparing policy names rather than expressions.
         """
+        from rls import lookup
+
         if isinstance(roles, str):
             raise TypeError("roles must be a sequence of role names, not a string")
-        compiled_expr = compile_sqla_expr(expr, condition_args, allow_bypass_rls)
-        compiled_check_expr = (
-            compile_sqla_expr(check_expr, condition_args, allow_bypass_rls)
-            if check_expr is not None
-            else None
-        )
+        with lookup.collect() as used:
+            compiled_expr = compile_sqla_expr(expr, condition_args, allow_bypass_rls)
+            compiled_check_expr = (
+                compile_sqla_expr(check_expr, condition_args, allow_bypass_rls)
+                if check_expr is not None
+                else None
+            )
+        lookups = tuple(dict.fromkeys(used))
         roles_tuple = tuple(roles) if roles is not None else None
         if name is None:
             name_parts: list[str] = [policy_type.value]
@@ -472,7 +483,15 @@ class Policy(pydantic.BaseModel):
             policy_type=policy_type,
             check_expr=compiled_check_expr,
             roles=roles_tuple,
-            comparator_names=tuple(arg.comparator_name for arg in condition_args),
+            comparator_names=tuple(
+                dict.fromkeys(
+                    [
+                        *(arg.comparator_name for arg in condition_args),
+                        *(name for used in lookups for name in used.comparator_names),
+                    ]
+                )
+            ),
+            lookups=lookups,
         )
 
     @classmethod

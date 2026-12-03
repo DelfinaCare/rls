@@ -2,6 +2,7 @@ import sqlalchemy
 from sqlalchemy import engine
 from sqlalchemy import orm
 
+from rls import lookup as lookup_module
 from rls import policy as policy_module
 
 
@@ -37,6 +38,8 @@ def create_policies_no_commit(
     # Policies may call these helper functions, so they are created first.
     for function in policy_module.row_visible_functions(Base.metadata):
         connection.execute(sqlalchemy.text(function.create_sql.replace(":", "\\:")))
+    for ddl in lookup_module.helper_ddls(Base.metadata):
+        create_lookup_helper(connection, ddl)
     for table, rls_settings in all_policies.items():
         if not rls_settings:
             continue
@@ -74,3 +77,27 @@ def create_policies_no_commit(
             connection.execute(
                 policy.render_policy(table_name=tablename, schemaname=schemaname)
             )
+
+
+def create_lookup_helper(
+    connection: engine.Connection, ddl: lookup_module.HelperDDL
+) -> None:
+    """Create a session lookup's helper object unless it already exists.
+
+    Its name covers its whole definition, so an existing object of that name
+    is already up to date.  Helpers that are no longer used are not dropped.
+    """
+    exists_sql = (
+        "SELECT to_regprocedure(:name) IS NOT NULL"
+        if ddl.kind is lookup_module.HelperKind.function
+        else "SELECT to_regclass(:name) IS NOT NULL"
+    )
+    name = (
+        f"{ddl.qualified_name}()"
+        if ddl.kind is lookup_module.HelperKind.function
+        else ddl.qualified_name
+    )
+    if connection.execute(sqlalchemy.text(exists_sql), {"name": name}).scalar_one():
+        return
+    for statement in ddl.statements:
+        connection.execute(sqlalchemy.text(statement.replace(":", "\\:")))
