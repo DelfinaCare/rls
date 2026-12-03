@@ -87,17 +87,23 @@ def create_lookup_helper(
     Its name covers its whole definition, so an existing object of that name
     is already up to date.  Helpers that are no longer used are not dropped.
     """
-    exists_sql = (
-        "SELECT to_regprocedure(:name) IS NOT NULL"
+    # A helper without a schema is created in the current schema; one of
+    # the same name elsewhere on the search_path reads other tables.
+    catalog, namespace, extra = (
+        ("pg_proc", "pronamespace", "proname = :name AND pronargs = 0")
         if ddl.kind is lookup_module.HelperKind.function
-        else "SELECT to_regclass(:name) IS NOT NULL"
+        else ("pg_class", "relnamespace", "relname = :name AND relkind = 'v'")
     )
-    name = (
-        f"{ddl.qualified_name}()"
-        if ddl.kind is lookup_module.HelperKind.function
-        else ddl.qualified_name
-    )
-    if connection.execute(sqlalchemy.text(exists_sql), {"name": name}).scalar_one():
+    schema = "current_schema()" if ddl.schema is None else ":schema"
+    exists = connection.execute(
+        sqlalchemy.text(
+            f"SELECT EXISTS (SELECT 1 FROM {catalog} o "
+            f"JOIN pg_namespace n ON n.oid = o.{namespace} "
+            f"WHERE n.nspname = {schema} AND {extra})"
+        ),
+        {"name": ddl.name, "schema": ddl.schema},
+    ).scalar_one()
+    if exists:
         return
     for statement in ddl.statements:
         connection.execute(sqlalchemy.text(statement.replace(":", "\\:")))

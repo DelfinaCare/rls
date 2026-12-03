@@ -120,6 +120,29 @@ class HelperDDL:
         comment = f"COMMENT ON {self.comment_target} IS {_sql_string(self.comment)}"
         return (self.create[0], comment, *self.create[1:])
 
+    def in_schema(self, schema: str) -> HelperDDL:
+        """The same helper, qualified with the schema it was found in.
+
+        A helper declared without a schema is created in, and named in its
+        statements by, the connection's current schema; replaying them from
+        another search_path would target another schema.
+        """
+        if self.schema is not None:
+            return self
+        unqualified = policy.quote_identifier(self.name)
+        qualified = HelperDDL(self.kind, self.name, schema, ("",), "").qualified_name
+
+        def qualify(statement: str) -> str:
+            return statement.replace(unqualified, qualified)
+
+        return HelperDDL(
+            self.kind,
+            self.name,
+            schema,
+            tuple(qualify(statement) for statement in self.create),
+            qualify(self.drop),
+        )
+
     @classmethod
     def from_comment(cls, comment: str | None) -> HelperDDL | None:
         """Read the helper described by a comment written by ``comment``."""
@@ -249,10 +272,22 @@ class SessionLookup:
         # before the rest of the query (a "One-Time Filter"), and skips the
         # query when it fails.  This also keeps index scans from seeing the
         # NULL (e.g. GIN rejects some array searches containing NULLs).
-        select = select.where(*(value.is_not(None) for value in values))
+        guards = [value.is_not(None) for value in values]
+        plain = (
+            isinstance(key, sqlalchemy.ColumnClause)
+            and isinstance(key.table, sqlalchemy.TableClause)
+            and _is_plain(select)
+        )
+        select = select.where(*guards)
         select = select.with_only_columns(
             key.label(VIEW_KEY_COLUMN), maintain_column_froms=True
         )
+        if not plain:
+            # The query may aggregate (an aggregate without GROUP BY returns
+            # a row even when WHERE removes every input row), so its result
+            # is checked too.
+            inner = select.subquery("rls_lookup_query")
+            select = sqlalchemy.select(inner.c[VIEW_KEY_COLUMN]).where(*guards)
         query_sql = str(
             select.compile(
                 dialect=policy._POSTGRES_DIALECT,
@@ -415,10 +450,19 @@ class SessionLookup:
                 )
             case Strategy.function:
                 ddl = typing.cast(HelperDDL, self.ddl)
-                return outer.in_(
-                    sqlalchemy.select(
-                        sql.literal_column(f"{ddl.qualified_name}()", type_=column_type)
-                    )
+                # IN is NULL rather than false when the set or the column
+                # holds NULLs; EXISTS (the other strategies) is false.  The
+                # same answer keeps a negated lookup equivalent.
+                return sql.func.coalesce(
+                    outer.in_(
+                        sqlalchemy.select(
+                            sql.literal_column(
+                                f"{ddl.qualified_name}()", type_=column_type
+                            )
+                        )
+                    ),
+                    sql.false(),
+                    type_=sqlalchemy.Boolean,
                 )
             case Strategy.view:
                 ddl = typing.cast(HelperDDL, self.ddl)

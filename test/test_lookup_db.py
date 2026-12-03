@@ -285,10 +285,146 @@ class GrantTests(unittest.TestCase):
                 connection.execute(sa.text(f"ALTER DEFAULT PRIVILEGES {revoke}"))
 
 
+class PolicyShapeTests(unittest.TestCase):
+    """Lookups whose queries or uses differ from the scenario's."""
+
+    postgresql: testing.postgresql.Postgresql
+    engine: sa.Engine
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.postgresql, cls.engine = _start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.engine.dispose()
+        cls.postgresql.stop()
+
+    def _count(
+        self,
+        table: str,
+        expr: typing.Callable[[], sa.ColumnElement],
+        sessions: dict[str, dict[str, str]],
+    ) -> dict[str, int]:
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+        register.table_policies(
+            sa.Table(table, Base.metadata, sa.Column("id", sa.Integer)),
+            [
+                policy.Policy.from_sqla(
+                    expr=expr, condition_args=[], cmd=policy.Command.select
+                )
+            ],
+        )
+        with self.engine.begin() as connection:
+            scenario.drop_policies(connection)
+            create_policies.create_policies_no_commit(Base, connection)
+        counts = {}
+        for name, settings in sessions.items():
+            with self.engine.connect() as connection, connection.begin():
+                scenario.set_session(connection, settings)
+                counts[name] = connection.execute(
+                    sa.text(f"SELECT count(*) FROM {table}")
+                ).scalar_one()
+        return counts
+
+    def test_an_aggregate_lookup_has_no_keys_while_unset(self) -> None:
+        sessions = {"unset": {}, "patient": {"account_id": str(scenario.PATIENT)}}
+        for strategy in lookup.Strategy:
+            with self.subTest(strategy):
+                used = lookup.SessionLookup.from_sqla(
+                    "aggregate",
+                    lambda a: sa.select(
+                        sa.func.coalesce(sa.func.max(scenario.T_ACCOUNT.c.id), 1)
+                    ).where(scenario.T_ACCOUNT.c.id == a),
+                    [scenario.ACCOUNT_ID],
+                    strategy,
+                )
+                counts = self._count(
+                    "note", _membership(used, scenario.T_NOTE.c.account_id), sessions
+                )
+                self.assertEqual(counts, {"unset": 0, "patient": 3})
+
+    def test_negated_lookups_agree_with_null_keys(self) -> None:
+        """A patient without a guide has the key NULL; NOT contains() must
+        allow every provider whatever the strategy."""
+        with self.engine.connect() as connection:
+            unguided = connection.execute(
+                sa.text("SELECT min(id) FROM account WHERE guide_id IS NULL")
+            ).scalar_one()
+        sessions = {
+            "unguided": {"account_id": str(unguided)},
+            "guided": {"account_id": str(scenario.PATIENT)},
+            "unset": {},
+        }
+        results = {}
+        for strategy in lookup.Strategy:
+            used = lookup.SessionLookup.from_sqla(
+                "guides",
+                lambda a: sa.select(scenario.T_ACCOUNT.c.guide_id).where(
+                    scenario.T_ACCOUNT.c.id == a
+                ),
+                [scenario.ACCOUNT_ID],
+                strategy,
+            )
+            results[strategy] = self._count(
+                "provider",
+                _negated(used, scenario.T_PROVIDER.c.id),
+                sessions,
+            )
+        providers = SIZES.providers
+        self.assertEqual(
+            results[lookup.Strategy.inline],
+            {"unguided": providers, "guided": providers - 1, "unset": providers},
+        )
+        self.assertEqual(
+            results[lookup.Strategy.function], results[lookup.Strategy.inline]
+        )
+        self.assertEqual(results[lookup.Strategy.view], results[lookup.Strategy.inline])
+
+    def test_helpers_are_created_in_the_current_schema(self) -> None:
+        """A helper of the same name elsewhere on the search_path (which
+        reads that schema's tables) does not stand in for it."""
+        used = lookup.SessionLookup.from_sqla(
+            "tenant",
+            lambda p: sa.select(scenario.T_PROVIDER_PRACTICE.c.practice_id).where(
+                scenario.T_PROVIDER_PRACTICE.c.provider_id == p
+            ),
+            [scenario.PROVIDER_ID],
+        )
+        ddl = typing.cast(lookup.HelperDDL, used.ddl)
+        with self.engine.begin() as connection:
+            create_policies.create_lookup_helper(connection, ddl)
+            connection.execute(sa.text("CREATE SCHEMA tenant"))
+            connection.execute(sa.text("SET LOCAL search_path TO tenant, public"))
+            create_policies.create_lookup_helper(connection, ddl)
+            schemas = (
+                connection.execute(
+                    sa.text(
+                        "SELECT n.nspname FROM pg_proc p "
+                        "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                        "WHERE p.proname = :name ORDER BY 1"
+                    ),
+                    {"name": ddl.name},
+                )
+                .scalars()
+                .all()
+            )
+        self.assertEqual(schemas, ["public", "tenant"])
+
+
 def _membership(
     used: lookup.SessionLookup, column: sa.ColumnElement
 ) -> typing.Callable[[], sa.ColumnElement]:
     return lambda: used.contains(column)
+
+
+def _negated(
+    used: lookup.SessionLookup, column: sa.ColumnElement
+) -> typing.Callable[[], sa.ColumnElement]:
+    return lambda: sa.not_(used.contains(column))
 
 
 def _flat_ops(ops: alembic_ops_module.UpgradeOps) -> list[typing.Any]:
@@ -378,7 +514,7 @@ class AlembicTests(unittest.TestCase):
                     policy.Policy.from_sqla(
                         expr=_membership(staff_practices, column)
                         if uses_lookup
-                        else (lambda: sa.false()),
+                        else sa.false,
                         condition_args=[],
                         cmd=policy.Command.select,
                     )

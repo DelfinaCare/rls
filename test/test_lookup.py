@@ -95,6 +95,24 @@ class RenderTests(unittest.TestCase):
                 sql_text = str(used.contains(column).compile())
                 self.assertIn(f") AS {alias} \nWHERE {alias}.lookup_key = ", sql_text)
 
+    def test_queries_that_may_aggregate_check_their_result(self) -> None:
+        """An aggregate without GROUP BY returns a row even when the unset
+        check removes every input row, so such queries check the result
+        too; plain queries are left as they are."""
+        aggregate = lookup.SessionLookup.from_sqla(
+            "aggregate",
+            lambda p: sa.select(
+                sa.func.coalesce(sa.func.max(members.c.account_id), 1)
+            ).where(members.c.team_id == p),
+            [PROVIDER_ID],
+        )
+        self.assertIn(
+            "FROM (SELECT coalesce(max(members.account_id), 1)", aggregate.query_sql
+        )
+        self.assertIn(") AS rls_lookup_query", aggregate.query_sql)
+        self.assertEqual(aggregate.query_sql.count(f"{SETTING} IS NOT NULL"), 2)
+        self.assertNotIn("rls_lookup_query", _lookup().query_sql)
+
     def test_inline_keeps_limits_groups_and_distinct_outside(self) -> None:
         """A condition pushed into a query with LIMIT, OFFSET, GROUP BY,
         HAVING or DISTINCT could select other keys, so those queries are
@@ -139,7 +157,7 @@ class RenderTests(unittest.TestCase):
         used = _lookup()
         self.assertTrue(
             _policy(used).expr.endswith(
-                f"OR (notes.account_id IN (SELECT {used.helper_name}()))"
+                f"OR coalesce(notes.account_id IN (SELECT {used.helper_name}()), false)"
             )
         )
 
@@ -248,11 +266,16 @@ class PolicyIntegrationTests(unittest.TestCase):
         register.base_wrapper(Base, Context)
         used = _lookup()
         with self.assertRaisesRegex(ValueError, "provider_id"):
-
-            class Note(Base):
-                __tablename__ = "notes"
-                id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
-                __rls_policies__: typing.ClassVar = [_policy(used)]
+            # Mapping the class registers its policies, which raises.
+            type(
+                "Note",
+                (Base,),
+                {
+                    "__tablename__": "notes",
+                    "id": orm.mapped_column(sa.Integer, primary_key=True),
+                    "__rls_policies__": [_policy(used)],
+                },
+            )
 
     def test_session_lookups_lists_helpers_once(self) -> None:
         class Base(orm.DeclarativeBase):
@@ -281,6 +304,10 @@ class PolicyIntegrationTests(unittest.TestCase):
             id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
             __rls_policies__: typing.ClassVar = [_policy(function)]
 
+        # Mapping the classes registered their policies.
+        self.assertEqual(
+            {Note.__tablename__, Other.__tablename__}, set(Base.metadata.tables)
+        )
         self.assertEqual(
             sorted(u.helper_name or "" for u in lookup.session_lookups(Base.metadata)),
             sorted([function.helper_name or "", view.helper_name or ""]),
@@ -363,6 +390,17 @@ class DDLTests(unittest.TestCase):
             self.assertEqual(lookup.HelperDDL.from_comment(ddl.comment), ddl)
         for comment in (None, "", "other", f"{lookup.LOOKUP_MARKER}{{", "rls_lookup"):
             self.assertIsNone(lookup.HelperDDL.from_comment(comment))
+
+    def test_reflected_helpers_are_bound_to_their_schema(self) -> None:
+        for strategy in (lookup.Strategy.function, lookup.Strategy.view):
+            ddl = typing.cast(lookup.HelperDDL, _lookup(strategy).ddl)
+            bound = ddl.in_schema("Tenant")
+            self.assertEqual(bound.schema, "Tenant")
+            self.assertIn(f'"Tenant".{ddl.name}', bound.create[0])
+            self.assertTrue(all(f'"Tenant".{ddl.name}' in st for st in bound.create))
+            self.assertIn(f'"Tenant".{ddl.name}', bound.drop)
+            qualified = typing.cast(lookup.HelperDDL, _lookup(strategy, schema="s").ddl)
+            self.assertIs(qualified.in_schema("other"), qualified)
 
     def test_the_comment_is_quoted(self) -> None:
         ddl = typing.cast(lookup.HelperDDL, _lookup().ddl)

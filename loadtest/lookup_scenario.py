@@ -351,7 +351,7 @@ def build(variant: str) -> type[orm.DeclarativeBase]:
         __tablename__ = "practice"
         id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
         __rls_policies__: typing.ClassVar = [
-            _p("everyone", lambda: sa.true(), [], policy.Command.select)
+            _p("everyone", sa.true, [], policy.Command.select)
         ]
 
     class Provider(Base):
@@ -709,6 +709,8 @@ def visibility(
                 )
                 allowed.append(account)
             except sa.exc.DBAPIError:
+                # The policies reject the row: the session may not insert
+                # for this account, which is what is being recorded.
                 pass
             savepoint.rollback()
         result["note.insert"] = tuple(allowed)

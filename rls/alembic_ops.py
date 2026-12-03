@@ -931,6 +931,7 @@ def _session_lookup_ops(
         ddl = lookup.HelperDDL.from_comment(row.comment)
         if ddl is None:
             continue
+        ddl = ddl.in_schema(row.nspname)
         key = (row.nspname, ddl.name)
         present.add(key)
         if key in wanted:

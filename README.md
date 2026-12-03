@@ -342,7 +342,7 @@ The `strategy` decides how the lookup is written:
 | `Strategy` | Policy | Helper object |
 |---|---|---|
 | `inline` | `EXISTS (SELECT 1 FROM <query> ... = notes.account_id)` | none: what you would write by hand |
-| `function` | `notes.account_id IN (SELECT rls_lookup_<name>_<hash>())` | `STABLE` SQL function returning the set |
+| `function` | `coalesce(notes.account_id IN (SELECT rls_lookup_<name>_<hash>()), false)` | `STABLE` SQL function returning the set |
 | `view` | `EXISTS (SELECT 1 FROM rls_lookup_<name>_<hash> WHERE lookup_key = notes.account_id)` | `security_barrier` view of the set |
 
 - **`function`** computes the set once per statement, in a function planned on its own, so the statement's plan holds one subplan instead of the lookup's tree. Planning drops to a fraction of a millisecond. The set is materialized, so its cost grows with its size: it suits sets that are small per session (a linked account's one patient, a patient's guide, a provider's few practices) and loses badly on large ones (a provider who sees 100k patients paid 0.2–1 s on every point lookup in the load test). By default it is `SECURITY INVOKER`: the tables it reads apply their policies inside it, exactly as in the inline subquery. That nested tree is planned when the function runs, once per statement, and cheaply, since it is no longer multiplied by the statement's other policies. `security_definer=True` reads the tables with the function owner's privileges instead (see below).
@@ -375,7 +375,8 @@ A view, or a `SECURITY DEFINER` function, whose owner bypasses RLS on the tables
 
 **Details.**
 
-- A lookup returns no keys while any of its context values is unset (`NULL`). The check has no column references, so Postgres evaluates it once, before the query ("One-Time Filter"), skips the query when it fails, and index scans never see the `NULL` (some, like GIN array searches, would reject it).
+- A lookup returns no keys while any of its context values is unset (`NULL`). The check has no column references, so Postgres evaluates it once, before the query ("One-Time Filter"), skips the query when it fails, and index scans never see the `NULL` (some, like GIN array searches, would reject it). A query whose key is not a plain column, or that has `GROUP BY`, `DISTINCT`, `LIMIT`..., may aggregate (an aggregate returns a row even from no input rows), so its result is checked too.
+- All strategies answer `false`, never `NULL`, for a key that is not in the set (`IN` alone would be `NULL` when the set or the column holds `NULL`s), so a negated lookup (`not_(lookup.contains(...))`) also allows the same rows whatever the strategy.
 - The helper is named `rls_lookup_<name>_<hash>`, where the hash covers its whole definition (query, strategy, owner, grants, schema). Changing a lookup creates a new helper and renames the policies that use it, and autogenerate drops the old one; nothing is altered in place. Pass `schema=` to create it in a schema other than the connection's `current_schema()`.
 - Helpers need PostgreSQL 14 or later (`BEGIN ATOMIC`). Functions are `PARALLEL SAFE`.
 - Postgres ORs a table's permissive policies together in an order of its own (reverse alphabetical by name, in our observation, but not documented). The `bypass_rls` check comes first within each generated policy, but a cheap policy does not stop an expensive one placed before it from running, so do not rely on the order to keep a policy's subquery from running.
