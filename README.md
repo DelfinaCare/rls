@@ -176,6 +176,13 @@ The first argument is the name of the relationship attribute. There are two kind
 - Relationship policies must not read each other's tables in a cycle (e.g. `Book` following `author` while `Author` follows `books`), and a self-referential relationship cannot be followed. Postgres rejects both as infinite recursion, so they raise a `ValueError`. The cycle check does not take `roles` into account.
 - A relationship to a single table inheritance subclass raises a `ValueError`: SQLAlchemy limits it to that subclass with a criterion that is not part of the join condition, so the policy would also match rows of the other classes sharing the table.
 
+> **Warning: a policy without `condition_arg` costs more the longer its chain is.** Postgres evaluates the related table's policy inside the `EXISTS`, and that table's related table's policy inside that, for every level up to a table whose policy does not follow a relationship. In the [load test](loadtest/README.md#number-of-policies):
+>
+> - **Planning and start-up roughly double with every level.** Postgres plans each `EXISTS` twice (as an index probe and as a hash) and each of those plans contains the next level. Planning a primary key lookup takes about 0.1 ms two levels from the owning table, 0.4 ms at four, 2 ms at six and 7 ms at eight, for every statement that reads the table. Prepared statements skip the planning after a few executions, but not the start-up.
+> - **Scans pay for every level.** Counting the rows at the end of a three-table chain is 6–8x slower than with a policy that compares a column of the table itself.
+>
+> One or two levels are cheap, and convenient. From about four, give tables in the middle of the chain a policy that does not consult another table: `from_relationship(..., condition_arg=...)` on a foreign key that points directly at the row the context value identifies (below), or a `Policy.from_sqla` on a column of the table itself. Either ends the chain there for every table that follows it. Unlike the chained policy, such a policy trusts the column it compares, so the column has to be kept correct (e.g. by a composite foreign key that includes it).
+
 **With `condition_arg`**, a row is accessible when it is related to the row whose primary key equals that context value, without consulting the related table's policies:
 
 ```python
@@ -213,7 +220,7 @@ This adds these policies to `book_tags`:
 
 They take the relationship's `allow_bypass_rls` and `roles`, and they are added to any policies declared with `register.table_policies`.
 
-Checking that the session can see the book needs a helper function. An association-table policy that reads `books` directly is rejected by Postgres with `infinite recursion detected in policy`: the books' policy reads `book_tags`, and Postgres refuses such cycles when it rewrites the query, even though nothing would recurse when it runs. `rls_visible_books_id_<hash>(key)` is a plain `SECURITY INVOKER` PL/pgSQL function, generated for the books table in its schema, that runs `SELECT EXISTS (SELECT 1 FROM public.books WHERE public.books.id = key)` as the session, so the books' own policies decide. Its body is planned separately, which avoids the cycle check, and its query is fixed, so Postgres caches its plan (a batch of 500 links costs about 7 ms more than no check in the [load test](loadtest/README.md)). Each table on the near side of such a relationship gets one function, named `rls_visible_<table>_<key column>_<hash>` (lowercase, at most 63 bytes; the hash keeps different table and column pairs apart). The table is always schema-qualified, so a temporary table cannot shadow it: for a table without a schema, the function is created in, and reads the table from, the `current_schema()` of the connection that creates it, just as policies resolve table names when they are created. Alembic autogenerate creates or updates the functions (`create_rls_row_visible_function(...)`) before the policies that use them and drops the ones no longer used, and `create_policies_no_commit` creates them too. The function is only called when links are written, not when rows are read.
+Checking that the session can see the book needs a helper function. An association-table policy that reads `books` directly is rejected by Postgres with `infinite recursion detected in policy`: the books' policy reads `book_tags`, and Postgres refuses such cycles when it rewrites the query, even though nothing would recurse when it runs. `rls_visible_books_id_<hash>(key)` is a plain `SECURITY INVOKER` PL/pgSQL function, generated for the books table in its schema, that runs `SELECT EXISTS (SELECT 1 FROM public.books WHERE public.books.id = key)` as the session, so the books' own policies decide. Its body is planned separately, which avoids the cycle check, and its query is fixed, so Postgres caches its plan (a link costs about 35 µs more than no check in a batch, and 0.5–0.8 ms on its own, in the [load test](loadtest/README.md)). Each table on the near side of such a relationship gets one function, named `rls_visible_<table>_<key column>_<hash>` (lowercase, at most 63 bytes; the hash keeps different table and column pairs apart). The table is always schema-qualified, so a temporary table cannot shadow it: for a table without a schema, the function is created in, and reads the table from, the `current_schema()` of the connection that creates it, just as policies resolve table names when they are created. Alembic autogenerate creates or updates the functions (`create_rls_row_visible_function(...)`) before the policies that use them and drops the ones no longer used, and `create_policies_no_commit` creates them too. The function is only called when links are written, not when rows are read.
 
 Things to keep in mind with generated link policies:
 
@@ -347,6 +354,22 @@ lambda x: column("owner_id") == x
 ```
 
 This restricts rows to those whose `owner_id` matches the value of `account_id` supplied in the session context.
+
+The policy is rendered as:
+
+```sql
+(SELECT CAST(nullif(current_setting('rls.bypass_rls', true), '') AS BOOLEAN))
+OR owner_id = (SELECT CAST(nullif(current_setting('rls.account_id', true), '') AS INTEGER))
+```
+
+Two details of this keep policies cheap as their number grows (see the [load test](loadtest/README.md#number-of-policies)):
+
+- Each setting is read in a scalar subquery, which Postgres evaluates once per statement. A bare `current_setting(...)` is evaluated again for every row the policy is checked on.
+- The `bypass_rls` check comes first. Postgres stops at the first true argument of an `OR`, so a `bypass_rls()` session does not evaluate the rest of the policy, including any subquery in it (such as the `EXISTS` of a [relationship policy](#policyfrom_relationship)).
+
+Array settings are additionally cast (`CAST((SELECT ...) AS INTEGER[])`), so that `column == any_(x)` compares with the array's elements.
+
+**Upgrading**: versions before this rendered `<expression> OR <bypass_rls>` with bare `current_setting` calls. Because a policy's name contains a hash of its expression, the first Alembic autogenerate after upgrading drops and recreates every generated policy under a new name. The policies allow the same rows; apply the migration in one transaction (Alembic's default on Postgres) so that no table is left without policies in between.
 
 #### Alembic
 

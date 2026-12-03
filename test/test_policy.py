@@ -2,6 +2,7 @@ import unittest
 
 import sqlalchemy
 from sqlalchemy import sql
+from sqlalchemy.dialects import postgresql
 
 from rls import policy
 
@@ -68,6 +69,48 @@ class TestCompileSqlaExpr(unittest.TestCase):
         )
         self.assertIsInstance(result, str)
         self.assertIn("id", result)
+
+    def test_bypass_is_checked_first_and_settings_are_read_once(self):
+        # Postgres stops at the first true argument of an OR, so a session
+        # with bypass_rls does not evaluate the expression.  Each setting is
+        # a scalar subquery, which is evaluated once per statement rather
+        # than once per row.
+        result = policy.compile_sqla_expr(
+            expr=lambda x: sql.column("id") == x,
+            condition_args=[
+                policy.ConditionArg(
+                    comparator_name="account_id", type=sqlalchemy.Integer
+                ),
+            ],
+        )
+        self.assertEqual(
+            result,
+            "(SELECT CAST(nullif(current_setting('rls.bypass_rls', true), '')"
+            " AS BOOLEAN))"
+            " OR id = (SELECT CAST(nullif(current_setting('rls.account_id', true), '')"
+            " AS INTEGER))",
+        )
+
+    def test_array_setting_stays_an_array_in_any(self):
+        # ``x = ANY ((SELECT ...))`` would compare x with the subquery's
+        # rows (the arrays themselves), so array settings are cast.
+        for array_type in (
+            sqlalchemy.ARRAY(sqlalchemy.Integer),
+            postgresql.ARRAY(sqlalchemy.Integer),
+        ):
+            with self.subTest(array_type):
+                result = policy.compile_sqla_expr(
+                    expr=lambda x: sql.column("id") == sqlalchemy.any_(x),
+                    condition_args=[
+                        policy.ConditionArg(comparator_name="ids", type=array_type),
+                    ],
+                    allow_bypass_rls=False,
+                )
+                self.assertEqual(
+                    result,
+                    "id = ANY (CAST((SELECT CAST(nullif(current_setting('rls.ids', "
+                    "true), '') AS INTEGER[])) AS INTEGER[]))",
+                )
 
     def test_no_condition_args(self):
         result = policy.compile_sqla_expr(
@@ -177,8 +220,8 @@ class TestCompileSqlaExpr(unittest.TestCase):
                 )
                 self.assertEqual(
                     result,
-                    "value = CAST(nullif(current_setting('rls.value', true), '')"
-                    f" AS {cast})",
+                    "value = (SELECT CAST(nullif(current_setting('rls.value', true), '')"
+                    f" AS {cast}))",
                 )
 
 
@@ -454,7 +497,7 @@ class TestPolicyCheckExprAndRoles(unittest.TestCase):
     def test_check_expr_is_compiled_with_condition_args(self):
         p = _from_sqla(check_expr=lambda x: sql.column("owner_id") == x)
         assert p.check_expr is not None
-        self.assertIn("owner_id = CAST(", p.check_expr)
+        self.assertIn("owner_id = (SELECT CAST(", p.check_expr)
         self.assertIn("rls.account_id", p.check_expr)
         self.assertIn("rls.bypass_rls", p.check_expr)
 

@@ -267,10 +267,28 @@ def _wrap_rls_value_setting(
     value_name: str,
     value_type: type[sql.sqltypes.TypeEngine] | sql.sqltypes.TypeEngine,
 ) -> elements.ColumnElement:
-    return sql.func.nullif(
+    """The context value ``value_name``, read from its session setting.
+
+    It is wrapped in a scalar subquery, which Postgres evaluates once per
+    statement (as an InitPlan).  ``current_setting`` is only ``STABLE``, so
+    a bare call is evaluated again for every row a policy is checked on.
+    """
+    value = sql.func.nullif(
         sql.func.current_setting(f"{_CONDITION_ARGS_PREFIX}.{value_name}", True),
         "",
     ).cast(value_type)
+    compiled = value.compile(
+        dialect=_POSTGRES_DIALECT, compile_kwargs={"literal_binds": True}
+    )
+    subquery = f"(SELECT {compiled})"
+    if isinstance(value.type, sqlalchemy.ARRAY):
+        # ``x = ANY ((SELECT ...))`` compares x with the rows of a subquery,
+        # however many parentheses surround it.  A cast makes it an
+        # expression, so that ANY and ALL see the array; casting to the type
+        # the subquery already has costs nothing.
+        type_name = value.type.compile(dialect=_POSTGRES_DIALECT)
+        subquery = f"CAST({subquery} AS {type_name})"
+    return sql.literal_column(subquery, type_=value.type)
 
 
 def compile_sqla_expr(
@@ -300,9 +318,13 @@ def compile_sqla_expr(
         raise TypeError("Expression does not evaluate to a Boolean value")
 
     if allow_bypass_rls:
+        # The bypass check comes first: Postgres evaluates the arguments of
+        # an OR in order and stops at the first that is true, so a session
+        # with bypass_rls does not evaluate the rest of the policy (nor the
+        # subqueries in it) for any row.
         clause_element = sql.or_(
+            _wrap_rls_value_setting(BYPASS_RLS_SETTING, sqlalchemy.Boolean),
             clause_element,
-            _wrap_rls_value_setting(BYPASS_RLS_SETTING, sqlalchemy.Boolean) == True,
         )
 
     # Compile for PostgreSQL: the generic dialect renders some types with

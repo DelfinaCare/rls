@@ -20,10 +20,11 @@ from rls import session
 
 _ACCOUNT_ID = policy.ConditionArg(comparator_name="account_id", type=sqlalchemy.Integer)
 _ACCOUNT_SETTING = (
-    "CAST(nullif(current_setting('rls.account_id', true), '') AS INTEGER)"
+    "(SELECT CAST(nullif(current_setting('rls.account_id', true), '') AS INTEGER))"
 )
+# The bypass check comes first, so that a bypass_rls session skips the rest.
 _BYPASS = (
-    " OR CAST(nullif(current_setting('rls.bypass_rls', true), '') AS BOOLEAN) = true"
+    "(SELECT CAST(nullif(current_setting('rls.bypass_rls', true), '') AS BOOLEAN)) OR "
 )
 
 _Policies = list[policy.Policy | policy.ExternalPolicy | policy.RelationshipPolicy]
@@ -133,8 +134,8 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
         self.assertEqual(
             _exprs(Base, "books"),
             [
-                "(EXISTS (SELECT 1 FROM authors "
-                "WHERE authors.id = books.author_id))" + _BYPASS
+                _BYPASS + "(EXISTS (SELECT 1 FROM authors "
+                "WHERE authors.id = books.author_id))"
             ],
         )
 
@@ -144,7 +145,7 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
         )
         self.assertEqual(
             _exprs(Base, "books"),
-            [f"books.author_id = {_ACCOUNT_SETTING}" + _BYPASS],
+            [_BYPASS + f"books.author_id = {_ACCOUNT_SETTING}"],
         )
 
     def test_many_to_many_follows_related_rows(self) -> None:
@@ -152,9 +153,9 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
         self.assertEqual(
             _exprs(Base, "books"),
             [
-                "(EXISTS (SELECT 1 FROM book_tags "
+                _BYPASS + "(EXISTS (SELECT 1 FROM book_tags "
                 "JOIN tags ON tags.id = book_tags.tag_id "
-                "WHERE books.id = book_tags.book_id))" + _BYPASS
+                "WHERE books.id = book_tags.book_id))"
             ],
         )
 
@@ -165,9 +166,9 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
         self.assertEqual(
             _exprs(Base, "books"),
             [
-                "(EXISTS (SELECT 1 FROM book_tags "
+                _BYPASS + "(EXISTS (SELECT 1 FROM book_tags "
                 "WHERE books.id = book_tags.book_id "
-                f"AND book_tags.tag_id = {_ACCOUNT_SETTING}))" + _BYPASS
+                f"AND book_tags.tag_id = {_ACCOUNT_SETTING}))"
             ],
         )
 
@@ -179,8 +180,8 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
         self.assertEqual(
             _exprs(Base, "authors"),
             [
-                "(EXISTS (SELECT 1 FROM books "
-                "WHERE authors.id = books.author_id))" + _BYPASS
+                _BYPASS + "(EXISTS (SELECT 1 FROM books "
+                "WHERE authors.id = books.author_id))"
             ],
         )
 
@@ -208,9 +209,9 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
         self.assertEqual(
             _exprs(Base, "lib.books"),
             [
-                "(EXISTS (SELECT 1 FROM lib.authors "
-                "WHERE lib.authors.id = lib.books.author_id))" + _BYPASS,
-                f"lib.books.author_id = {_ACCOUNT_SETTING}" + _BYPASS,
+                _BYPASS + "(EXISTS (SELECT 1 FROM lib.authors "
+                "WHERE lib.authors.id = lib.books.author_id))",
+                _BYPASS + f"lib.books.author_id = {_ACCOUNT_SETTING}",
             ],
         )
 
@@ -905,10 +906,10 @@ class TestLinkPolicies(unittest.TestCase):
         self.assertEqual(
             [(p.cmd, " ".join(p.expr.split())) for p in resolved],
             [
-                (policy.Command.select, _TAG_VISIBLE + _BYPASS),
-                (policy.Command.insert, _BOTH_VISIBLE + _BYPASS),
-                (policy.Command.update, _BOTH_VISIBLE + _BYPASS),
-                (policy.Command.delete, _BOTH_VISIBLE + _BYPASS),
+                (policy.Command.select, _BYPASS + _TAG_VISIBLE),
+                (policy.Command.insert, _BYPASS + _BOTH_VISIBLE),
+                (policy.Command.update, _BYPASS + _BOTH_VISIBLE),
+                (policy.Command.delete, _BYPASS + _BOTH_VISIBLE),
             ],
         )
         self.assertTrue(
