@@ -453,6 +453,9 @@ def _only_tables(
 def _first_queries(engine: sqlalchemy.Engine, tables: list[str]) -> tuple[float, float]:
     """Total ms a new connection spends on its first query of each table,
     and on the second."""
+    # Close the pooled connections so that this one is a new backend, with
+    # cold relation and policy caches.
+    engine.dispose()
     with engine.connect() as connection:
         _execute(connection, "SELECT 1")
         passes = []
