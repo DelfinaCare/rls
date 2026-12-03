@@ -239,6 +239,57 @@ class GrantTests(unittest.TestCase):
             ):
                 self._note_count(strategy, ["lookup_other"])
 
+    def test_default_privileges_do_not_reach_the_helper(self) -> None:
+        """Default privileges would give a new helper to other roles; only
+        grant_to may use it."""
+        grants = [
+            "GRANT SELECT ON TABLES TO lookup_other",
+            "GRANT SELECT ON TABLES TO PUBLIC",
+            "GRANT EXECUTE ON FUNCTIONS TO lookup_other",
+        ]
+        with self.engine.begin() as connection:
+            for grant in grants:
+                connection.execute(sa.text(f"ALTER DEFAULT PRIVILEGES {grant}"))
+        self.addCleanup(self._revoke_defaults, grants)
+        for strategy, check in (
+            (
+                lookup.Strategy.function,
+                "has_function_privilege(:role, p.oid, 'EXECUTE')",
+            ),
+            (lookup.Strategy.view, "has_table_privilege(:role, c.oid, 'SELECT')"),
+        ):
+            with self.subTest(strategy=strategy):
+                self.assertGreater(self._note_count(strategy, [scenario.APP_ROLE]), 0)
+                if strategy is lookup.Strategy.function:
+                    helper = "FROM pg_proc p WHERE p.proname LIKE 'rls_lookup_grant%'"
+                else:
+                    helper = "FROM pg_class c WHERE c.relname LIKE 'rls_lookup_grant%'"
+                with self.engine.connect() as connection:
+                    for role, allowed in (
+                        (scenario.APP_ROLE, True),
+                        ("lookup_other", False),
+                        (scenario.LOOKUP_RLS_OWNER, False),
+                    ):
+                        self.assertEqual(
+                            connection.execute(
+                                sa.text(f"SELECT {check} {helper}"), {"role": role}
+                            ).scalar_one(),
+                            allowed,
+                            role,
+                        )
+
+    def _revoke_defaults(self, grants: list[str]) -> None:
+        with self.engine.begin() as connection:
+            for grant in grants:
+                revoke = grant.replace("GRANT", "REVOKE", 1).replace(" TO ", " FROM ")
+                connection.execute(sa.text(f"ALTER DEFAULT PRIVILEGES {revoke}"))
+
+
+def _membership(
+    used: lookup.SessionLookup, column: sa.ColumnElement
+) -> typing.Callable[[], sa.ColumnElement]:
+    return lambda: used.contains(column)
+
 
 def _flat_ops(ops: alembic_ops_module.UpgradeOps) -> list[typing.Any]:
     flat: list[typing.Any] = []
@@ -279,6 +330,108 @@ class AlembicTests(unittest.TestCase):
             )
             for op in ops:
                 operations.invoke(op)
+
+    def _lk_ops(self, base: type[orm.DeclarativeBase]) -> list[typing.Any]:
+        """Autogenerate for the lk_* tables only."""
+        with self.engine.connect() as connection:
+            context = migration.MigrationContext.configure(
+                connection,
+                opts={
+                    "target_metadata": base.metadata,
+                    "include_name": lambda name, type_, parent: (
+                        type_ != "table" or name.startswith("lk_note")
+                    ),
+                },
+            )
+            script = autogenerate.produce_migrations(context, base.metadata)
+        assert script.upgrade_ops is not None
+        return _flat_ops(script.upgrade_ops)
+
+    def _lk_base(self, tables: dict[str, bool]) -> type[orm.DeclarativeBase]:
+        """Tables lk_<name>, whose policy uses a function lookup in the
+        helpers schema if the value is True."""
+        staff_practices = lookup.SessionLookup.from_sqla(
+            "lk_practices",
+            lambda provider: sa.select(
+                scenario.T_PROVIDER_PRACTICE.c.practice_id
+            ).where(scenario.T_PROVIDER_PRACTICE.c.provider_id == provider),
+            [scenario.PROVIDER_ID],
+            lookup.Strategy.function,
+            schema="helpers",
+        )
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+        for name, uses_lookup in tables.items():
+            table = sa.Table(
+                name,
+                Base.metadata,
+                sa.Column("id", sa.Integer, primary_key=True),
+                sa.Column("practice_id", sa.Integer),
+            )
+            column = sa.table(name, sa.column("practice_id", sa.Integer)).c.practice_id
+            register.table_policies(
+                table,
+                [
+                    policy.Policy.from_sqla(
+                        expr=_membership(staff_practices, column)
+                        if uses_lookup
+                        else (lambda: sa.false()),
+                        condition_args=[],
+                        cmd=policy.Command.select,
+                    )
+                ],
+            )
+        return Base
+
+    def _helpers_schema(self) -> list[str]:
+        with self.engine.connect() as connection:
+            return list(
+                connection.execute(
+                    sa.text(
+                        "SELECT proname FROM pg_proc "
+                        "WHERE pronamespace = 'helpers'::regnamespace"
+                    )
+                ).scalars()
+            )
+
+    def test_unused_helpers_are_found_and_dropped_with_their_policies(self) -> None:
+        with self.engine.begin() as connection:
+            connection.execute(sa.text("CREATE SCHEMA IF NOT EXISTS helpers"))
+        first = self._lk_base({"lk_note_a": True, "lk_note_b": False})
+        with self.engine.begin() as connection:
+            first.metadata.create_all(connection)
+        self._run(self._lk_ops(first))
+        self.assertEqual(len(self._helpers_schema()), 1)
+
+        # lk_note_a goes, with its policy: the helper, in a schema nothing
+        # in the metadata uses any more, goes once the policy is dropped.
+        ops = self._lk_ops(self._lk_base({"lk_note_b": False}))
+        names = [type(op).__name__ for op in ops]
+        self.assertEqual(names, ["DropPolicyOp", "DropSessionLookupOp", "DropTableOp"])
+        self._run(ops)
+        self.assertEqual(self._helpers_schema(), [])
+
+    def test_helpers_still_used_by_other_policies_are_kept(self) -> None:
+        with self.engine.begin() as connection:
+            connection.execute(sa.text("CREATE SCHEMA IF NOT EXISTS helpers"))
+            # A table this migration does not manage (see _lk_ops).
+            self._lk_base({"lk_other": True}).metadata.create_all(connection)
+            create_policies.create_policies_no_commit(
+                self._lk_base({"lk_other": True}), connection
+            )
+        first = self._lk_base({"lk_note_c": True})
+        with self.engine.begin() as connection:
+            first.metadata.create_all(connection)
+        self._run(self._lk_ops(first))
+
+        ops = self._lk_ops(self._lk_base({"lk_note_c": False}))
+        self.assertIn("DropPolicyOp", [type(op).__name__ for op in ops])
+        self.assertNotIn("DropSessionLookupOp", [type(op).__name__ for op in ops])
+        self._run(ops)
+        self.assertEqual(len(self._helpers_schema()), 1)
 
     def test_round_trip(self) -> None:
         with self.engine.begin() as connection:

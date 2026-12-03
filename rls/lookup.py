@@ -27,7 +27,6 @@ how that is written:
 See the README ("Session lookups") for when to use which.
 """
 
-import contextvars
 import dataclasses
 import enum
 import hashlib
@@ -38,9 +37,11 @@ from collections import abc
 
 import sqlalchemy
 from sqlalchemy import sql
+from sqlalchemy.ext import compiler as sa_compiler
 from sqlalchemy.sql import elements
 from sqlalchemy.sql import selectable
 from sqlalchemy.sql import util as sql_util
+from sqlalchemy.sql import visitors
 
 from rls import policy
 
@@ -51,11 +52,6 @@ _NAME_PATTERN = re.compile(r"[a-z_][a-z0-9_]*")
 # The name of the view's single column.  It never meets a column of the
 # policy's table: the policy compares it with a table-qualified column.
 VIEW_KEY_COLUMN = "lookup_key"
-
-# The lookups used while a policy expression is being built, see ``collect``.
-_COLLECTED: contextvars.ContextVar[list[SessionLookup] | None] = contextvars.ContextVar(
-    "rls_collected_lookups", default=None
-)
 
 
 class Strategy(str, enum.Enum):
@@ -328,6 +324,7 @@ class SessionLookup:
                     f"BEGIN ATOMIC\n{self.query_sql};\nEND"
                 ),
                 f"REVOKE ALL ON {target} FROM PUBLIC",
+                _revoke_inherited(kind, skeleton.qualified_name),
                 f"GRANT EXECUTE ON {target} TO {roles}",
             ]
             drop = f"DROP FUNCTION IF EXISTS {skeleton.qualified_name}()"
@@ -338,6 +335,7 @@ class SessionLookup:
                     f"({policy.quote_identifier(VIEW_KEY_COLUMN)}) "
                     f"WITH (security_barrier) AS\n{self.query_sql}"
                 ),
+                _revoke_inherited(kind, skeleton.qualified_name),
                 f"GRANT SELECT ON {skeleton.qualified_name} TO {roles}",
             ]
             drop = f"DROP VIEW IF EXISTS {skeleton.qualified_name}"
@@ -363,27 +361,38 @@ class SessionLookup:
                 "to the policy's table, e.g. sqlalchemy.table('notes', "
                 "sqlalchemy.column('account_id')).c.account_id"
             )
-        collected = _COLLECTED.get()
-        if collected is not None:
-            collected.append(self)
+        return _Membership(self._membership(table, column_name, column.type), self)
+
+    def _membership(
+        self,
+        table: sqlalchemy.TableClause,
+        column_name: str,
+        column_type: typing.Any,
+    ) -> elements.ColumnElement:
         outer = sql.literal_column(
             f"{policy.quote_table(table.name, table.schema)}."
             f"{policy.quote_identifier(column_name)}",
-            type_=column.type,
+            type_=column_type,
         )
         match self.strategy:
             case Strategy.inline:
                 key = self.query.selected_columns[0]
                 key = getattr(key, "element", key)
-                read = {
-                    (t.schema, t.name)
-                    for t in sql_util.find_tables(self.query, include_joins=False)
-                    if isinstance(t, sqlalchemy.TableClause)
+                # The policy's column is qualified with its table's name only,
+                # so any table or alias of that name in the query, whatever
+                # its schema, would capture the reference.
+                names = {
+                    t.name
+                    for t in sql_util.find_tables(
+                        self.query, include_aliases=True, include_joins=False
+                    )
+                    if isinstance(t, sqlalchemy.TableClause | selectable.Alias)
                 }
                 if (
                     isinstance(key, sqlalchemy.ColumnClause)
                     and isinstance(key.table, sqlalchemy.TableClause)
-                    and (table.schema, table.name) not in read
+                    and table.name not in names
+                    and _is_plain(self.query)
                 ):
                     # The correlated EXISTS a policy would be written with.
                     return (
@@ -395,7 +404,8 @@ class SessionLookup:
                     )
                 # Otherwise a derived table, which costs more to plan: the
                 # policy's column cannot resolve to a table the query reads,
-                # and a set-returning key (e.g. unnest()) stays out of WHERE.
+                # a set-returning key (e.g. unnest()) stays out of WHERE, and
+                # the comparison applies after LIMIT, GROUP BY, DISTINCT...
                 derived = self.query.subquery(f"{_HELPER_PREFIX}{self.name}")
                 return (
                     sqlalchemy.select(sql.literal_column("1"))
@@ -407,14 +417,14 @@ class SessionLookup:
                 ddl = typing.cast(HelperDDL, self.ddl)
                 return outer.in_(
                     sqlalchemy.select(
-                        sql.literal_column(f"{ddl.qualified_name}()", type_=column.type)
+                        sql.literal_column(f"{ddl.qualified_name}()", type_=column_type)
                     )
                 )
             case Strategy.view:
                 ddl = typing.cast(HelperDDL, self.ddl)
                 view = sqlalchemy.table(
                     ddl.name,
-                    sqlalchemy.column(VIEW_KEY_COLUMN, column.type),
+                    sqlalchemy.column(VIEW_KEY_COLUMN, column_type),
                     schema=ddl.schema,
                 )
                 return (
@@ -426,20 +436,85 @@ class SessionLookup:
         raise AssertionError(self.strategy)
 
 
-class collect:
-    """Context manager recording the lookups ``contains`` is called on.
+def _is_plain(query: selectable.Select) -> bool:
+    """Whether a condition added to ``query``'s WHERE clause selects the same
+    rows as one applied to its result."""
+    return (
+        query._limit_clause is None
+        and query._offset_clause is None
+        and query._fetch_clause is None
+        and not query._group_by_clauses
+        and query._having_criteria == ()
+        and not query._distinct
+        and not query._distinct_on
+    )
 
-    ``Policy.from_sqla`` uses it to store the lookups a policy uses, so that
-    their helpers are created with the policy.
-    """
 
-    def __enter__(self) -> list[SessionLookup]:
-        self._found: list[SessionLookup] = []
-        self._token = _COLLECTED.set(self._found)
-        return self._found
+def _revoke_inherited(kind: HelperKind, qualified_name: str) -> str:
+    """Revoke what the helper got from default privileges (ALTER DEFAULT
+    PRIVILEGES), so that only ``grant_to`` can use it."""
+    if kind is HelperKind.function:
+        catalog, acl, owner, cast, object_kind = (
+            "pg_proc",
+            "proacl",
+            "proowner",
+            "regprocedure",
+            "FUNCTION",
+        )
+        literal = _sql_string(f"{qualified_name}()")
+    else:
+        catalog, acl, owner, cast, object_kind = (
+            "pg_class",
+            "relacl",
+            "relowner",
+            "regclass",
+            "TABLE",
+        )
+        literal = _sql_string(qualified_name)
+    return (
+        "DO $rls_revoke$ DECLARE r record; BEGIN "
+        f"FOR r IN SELECT DISTINCT a.grantee FROM {catalog} o, aclexplode(o.{acl}) a "
+        f"WHERE o.oid = {literal}::{cast} AND a.grantee <> o.{owner} LOOP "
+        f"EXECUTE format('REVOKE ALL ON {object_kind} %s FROM %s', "
+        f"{literal}::{cast}, CASE WHEN r.grantee = 0 THEN 'PUBLIC' "
+        "ELSE quote_ident(pg_get_userbyid(r.grantee)) END); "
+        "END LOOP; END $rls_revoke$"
+    )
 
-    def __exit__(self, *exc: object) -> None:
-        _COLLECTED.reset(self._token)
+
+class _Membership(elements.ColumnElement[bool]):
+    """The expression ``SessionLookup.contains`` returns: it renders as the
+    lookup's membership test and records the lookup, so that a policy using
+    it (even when built outside the policy's lambda) creates its helper."""
+
+    __visit_name__ = "rls_session_lookup_membership"
+    inherit_cache = False
+    _traverse_internals: visitors._TraverseInternalsType = [  # noqa: RUF012
+        ("element", visitors.InternalTraversal.dp_clauseelement)
+    ]
+
+    def __init__(self, element: elements.ColumnElement, lookup: SessionLookup) -> None:
+        self.element = element.self_group()
+        self.lookup = lookup
+        self.type = sqlalchemy.Boolean()
+
+
+@sa_compiler.compiles(_Membership)
+def _compile_membership(
+    element: _Membership, compiler: typing.Any, **kw: typing.Any
+) -> str:
+    return compiler.process(element.element, **kw)
+
+
+def lookups_in(clause: elements.ClauseElement) -> tuple[SessionLookup, ...]:
+    """The session lookups an expression uses, in order, once each."""
+    return tuple(
+        dict.fromkeys(
+            element.lookup
+            for element in visitors.iterate(clause)
+            if isinstance(element, _Membership)
+        )
+    )
 
 
 def session_lookups(metadata: sqlalchemy.MetaData) -> list[SessionLookup]:

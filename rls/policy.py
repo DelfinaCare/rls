@@ -300,6 +300,26 @@ def compile_sqla_expr(
 
     Returns the compiled SQL expression string.
     """
+    return _compile(_build_sqla_expr(expr, condition_args, allow_bypass_rls))
+
+
+def _compile(clause_element: elements.ClauseElement) -> str:
+    # Compile for PostgreSQL: the generic dialect renders some types with
+    # names Postgres does not have or that do not round-trip the value (e.g.
+    # DateTime as DATETIME, Uuid as CHAR(32)).
+    return str(
+        clause_element.compile(
+            dialect=_POSTGRES_DIALECT, compile_kwargs={"literal_binds": True}
+        )
+    )
+
+
+def _build_sqla_expr(
+    expr: typing.Callable[..., elements.ColumnElement],
+    condition_args: list[ConditionArg] | None,
+    allow_bypass_rls: bool = True,
+) -> elements.ColumnElement:
+    """Validate a custom expression and build the policy's expression."""
 
     condition_args_length = len(condition_args) if condition_args is not None else 0
     lambda_args_length = len(inspect.signature(expr).parameters)
@@ -326,15 +346,7 @@ def compile_sqla_expr(
             _wrap_rls_value_setting(BYPASS_RLS_SETTING, sqlalchemy.Boolean),
             clause_element,
         )
-
-    # Compile for PostgreSQL: the generic dialect renders some types with
-    # names Postgres does not have or that do not round-trip the value (e.g.
-    # DateTime as DATETIME, Uuid as CHAR(32)).
-    return str(
-        clause_element.compile(
-            dialect=_POSTGRES_DIALECT, compile_kwargs={"literal_binds": True}
-        )
-    )
+    return clause_element
 
 
 def render_role(role: str) -> str:
@@ -454,14 +466,28 @@ class Policy(pydantic.BaseModel):
 
         if isinstance(roles, str):
             raise TypeError("roles must be a sequence of role names, not a string")
-        with lookup.collect() as used:
-            compiled_expr = compile_sqla_expr(expr, condition_args, allow_bypass_rls)
-            compiled_check_expr = (
-                compile_sqla_expr(check_expr, condition_args, allow_bypass_rls)
-                if check_expr is not None
-                else None
+        clause = _build_sqla_expr(expr, condition_args, allow_bypass_rls)
+        check_clause = (
+            _build_sqla_expr(check_expr, condition_args, allow_bypass_rls)
+            if check_expr is not None
+            else None
+        )
+        compiled_expr = _compile(clause)
+        compiled_check_expr = (
+            _compile(check_clause) if check_clause is not None else None
+        )
+        lookups = tuple(
+            dict.fromkeys(
+                [
+                    *lookup.lookups_in(clause),
+                    *(
+                        lookup.lookups_in(check_clause)
+                        if check_clause is not None
+                        else ()
+                    ),
+                ]
             )
-        lookups = tuple(dict.fromkeys(used))
+        )
         roles_tuple = tuple(roles) if roles is not None else None
         if name is None:
             name_parts: list[str] = [policy_type.value]

@@ -95,11 +95,51 @@ class RenderTests(unittest.TestCase):
                 sql_text = str(used.contains(column).compile())
                 self.assertIn(f") AS {alias} \nWHERE {alias}.lookup_key = ", sql_text)
 
+    def test_inline_keeps_limits_groups_and_distinct_outside(self) -> None:
+        """A condition pushed into a query with LIMIT, OFFSET, GROUP BY,
+        HAVING or DISTINCT could select other keys, so those queries are
+        derived tables."""
+        for change in (
+            lambda q: q.order_by(members.c.account_id).limit(1),
+            lambda q: q.offset(1),
+            lambda q: q.group_by(members.c.account_id),
+            lambda q: q.group_by(members.c.account_id).having(sa.func.count() > 1),
+            lambda q: q.distinct(),
+        ):
+            used = lookup.SessionLookup.from_sqla(
+                "limited",
+                lambda p, change=change: change(_query(p)),
+                [PROVIDER_ID],
+                lookup.Strategy.inline,
+            )
+            sql_text = str(used.contains(notes.c.account_id).compile())
+            self.assertIn(") AS rls_lookup_limited \nWHERE ", sql_text)
+
+    def test_inline_treats_any_table_or_alias_of_the_same_name_as_a_collision(
+        self,
+    ) -> None:
+        other_notes = sa.table("notes", sa.column("account_id"), schema="other")
+        aliased = sa.table("staff", sa.column("team_id")).alias("notes")
+        for name, query in (
+            ("schema", lambda p: _query(p).where(other_notes.c.account_id == p)),
+            ("alias", lambda p: _query(p).where(aliased.c.team_id == p)),
+        ):
+            with self.subTest(name):
+                used = lookup.SessionLookup.from_sqla(
+                    "collides", query, [PROVIDER_ID], lookup.Strategy.inline
+                )
+                sql_text = str(used.contains(notes.c.account_id).compile())
+                self.assertIn(
+                    ") AS rls_lookup_collides \nWHERE "
+                    "rls_lookup_collides.lookup_key = notes.account_id",
+                    sql_text,
+                )
+
     def test_function_is_an_in_subquery(self) -> None:
         used = _lookup()
         self.assertTrue(
             _policy(used).expr.endswith(
-                f"OR notes.account_id IN (SELECT {used.helper_name}())"
+                f"OR (notes.account_id IN (SELECT {used.helper_name}()))"
             )
         )
 
@@ -159,6 +199,17 @@ class PolicyIntegrationTests(unittest.TestCase):
             cmd=policy.Command.update,
         )
         self.assertEqual(p.lookups, (used,))
+
+    def test_prebuilt_and_negated_expressions_are_recorded(self) -> None:
+        used, other = _lookup(), _lookup(lookup.Strategy.view)
+        prebuilt = used.contains(notes.c.account_id)
+        p = policy.Policy.from_sqla(
+            expr=lambda: sa.and_(prebuilt, sa.not_(other.contains(notes.c.account_id))),
+            condition_args=[],
+            cmd=policy.Command.select,
+        )
+        self.assertEqual(p.lookups, (used, other))
+        self.assertIn("AND NOT (EXISTS (SELECT 1", p.expr)
 
     def test_changing_the_lookup_renames_the_helper_and_policy(self) -> None:
         base = _lookup()
@@ -239,7 +290,7 @@ class PolicyIntegrationTests(unittest.TestCase):
 class DDLTests(unittest.TestCase):
     def test_function(self) -> None:
         ddl = typing.cast(lookup.HelperDDL, _lookup().ddl)
-        create, comment, revoke, grant = ddl.statements
+        create, comment, revoke, revoke_inherited, grant = ddl.statements
         self.assertTrue(
             create.startswith(
                 f"CREATE FUNCTION {ddl.name}() RETURNS SETOF INTEGER LANGUAGE sql "
@@ -250,6 +301,9 @@ class DDLTests(unittest.TestCase):
         self.assertNotIn("SECURITY DEFINER", create)
         self.assertTrue(comment.startswith(f"COMMENT ON FUNCTION {ddl.name}() IS "))
         self.assertEqual(revoke, f"REVOKE ALL ON FUNCTION {ddl.name}() FROM PUBLIC")
+        self.assertTrue(revoke_inherited.startswith("DO $rls_revoke$"))
+        self.assertIn(f"'{ddl.name}()'::regprocedure", revoke_inherited)
+        self.assertIn("'REVOKE ALL ON FUNCTION %s FROM %s'", revoke_inherited)
         self.assertEqual(grant, f"GRANT EXECUTE ON FUNCTION {ddl.name}() TO PUBLIC")
         self.assertEqual(ddl.drop, f"DROP FUNCTION IF EXISTS {ddl.name}()")
 
@@ -268,7 +322,7 @@ class DDLTests(unittest.TestCase):
             "STABLE PARALLEL SAFE SECURITY DEFINER SET search_path", ddl.create[0]
         )
         self.assertEqual(
-            ddl.create[1:],
+            ddl.create[1:2] + ddl.create[3:],
             (
                 f"REVOKE ALL ON FUNCTION {name}() FROM PUBLIC",
                 f"GRANT EXECUTE ON FUNCTION {name}() TO app, PUBLIC",
@@ -287,8 +341,10 @@ class DDLTests(unittest.TestCase):
                 "SELECT members.account_id AS lookup_key"
             )
         )
+        self.assertIn(f"'{ddl.name}'::regclass", ddl.create[1])
+        self.assertIn("'REVOKE ALL ON TABLE %s FROM %s'", ddl.create[1])
         self.assertEqual(
-            ddl.create[1:],
+            ddl.create[2:],
             (
                 f"GRANT SELECT ON {ddl.name} TO app",
                 f"ALTER VIEW {ddl.name} OWNER TO owner",

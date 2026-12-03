@@ -335,7 +335,7 @@ class Note(Base):
     ]
 ```
 
-`query` receives the context values and returns a `SELECT` of one column. `contains` needs a column bound to the policy's table (here through `sa.table`, or `Note.__table__.c.account_id` where the table exists), so it is rendered qualified with the table's name. A policy records the lookups it uses, and `create_policies_no_commit` and Alembic autogenerate create their helper objects before the policies (see the [alembic docs](./alembic.md)). Policies that use no lookup are unchanged.
+`query` receives the context values and returns a `SELECT` of one column. `contains` returns an expression that can be combined like any other (`and_`, `or_`, `not_`, built outside the policy's lambda...); it needs a column bound to the policy's table (here through `sa.table`, or `Note.__table__.c.account_id` where the table exists), so it is rendered qualified with the table's name. A policy records the lookups it uses, and `create_policies_no_commit` and Alembic autogenerate create their helper objects before the policies (see the [alembic docs](./alembic.md)). Policies that use no lookup are unchanged.
 
 The `strategy` decides how the lookup is written:
 
@@ -361,7 +361,7 @@ Rules of thumb, which the [load test](loadtest/README.md#session-lookups) bears 
 - pass `owner="<role>"` with a role that has `BYPASSRLS` (and `SELECT` on the tables it reads; the migration role must be a member of it), or
 - set `__rls_mode__ = RlsMode.enable` on the tables the lookup reads, so that their owner, who also owns the helper, bypasses their policies.
 
-Policies with `roles` (`TO ...`) do not apply to a helper owner who is not one of those roles, so a helper owned by a role that is subject to RLS would see none of those rows: it then returns fewer keys, never more.
+A view, or a `SECURITY DEFINER` function, also evaluates the policies of the tables it reads (if its owner is subject to them) as its owner, not as the session's role. With policies limited to some `roles` (`TO ...`), that can change the result either way: a permissive policy for the application role does not let the owner see those rows (fewer keys), and a restrictive policy for the application role does not restrict the owner (more keys). Whenever a helper is not `SECURITY INVOKER`, check that it returns the same rows for every kind of session (see below), whoever owns it.
 
 **Security.** A `SECURITY INVOKER` function changes nothing about who sees what: it runs the lookup's query as the session, with the session's settings and policies. Its body is SQL-standard (`BEGIN ATOMIC`), so tables and functions are resolved when it is created, as in views and policies, and its `search_path` is pinned (`pg_catalog, pg_temp`).
 

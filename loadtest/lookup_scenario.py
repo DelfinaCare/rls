@@ -463,6 +463,19 @@ def build(variant: str) -> type[orm.DeclarativeBase]:
             T_NOTE, "account_id", "note", rules
         )
 
+    models = (
+        Practice,
+        Provider,
+        ProviderPractice,
+        UserPractice,
+        Account,
+        AccountLinkage,
+        LinkedAccountPermission,
+        AccountChain,
+        Note,
+    )
+    # visibility() fingerprints every table.
+    assert {m.__tablename__ for m in models} == set(TABLE_KEYS)
     return Base
 
 

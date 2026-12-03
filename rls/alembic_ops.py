@@ -883,12 +883,19 @@ def _policies_using_are_in(
 
 def _session_lookup_ops(
     autogen_context: autogenerate_api.AutogenContext,
-) -> tuple[list[CreateSessionLookupOp], list[DropSessionLookupOp]]:
+    upgrade_ops: migrate_ops.UpgradeOps,
+) -> tuple[
+    list[CreateSessionLookupOp], list[DropSessionLookupOp], list[DropSessionLookupOp]
+]:
     """Return the operations that create the helper objects of the session
     lookups the policies use, and that drop the ones no longer used.
 
     Helper names cover their whole definition, so a helper is either
-    missing, present and up to date, or no longer used.
+    missing, present and up to date, or no longer used.  A helper that is
+    not wanted is dropped only if this migration drops every policy that
+    uses it: the drops in the second list can run as soon as the policies
+    are dropped, those in the third must wait for the tables whose policies
+    use them to be dropped.
     """
     metadatas = [m for m in _metadatas(autogen_context) if "rls_policies" in m.info]
     ddls = [ddl for metadata in metadatas for ddl in lookup.helper_ddls(metadata)]
@@ -898,36 +905,28 @@ def _session_lookup_ops(
         sa.text("SELECT current_schema()")
     ).scalar_one()
     wanted = {(ddl.schema or current_schema, ddl.name): ddl for ddl in ddls}
-    schemas = sorted(
-        {
-            table.schema
-            for metadata in metadatas
-            for table in metadata.tables.values()
-            if table.schema is not None
-        }
-        | {ddl.schema for ddl in ddls if ddl.schema is not None}
-    )
+    # Every helper this package made, in any schema: one whose schema no
+    # longer appears in the metadata must still be found to be dropped.
     existing = connection.execute(
         sa.text(
             "SELECT 'pg_proc' AS catalog, p.oid, n.nspname, "
             "obj_description(p.oid, 'pg_proc') AS comment "
             "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
-            "WHERE (n.nspname = current_schema() OR n.nspname = ANY(:schemas)) "
+            "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') "
             "AND obj_description(p.oid, 'pg_proc') LIKE :marker "
             "UNION ALL "
             "SELECT 'pg_class', c.oid, n.nspname, obj_description(c.oid, 'pg_class') "
             "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
             "WHERE c.relkind = 'v' "
-            "AND (n.nspname = current_schema() OR n.nspname = ANY(:schemas)) "
+            "AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
             "AND obj_description(c.oid, 'pg_class') LIKE :marker"
         ),
-        {"schemas": schemas, "marker": f"{lookup.LOOKUP_MARKER}%"},
+        {"marker": f"{lookup.LOOKUP_MARKER}%"},
     ).all()
-    metadata_tables = {
-        key for metadata in _metadatas(autogen_context) for key in metadata.tables
-    }
+    dropped_policies, dropped_tables = _scheduled_drops(upgrade_ops, current_schema)
     present = set()
-    drops = []
+    early: list[DropSessionLookupOp] = []
+    late: list[DropSessionLookupOp] = []
     for row in existing:
         ddl = lookup.HelperDDL.from_comment(row.comment)
         if ddl is None:
@@ -936,21 +935,56 @@ def _session_lookup_ops(
         present.add(key)
         if key in wanted:
             continue
-        if ddl.schema is not None and not autogen_context.run_name_filters(
-            ddl.schema, "schema", {}
-        ):
+        if not autogen_context.run_name_filters(row.nspname, "schema", {}):
             continue
-        if not _policies_using_are_in(
-            connection, row.catalog, row.oid, metadata_tables
+        dependents = connection.execute(
+            sa.text(
+                "SELECT n.nspname, c.relname, pol.polname "
+                "FROM pg_depend d "
+                "JOIN pg_policy pol ON pol.oid = d.objid "
+                "JOIN pg_class c ON c.oid = pol.polrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE d.classid = 'pg_policy'::regclass "
+                "AND d.refclassid = CAST(:catalog AS regclass) AND d.refobjid = :oid"
+            ),
+            {"catalog": row.catalog, "oid": row.oid},
+        ).all()
+        if all(tuple(dep) in dropped_policies for dep in dependents):
+            early.append(DropSessionLookupOp.from_ddl(ddl))
+        elif all(
+            tuple(dep) in dropped_policies or (dep[0], dep[1]) in dropped_tables
+            for dep in dependents
         ):
-            continue
-        drops.append(DropSessionLookupOp.from_ddl(ddl))
+            late.append(DropSessionLookupOp.from_ddl(ddl))
     creates = [
         CreateSessionLookupOp.from_ddl(ddl)
         for key, ddl in wanted.items()
         if key not in present
     ]
-    return creates, drops
+    return creates, early, late
+
+
+def _scheduled_drops(
+    upgrade_ops: migrate_ops.UpgradeOps, current_schema: str
+) -> tuple[set[tuple[str, str, str]], set[tuple[str, str]]]:
+    """The policies (schema, table, policy) and tables (schema, table) the
+    migration drops."""
+    policies = set()
+    tables = set()
+    for op in upgrade_ops.ops:
+        if isinstance(op, migrate_ops.DropTableOp):
+            tables.add((op.schema or current_schema, op.table_name))
+        elif isinstance(op, migrate_ops.ModifyTableOps):
+            for sub_op in op.ops:
+                if isinstance(sub_op, DropPolicyOp):
+                    policies.add(
+                        (
+                            sub_op.schemaname or current_schema,
+                            sub_op.table_name,
+                            sub_op.policy_name,
+                        )
+                    )
+    return policies, tables
 
 
 @_register_late_schema_comparator
@@ -987,11 +1021,14 @@ def reorder_policy_operations(
     function_drops: list[migrate_ops.MigrateOperation] = [*creates_and_drops[1]]
     # The helpers of session lookups also read tables (and Postgres records
     # that), so unused ones are dropped as soon as the policies that used
-    # them are, before the tables they read may be dropped.
-    lookup_creates, lookup_drops = _session_lookup_ops(autogen_context)
+    # them are, before the tables they read may be dropped; or, if some of
+    # those policies go with their table, after the tables are dropped.
+    lookup_creates, lookup_drops, late_lookup_drops = _session_lookup_ops(
+        autogen_context, upgrade_ops
+    )
     if not changes_schema:
         top_level[:0] = [*lookup_creates, *function_creates]
-        top_level.extend([*lookup_drops, *function_drops])
+        top_level.extend([*lookup_drops, *late_lookup_drops, *function_drops])
         return
     drops: list[migrate_ops.MigrateOperation] = []
     creates: list[migrate_ops.MigrateOperation] = []
@@ -1015,6 +1052,7 @@ def reorder_policy_operations(
             for op in top_level
             if not (isinstance(op, migrate_ops.ModifyTableOps) and not op.ops)
         ]
+        + list(late_lookup_drops)
         + list(lookup_creates)
         + function_creates
         + creates
