@@ -538,13 +538,13 @@ PostgreSQL 16.15, 4 vCPUs, JIT off. Median execution time in ms.
 
 ### Many tables
 
-Three policies per table. The first three times are totals in ms, the last three ms per table.
+PostgreSQL 16.16, on another machine with 4 vCPUs. Three policies per table. The first three times are totals in ms, the last three ms per table. Each first query runs on a new connection.
 
 | tables | policies | declare and resolve | create_policies_no_commit | autogenerate (no changes) | first query, no RLS | first query | second query |
 |---|---|---|---|---|---|---|---|
-| 10 | 30 | 15.34 | 19.80 | 89.98 | 0.163 | 0.154 | 0.148 |
-| 100 | 300 | 184 | 156 | 471 | 0.159 | 0.162 | 0.154 |
-| 500 | 1500 | 965 | 947 | 2327 | 0.175 | 0.273 | 0.179 |
+| 10 | 30 | 16.23 | 12.67 | 65.51 | 0.191 | 0.271 | 0.106 |
+| 100 | 300 | 137 | 115 | 235 | 0.191 | 0.279 | 0.113 |
+| 500 | 1500 | 710 | 636 | 1097 | 0.148 | 0.220 | 0.116 |
 
 ## Findings
 
@@ -576,11 +576,13 @@ Three policies per table. The first three times are totals in ms, the last three
   policy or a denormalized key on the tables in the middle: a policy that
   does not follow a relationship ends the chain for every table below it.
 - **Many tables.** Nothing in Postgres depends on the number of tables that
-  have policies: a new connection's first query of a table costs 0.2–0.3 ms
-  with or without them. The library's own work is linear, about 2 ms per
-  table to declare and resolve the policies (at import), 2 ms per table to
-  create them and 5 ms per table for an Alembic autogenerate run without
-  changes (2.3 s for 500 tables and 1,500 policies).
+  have policies. A new connection's first query of a table costs 0.15–0.19
+  ms without policies and 0.22–0.28 ms with three, while it loads them;
+  later queries cost 0.11 ms either way. The library's own work is linear,
+  about 1.4 ms per table to declare and resolve the policies (at import),
+  1.2 ms per table to create them and 2–6 ms per table for an Alembic
+  autogenerate run without changes (1.1 s for 500 tables and 1,500
+  policies).
 
 ### What is left to optimize
 
