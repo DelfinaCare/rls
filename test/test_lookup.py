@@ -138,9 +138,18 @@ class RenderTests(unittest.TestCase):
     ) -> None:
         other_notes = sa.table("notes", sa.column("account_id"), schema="other")
         aliased = sa.table("staff", sa.column("team_id")).alias("notes")
+        subquery = sa.select(staff.c.team_id).subquery("notes")
+        cte = sa.select(staff.c.team_id).cte("notes")
         for name, query in (
             ("schema", lambda p: _query(p).where(other_notes.c.account_id == p)),
             ("alias", lambda p: _query(p).where(aliased.c.team_id == p)),
+            (
+                "subquery",
+                lambda p: _query(p).join(
+                    subquery, subquery.c.team_id == members.c.team_id
+                ),
+            ),
+            ("cte", lambda p: _query(p).join(cte, cte.c.team_id == members.c.team_id)),
         ):
             with self.subTest(name):
                 used = lookup.SessionLookup.from_sqla(
@@ -152,6 +161,23 @@ class RenderTests(unittest.TestCase):
                     "rls_lookup_collides.lookup_key = notes.account_id",
                     sql_text,
                 )
+
+    def test_the_derived_table_never_takes_the_policy_table_name(self) -> None:
+        used = lookup.SessionLookup.from_sqla(
+            "keys",
+            lambda p: sa.select(
+                sa.func.abs(members.c.account_id, type_=sa.Integer)
+            ).where(members.c.team_id == p),
+            [PROVIDER_ID],
+            lookup.Strategy.inline,
+        )
+        shadowed = sa.table("rls_lookup_keys", sa.column("lookup_key", sa.Integer))
+        sql_text = str(used.contains(shadowed.c.lookup_key).compile())
+        self.assertIn(
+            ") AS rls_lookup_q_keys \nWHERE rls_lookup_q_keys.lookup_key = "
+            "rls_lookup_keys.lookup_key",
+            sql_text,
+        )
 
     def test_function_is_an_in_subquery(self) -> None:
         used = _lookup()
@@ -453,6 +479,15 @@ class ValidationTests(unittest.TestCase):
                 lambda: _lookup(lookup.Strategy.view, security_definer=True),
             ),
             (ValueError, "owner", lambda: _lookup(lookup.Strategy.inline, owner="o")),
+            (
+                ValueError,
+                "nested lookups are not supported",
+                lambda: lookup.SessionLookup.from_sqla(
+                    "outer",
+                    lambda p: _query(p).where(_lookup().contains(members.c.account_id)),
+                    [PROVIDER_ID],
+                ),
+            ),
             (TypeError, "grant_to", lambda: _lookup(grant_to="app")),
             (ValueError, "grant_to", lambda: _lookup(grant_to=[])),
             (

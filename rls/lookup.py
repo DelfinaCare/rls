@@ -40,7 +40,6 @@ from sqlalchemy import sql
 from sqlalchemy.ext import compiler as sa_compiler
 from sqlalchemy.sql import elements
 from sqlalchemy.sql import selectable
-from sqlalchemy.sql import util as sql_util
 from sqlalchemy.sql import visitors
 
 from rls import policy
@@ -288,6 +287,12 @@ class SessionLookup:
             # is checked too.
             inner = select.subquery("rls_lookup_query")
             select = sqlalchemy.select(inner.c[VIEW_KEY_COLUMN]).where(*guards)
+        if lookups_in(select):
+            raise ValueError(
+                f"The query of session lookup {name!r} uses another session "
+                "lookup; nested lookups are not supported. Write the inner "
+                "condition into the query instead."
+            )
         query_sql = str(
             select.compile(
                 dialect=policy._POSTGRES_DIALECT,
@@ -416,13 +421,7 @@ class SessionLookup:
                 # The policy's column is qualified with its table's name only,
                 # so any table or alias of that name in the query, whatever
                 # its schema, would capture the reference.
-                names = {
-                    t.name
-                    for t in sql_util.find_tables(
-                        self.query, include_aliases=True, include_joins=False
-                    )
-                    if isinstance(t, sqlalchemy.TableClause | selectable.Alias)
-                }
+                names = _from_names(self.query)
                 if (
                     isinstance(key, sqlalchemy.ColumnClause)
                     and isinstance(key.table, sqlalchemy.TableClause)
@@ -441,7 +440,14 @@ class SessionLookup:
                 # policy's column cannot resolve to a table the query reads,
                 # a set-returning key (e.g. unnest()) stays out of WHERE, and
                 # the comparison applies after LIMIT, GROUP BY, DISTINCT...
-                derived = self.query.subquery(f"{_HELPER_PREFIX}{self.name}")
+                # The alias must not be the policy table's name either.
+                alias = f"{_HELPER_PREFIX}{self.name}"
+                if alias == table.name:
+                    alias = f"{_HELPER_PREFIX}q_{self.name}"
+                alias = alias.encode()[: policy._MAX_IDENTIFIER_BYTES].decode(
+                    errors="ignore"
+                )
+                derived = self.query.subquery(alias)
                 return (
                     sqlalchemy.select(sql.literal_column("1"))
                     .select_from(derived)
@@ -478,6 +484,16 @@ class SessionLookup:
                     .exists()
                 )
         raise AssertionError(self.strategy)
+
+
+def _from_names(query: selectable.Select) -> set[str]:
+    """The names of every table, alias, subquery and CTE the query uses, at
+    any depth: a reference qualified with one of them resolves to it."""
+    return {
+        element.name
+        for element in visitors.iterate(query)
+        if isinstance(element, selectable.NamedFromClause)
+    }
 
 
 def _is_plain(query: selectable.Select) -> bool:

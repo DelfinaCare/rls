@@ -467,23 +467,29 @@ class AlembicTests(unittest.TestCase):
             for op in ops:
                 operations.invoke(op)
 
-    def _lk_ops(self, base: type[orm.DeclarativeBase]) -> list[typing.Any]:
-        """Autogenerate for the lk_* tables only."""
+    def _lk_ops(
+        self, base: type[orm.DeclarativeBase], default_schema_only: bool = False
+    ) -> list[typing.Any]:
+        """Autogenerate for the lk_* tables only (and, optionally, only the
+        default schema, which Alembic's filters call None)."""
+
+        def include_name(name: str | None, type_: str, parent: object) -> bool:
+            if type_ == "schema":
+                return name is None or not default_schema_only
+            return type_ != "table" or (name or "").startswith("lk_note")
+
         with self.engine.connect() as connection:
             context = migration.MigrationContext.configure(
                 connection,
-                opts={
-                    "target_metadata": base.metadata,
-                    "include_name": lambda name, type_, parent: (
-                        type_ != "table" or name.startswith("lk_note")
-                    ),
-                },
+                opts={"target_metadata": base.metadata, "include_name": include_name},
             )
             script = autogenerate.produce_migrations(context, base.metadata)
         assert script.upgrade_ops is not None
         return _flat_ops(script.upgrade_ops)
 
-    def _lk_base(self, tables: dict[str, bool]) -> type[orm.DeclarativeBase]:
+    def _lk_base(
+        self, tables: dict[str, bool], helper_schema: str | None = "helpers"
+    ) -> type[orm.DeclarativeBase]:
         """Tables lk_<name>, whose policy uses a function lookup in the
         helpers schema if the value is True."""
         staff_practices = lookup.SessionLookup.from_sqla(
@@ -493,7 +499,7 @@ class AlembicTests(unittest.TestCase):
             ).where(scenario.T_PROVIDER_PRACTICE.c.provider_id == provider),
             [scenario.PROVIDER_ID],
             lookup.Strategy.function,
-            schema="helpers",
+            schema=helper_schema,
         )
 
         class Base(orm.DeclarativeBase):
@@ -549,6 +555,18 @@ class AlembicTests(unittest.TestCase):
         self.assertEqual(names, ["DropPolicyOp", "DropSessionLookupOp", "DropTableOp"])
         self._run(ops)
         self.assertEqual(self._helpers_schema(), [])
+
+    def test_default_schema_filters_see_the_default_schema_as_none(self) -> None:
+        first = self._lk_base({"lk_note_e": True}, helper_schema=None)
+        with self.engine.begin() as connection:
+            first.metadata.create_all(connection)
+        self._run(self._lk_ops(first, default_schema_only=True))
+        ops = self._lk_ops(
+            self._lk_base({"lk_note_e": False}, helper_schema=None),
+            default_schema_only=True,
+        )
+        self.assertIn("DropSessionLookupOp", [type(op).__name__ for op in ops])
+        self._run(ops)
 
     def test_helpers_still_used_by_other_policies_are_kept(self) -> None:
         with self.engine.begin() as connection:

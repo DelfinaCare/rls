@@ -936,7 +936,9 @@ def _session_lookup_ops(
         present.add(key)
         if key in wanted:
             continue
-        if not autogen_context.run_name_filters(row.nspname, "schema", {}):
+        # Alembic names the default schema None in its filters.
+        schema_name = None if row.nspname == current_schema else row.nspname
+        if not autogen_context.run_name_filters(schema_name, "schema", {}):
             continue
         dependents = connection.execute(
             sa.text(
