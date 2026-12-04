@@ -224,6 +224,72 @@ class StrategyTests(unittest.TestCase):
         (doc,) = _resolved(base, "doc").values()
         self.assertEqual(_strategies(doc), [lookup.Strategy.view])
 
+    def test_more_unprovable_paths(self) -> None:
+        """Policies managed elsewhere could be restrictive, and the same
+        setting read with another type is another filter."""
+        cases: dict[str, typing.Callable[[], list[typing.Any]]] = {
+            "external": lambda: [
+                policy.Policy.from_path("staff", condition_arg=STAFF_ID),
+                policy.ExternalPolicy(name="managed_elsewhere"),
+            ],
+            "other type": lambda: [
+                policy.Policy.from_path(
+                    "staff",
+                    condition_arg=policy.ConditionArg(
+                        comparator_name="staff_id", type=sa.BigInteger
+                    ),
+                )
+            ],
+        }
+        for name, team_staff_policies in cases.items():
+            with self.subTest(name):
+                base = _models(team_staff_policies)
+                with self.assertWarns(paths.PathPolicyWarning):
+                    p = _resolved(base, "member")["team_staff"]
+                self.assertEqual(_strategies(p), [lookup.Strategy.inline])
+
+    def test_helpers_are_granted_to_the_policy_roles(self) -> None:
+        def team_staff_policies() -> list[typing.Any]:
+            return [
+                policy.Policy.from_path(
+                    "staff", condition_arg=STAFF_ID, roles=["app_user", "other"]
+                )
+            ]
+
+        def doc_policies() -> list[typing.Any]:
+            return [
+                policy.Policy.from_path(
+                    "member",
+                    "team",
+                    "staff",
+                    condition_arg=STAFF_ID,
+                    roles=["app_user"],
+                )
+            ]
+
+        warnings.simplefilter("ignore", paths.PathPolicyWarning)
+        base = _models(team_staff_policies, doc_policies)
+        (doc,) = _resolved(base, "doc").values()
+        self.assertEqual(doc.lookups[0].grant_to, ("app_user",))
+        unscoped = _resolved(_models(), "doc")["staff"]
+        self.assertEqual(unscoped.lookups[0].grant_to, ("PUBLIC",))
+
+    def test_partial_unique_indexes_are_not_unique(self) -> None:
+        metadata = sa.MetaData()
+        table = sa.Table(
+            "t",
+            metadata,
+            sa.Column("id", sa.Integer, primary_key=True),
+            sa.Column("a", sa.Integer),
+            sa.Column("b", sa.Integer),
+            sa.Column("active", sa.Boolean),
+        )
+        sa.Index("t_a", table.c.a, unique=True)
+        sa.Index("t_b", table.c.b, unique=True, postgresql_where=table.c.active)
+        self.assertTrue(paths._is_unique(table.c.id))
+        self.assertTrue(paths._is_unique(table.c.a))
+        self.assertFalse(paths._is_unique(table.c.b))
+
     def test_strategy_can_be_chosen(self) -> None:
         def doc_policies() -> list[typing.Any]:
             return [
@@ -258,6 +324,19 @@ class StrategyTests(unittest.TestCase):
 
         base = _models(doc_policies=doc_policies)
         with self.assertRaisesRegex(ValueError, "has no relationship 'nope'"):
+            policy.resolved_policies(base.metadata)
+
+    def test_paths_reading_a_table_twice_are_rejected(self) -> None:
+        def doc_policies() -> list[typing.Any]:
+            # member -> mentor (staff) -> mentees (member): member twice.
+            return [
+                policy.Policy.from_path(
+                    "member", "mentor", "mentees", "team", condition_arg=STAFF_ID
+                )
+            ]
+
+        base = _models(doc_policies=doc_policies)
+        with self.assertRaisesRegex(ValueError, "more than once"):
             policy.resolved_policies(base.metadata)
 
     def test_composite_primary_keys_cannot_end_a_path(self) -> None:

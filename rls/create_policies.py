@@ -38,8 +38,9 @@ def create_policies_no_commit(
     # Policies may call these helper functions, so they are created first.
     for function in policy_module.row_visible_functions(Base.metadata):
         connection.execute(sqlalchemy.text(function.create_sql.replace(":", "\\:")))
-    for ddl in lookup_module.helper_ddls(Base.metadata):
-        create_lookup_helper(connection, ddl)
+    helpers = lookup_module.helper_ddls(Base.metadata)
+    for ddl in helpers:
+        create_lookup_helper(connection, ddl, check_owner=False)
     for table, rls_settings in all_policies.items():
         if not rls_settings:
             continue
@@ -77,15 +78,29 @@ def create_policies_no_commit(
             connection.execute(
                 policy.render_policy(table_name=tablename, schemaname=schemaname)
             )
+    # Once every table has its final row level security settings, including
+    # views that already existed.
+    lookup_module.check_view_owners(
+        connection,
+        [
+            ddl.qualified_name
+            for ddl in helpers
+            if ddl.kind is lookup_module.HelperKind.view
+        ],
+    )
 
 
 def create_lookup_helper(
-    connection: engine.Connection, ddl: lookup_module.HelperDDL
+    connection: engine.Connection,
+    ddl: lookup_module.HelperDDL,
+    check_owner: bool = True,
 ) -> None:
     """Create a session lookup's helper object unless it already exists.
 
     Its name covers its whole definition, so an existing object of that name
     is already up to date.  Helpers that are no longer used are not dropped.
+    With ``check_owner``, a view is checked with ``lookup.check_view_owner``
+    (pass False to check later, once the tables' row level security is set).
     """
     # A helper without a schema is created in the current schema; one of
     # the same name elsewhere on the search_path reads other tables.
@@ -103,8 +118,8 @@ def create_lookup_helper(
         ),
         {"name": ddl.name, "schema": ddl.schema},
     ).scalar_one()
-    if exists:
-        return
-    for statement in ddl.statements:
-        connection.execute(sqlalchemy.text(statement.replace(":", "\\:")))
-    lookup_module.check_view_owner(connection, ddl)
+    if not exists:
+        for statement in ddl.statements:
+            connection.execute(sqlalchemy.text(statement.replace(":", "\\:")))
+    if check_owner:
+        lookup_module.check_view_owner(connection, ddl)

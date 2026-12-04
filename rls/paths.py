@@ -93,8 +93,16 @@ def _is_unique(column: sqlalchemy.Column) -> bool:
             constraint.columns
         ) == [column]:
             return True
+    # A partial unique index (WHERE ...) does not make the column unique.
     return any(
-        index.unique and list(index.columns) == [column] for index in table.indexes
+        index.unique
+        and list(index.columns) == [column]
+        and not any(
+            value is not None
+            for key, value in index.dialect_kwargs.items()
+            if key.endswith("_where")
+        )
+        for index in table.indexes
     )
 
 
@@ -195,6 +203,13 @@ class PathPolicy(policy.RelationshipPolicy):
                 "the path reads the policy's own table, which Postgres rejects as "
                 "infinite recursion; use from_sqla",
             )
+        read = [step.table for step in chain.steps]
+        repeated = {t.fullname for t in read if read.count(t) > 1}
+        if repeated:
+            raise self._error(
+                mapper,
+                f"the path reads {sorted(repeated)} more than once; use from_sqla",
+            )
         return chain
 
     def _end(self, mapper: orm.Mapper, table: sqlalchemy.Table) -> sqlalchemy.Column:
@@ -272,6 +287,9 @@ class PathPolicy(policy.RelationshipPolicy):
             [arg],
             strategy,
             owner=owner if strategy is lookup.Strategy.view else None,
+            # Only the roles the policy applies to need the helper (a view
+            # is only proven exact for them).
+            grant_to=self.roles if self.roles is not None else ("PUBLIC",),
         )
         start = chain.start
         return policy.Policy.from_sqla(
@@ -319,6 +337,11 @@ class PathPolicy(policy.RelationshipPolicy):
             if not table_policies:
                 continue
             applies = (policy.Command.select, policy.Command.all)
+            if any(isinstance(p, policy.ExternalPolicy) for p in table_policies):
+                return (
+                    f"{step.table.fullname!r} has policies managed elsewhere "
+                    "(ExternalPolicy), which could be restrictive"
+                )
             if any(
                 getattr(p, "policy_type", None) is policy.PolicyType.restrictive
                 and getattr(p, "cmd", None) in applies
@@ -334,7 +357,7 @@ class PathPolicy(policy.RelationshipPolicy):
                     or other.cmd not in applies
                     or other.policy_type is not policy.PolicyType.permissive
                     or other.condition_arg is None
-                    or other.condition_arg.comparator_name != arg.comparator_name
+                    or not _same_context_value(other.condition_arg, arg)
                     or own is None
                 ):
                     continue
@@ -351,6 +374,17 @@ class PathPolicy(policy.RelationshipPolicy):
                     "granting the same rest of the path"
                 )
         return None
+
+
+def _same_context_value(a: policy.ConditionArg, b: policy.ConditionArg) -> bool:
+    """Whether two condition arguments read the same setting with the same
+    cast (a DATE and a TIMESTAMP of the same setting filter differently)."""
+
+    def render(arg: policy.ConditionArg) -> str:
+        value = policy._wrap_rls_value_setting(arg.comparator_name, arg.type)
+        return str(value.compile(dialect=policy._POSTGRES_DIALECT))
+
+    return render(a) == render(b)
 
 
 def _simplify(chain: _Chain) -> _Chain:

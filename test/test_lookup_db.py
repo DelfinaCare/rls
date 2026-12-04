@@ -416,6 +416,102 @@ class PolicyShapeTests(unittest.TestCase):
         )
         self.assertEqual(results[lookup.Strategy.view], results[lookup.Strategy.inline])
 
+    def _owned_view_base(self, owner: str) -> type[orm.DeclarativeBase]:
+        """provider_practice with its own policy, and note with a policy
+        using a view of it owned by ``owner``."""
+        used = lookup.SessionLookup.from_sqla(
+            "owned_practices",
+            lambda p: sa.select(scenario.T_PROVIDER_PRACTICE.c.practice_id).where(
+                scenario.T_PROVIDER_PRACTICE.c.provider_id == p
+            ),
+            [scenario.PROVIDER_ID],
+            lookup.Strategy.view,
+            owner=owner,
+        )
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+        register.table_policies(
+            sa.Table("provider_practice", Base.metadata, sa.Column("provider_id")),
+            [
+                policy.Policy.from_sqla(
+                    expr=lambda p: scenario.T_PROVIDER_PRACTICE.c.provider_id == p,
+                    condition_args=[scenario.PROVIDER_ID],
+                    cmd=policy.Command.all,
+                )
+            ],
+        )
+        register.table_policies(
+            sa.Table("note", Base.metadata, sa.Column("account_id")),
+            [
+                policy.Policy.from_sqla(
+                    expr=_membership(used, scenario.T_NOTE.c.account_id),
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                )
+            ],
+        )
+        return Base
+
+    def test_view_owners_are_checked_once_rls_is_set(self) -> None:
+        """create_policies_no_commit enables and forces RLS after creating the
+        helpers: their owners are checked against the final settings."""
+        with self.engine.begin() as connection:
+            scenario.drop_policies(connection)
+            connection.execute(
+                sa.text(
+                    "ALTER TABLE provider_practice NO FORCE ROW LEVEL SECURITY, "
+                    "DISABLE ROW LEVEL SECURITY"
+                )
+            )
+        with (
+            self.assertRaisesRegex(lookup.LookupOwnerError, "provider_practice"),
+            self.engine.begin() as connection,
+        ):
+            create_policies.create_policies_no_commit(
+                self._owned_view_base(scenario.LOOKUP_RLS_OWNER), connection
+            )
+
+    def test_owning_the_tables_through_a_role_counts(self) -> None:
+        """A view owner that inherits the role owning the tables it reads
+        bypasses their RLS when it is not forced."""
+        with self.engine.begin() as connection:
+            scenario.drop_policies(connection)
+            connection.execute(sa.text("CREATE ROLE lookup_table_owner"))
+            connection.execute(
+                sa.text("CREATE ROLE lookup_member IN ROLE lookup_table_owner")
+            )
+            connection.execute(
+                sa.text("GRANT CREATE ON SCHEMA public TO lookup_member")
+            )
+            connection.execute(
+                sa.text("ALTER TABLE provider_practice OWNER TO lookup_table_owner")
+            )
+        try:
+            base = self._owned_view_base("lookup_member")
+            base.metadata.info["rls_modes"]["provider_practice"] = policy.RlsMode.enable
+            with self.engine.begin() as connection:
+                create_policies.create_policies_no_commit(base, connection)
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text("ALTER TABLE provider_practice FORCE ROW LEVEL SECURITY")
+                )
+                with self.assertRaises(lookup.LookupOwnerError):
+                    create_policies.create_policies_no_commit(
+                        self._owned_view_base("lookup_member"), connection
+                    )
+        finally:
+            with self.engine.begin() as connection:
+                scenario.drop_policies(connection)
+                connection.execute(
+                    sa.text("ALTER TABLE provider_practice OWNER TO CURRENT_USER")
+                )
+                connection.execute(sa.text("DROP OWNED BY lookup_member"))
+                connection.execute(sa.text("DROP ROLE lookup_member"))
+                connection.execute(sa.text("DROP ROLE lookup_table_owner"))
+
     def test_helpers_are_created_in_the_current_schema(self) -> None:
         """A helper of the same name elsewhere on the search_path (which
         reads that schema's tables) does not stand in for it."""
@@ -658,6 +754,8 @@ class AlembicTests(unittest.TestCase):
             kinds,
             [("CreateSessionLookupOp", "VIEW"), ("DropSessionLookupOp", "FUNCTION")],
         )
+        # The view owners are checked last, once RLS is set.
+        self.assertIsInstance(ops[-1], alembic_ops.CheckSessionLookupOwnersOp)
         drop_index = next(
             i
             for i, op in enumerate(ops)

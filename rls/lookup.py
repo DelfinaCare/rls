@@ -59,8 +59,9 @@ class LookupOwnerError(RuntimeError):
 
 
 # The tables a view reads whose policies its owner is subject to: the owner
-# is not a superuser, has no BYPASSRLS, and does not own the table (or owns
-# it with FORCE ROW LEVEL SECURITY).
+# is not a superuser, has no BYPASSRLS, and does not own the table, directly
+# or through an inherited role membership (or owns it with FORCE ROW LEVEL
+# SECURITY).
 _VIEW_OWNER_CHECK = (
     "SELECT DISTINCT c.oid::regclass::text FROM pg_class v "
     "JOIN pg_rewrite r ON r.ev_class = v.oid "
@@ -70,7 +71,8 @@ _VIEW_OWNER_CHECK = (
     "JOIN pg_roles o ON o.oid = v.relowner "
     "WHERE v.oid = CAST(:view AS regclass) AND c.relrowsecurity "
     "AND NOT (o.rolsuper OR o.rolbypassrls "
-    "OR (c.relowner = o.oid AND NOT c.relforcerowsecurity)) ORDER BY 1"
+    "OR (pg_has_role(o.oid, c.relowner, 'USAGE') AND NOT c.relforcerowsecurity)) "
+    "ORDER BY 1"
 )
 
 
@@ -78,23 +80,31 @@ def check_view_owner(connection: sqlalchemy.Connection, ddl: HelperDDL) -> None:
     """Raise ``LookupOwnerError`` if the view ``ddl`` created is owned by a
     role subject to the policies of the tables it reads.
 
+    Run it once the tables have their final row level security settings.
+
     Such a view gives no planning benefit (Postgres plans those policies
     again) and evaluates them as its owner rather than as the session's
     role.  This package assumes migrations run as an administrator, or that
     ``owner`` names a role with BYPASSRLS.
     """
-    if ddl.kind is not HelperKind.view:
-        return
-    tables = (
-        connection.execute(
-            sqlalchemy.text(_VIEW_OWNER_CHECK), {"view": ddl.qualified_name}
+    if ddl.kind is HelperKind.view:
+        check_view_owners(connection, [ddl.qualified_name])
+
+
+def check_view_owners(
+    connection: sqlalchemy.Connection, views: abc.Sequence[str]
+) -> None:
+    """``check_view_owner`` for the views named (qualified, quoted)."""
+    for view in views:
+        tables = (
+            connection.execute(sqlalchemy.text(_VIEW_OWNER_CHECK), {"view": view})
+            .scalars()
+            .all()
         )
-        .scalars()
-        .all()
-    )
-    if tables:
+        if not tables:
+            continue
         raise LookupOwnerError(
-            f"The owner of session lookup view {ddl.qualified_name} is subject "
+            f"The owner of session lookup view {view} is subject "
             f"to the row level security of {tables}. Create it as an "
             "administrator (a superuser or a role with BYPASSRLS), or pass an "
             "owner that bypasses row level security."
