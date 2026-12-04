@@ -942,3 +942,13 @@ AND <membership>`), which costs nothing, and still keeps the access set from run
 while the value is unset. For the two- and three-table access sets of the care
 platform schema the difference is small (view: 1.5 → 1.4 ms planning for
 the one-row `UPDATE` at 10,000 accounts).
+
+The function or view still checks the value itself, for roles that select
+from it directly, but through its key: `CASE WHEN <value> IS NOT NULL THEN
+key END IS NOT NULL` on the key of the (flattened) query. A condition that
+references a column does not slow the join planning. For an eight-table
+view used in a membership test, planning is 2.5 ms both with and without it
+(29 ms with a bare `<value> IS NOT NULL`), execution is unchanged, and the
+plan keeps all eight index scans. While the value is unset, the view returns
+no keys even for a query that is not strict in the value. Without the check,
+`... = coalesce(<value>, staff_id)` returned all 10,000.

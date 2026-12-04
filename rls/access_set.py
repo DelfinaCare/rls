@@ -336,8 +336,26 @@ class AccessSet:
                 "access set; nested access sets are not supported. Write the inner "
                 "condition into the query instead."
             )
+        # The database object returns no keys while a context value is
+        # unset, so that a role selecting from it directly gets nothing even
+        # from a query that is not strict in the value (e.g. one using
+        # coalesce()).  The check references the key: a condition without
+        # column references in a query that joins several tables makes
+        # Postgres plan the joins far longer (20x for 8 tables), while this
+        # one costs nothing, and Postgres still flattens the derived table.
+        # A NULL key never matches a membership test, so dropping NULL keys
+        # changes nothing else.
+        keys = select.subquery(f"{_OBJECT_PREFIX}keys")
+        guarded = sqlalchemy.select(keys.c[VIEW_KEY_COLUMN]).where(
+            sql.case(
+                (
+                    sql.and_(*(value.is_not(None) for value in values)),
+                    keys.c[VIEW_KEY_COLUMN],
+                )
+            ).is_not(None)
+        )
         query_sql = str(
-            select.compile(
+            guarded.compile(
                 dialect=policy._POSTGRES_DIALECT,
                 compile_kwargs={"literal_binds": True},
             )

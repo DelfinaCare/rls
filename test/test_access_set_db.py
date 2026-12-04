@@ -383,6 +383,44 @@ class PolicyShapeTests(unittest.TestCase):
                 )
                 self.assertEqual(counts, {"unset": 0, "patient": 3})
 
+    def test_selecting_from_the_helper_gives_no_keys_while_unset(self) -> None:
+        """A role granted the helper can call it directly, without the
+        policy's unset-value check; the helper has its own, so even a query
+        that is not strict in the value (coalesce) returns nothing."""
+        sessions = {"unset": {}, "patient": {"account_id": str(scenario.PATIENT)}}
+        account = scenario.T_ACCOUNT.c.id
+        queries = {
+            "not strict": lambda a: sa.select(account).where(
+                account == sa.func.coalesce(a, account)
+            ),
+            "aggregate": lambda a: sa.select(
+                sa.func.coalesce(sa.func.max(account), 1)
+            ).where(account == a),
+        }
+        for strategy in (access_set.Strategy.function, access_set.Strategy.view):
+            for label, query in queries.items():
+                with self.subTest(strategy=strategy, query=label):
+                    used = access_set.AccessSet.from_sqla(
+                        "direct", query, [scenario.ACCOUNT_ID], strategy
+                    )
+                    self._count(
+                        "note", _membership(used, scenario.T_NOTE.c.account_id), {}
+                    )
+                    ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+                    source = (
+                        f"{ddl.qualified_name}()"
+                        if strategy is access_set.Strategy.function
+                        else ddl.qualified_name
+                    )
+                    counts = {}
+                    for name, settings in sessions.items():
+                        with self.engine.connect() as connection, connection.begin():
+                            scenario.set_session(connection, settings)
+                            counts[name] = connection.execute(
+                                sa.text(f"SELECT count(*) FROM {source}")
+                            ).scalar_one()
+                    self.assertEqual(counts, {"unset": 0, "patient": 1})
+
     def test_negated_access_sets_agree_with_null_keys(self) -> None:
         """A patient without a guide has the key NULL; NOT contains() must
         allow every provider whatever the strategy."""

@@ -92,14 +92,20 @@ class RenderTests(unittest.TestCase):
                 self.assertIn(f") AS {alias} \nWHERE {alias}.set_key = ", sql_text)
 
     def test_the_unset_check_is_part_of_the_policy(self) -> None:
-        """contains() is false while a context value is unset; the check is
-        outside the access set's query (in a query joining several tables it
-        would make Postgres plan the joins far longer), and first, so the
-        access set does not run."""
+        """contains() is false while a context value is unset, and the check
+        comes first, so the access set does not run.  The database object
+        checks too, for roles that select from it directly, but through its
+        key: a condition without column references (in a query joining
+        several tables) would make Postgres plan the joins far longer."""
         for strategy in access_set.Strategy:
             with self.subTest(strategy):
                 used = _access_set(strategy)
-                self.assertNotIn("IS NOT NULL", used.query_sql)
+                self.assertNotIn(f"AND {SETTING} IS NOT NULL", used.query_sql)
+                self.assertIn(
+                    f"WHERE CASE WHEN ({SETTING} IS NOT NULL) THEN "
+                    "rls_access_set_keys.set_key END IS NOT NULL",
+                    used.query_sql,
+                )
                 expr = _policy(used).expr
                 self.assertIn(f"OR ({SETTING} IS NOT NULL AND ", expr)
 
@@ -342,7 +348,8 @@ class DDLTests(unittest.TestCase):
             create.startswith(
                 f"CREATE FUNCTION {ddl.name}() RETURNS SETOF INTEGER LANGUAGE sql "
                 "STABLE PARALLEL SAFE SET search_path = pg_catalog, pg_temp\n"
-                "BEGIN ATOMIC\nSELECT members.account_id AS set_key"
+                "BEGIN ATOMIC\nSELECT rls_access_set_keys.set_key \n"
+                "FROM (SELECT members.account_id AS set_key"
             )
         )
         self.assertNotIn("SECURITY DEFINER", create)
@@ -385,7 +392,8 @@ class DDLTests(unittest.TestCase):
         self.assertTrue(
             ddl.create[0].startswith(
                 f"CREATE VIEW {ddl.name} (set_key) WITH (security_barrier) AS\n"
-                "SELECT members.account_id AS set_key"
+                "SELECT rls_access_set_keys.set_key \n"
+                "FROM (SELECT members.account_id AS set_key"
             )
         )
         self.assertIn(f"'{ddl.name}'::regclass", ddl.create[1])
