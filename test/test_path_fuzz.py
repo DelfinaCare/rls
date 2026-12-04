@@ -160,6 +160,8 @@ class Case:
     drift: tuple[str, str] | None = None
     strategy: str = "auto"
     sessions: list[dict[str, typing.Any]] = dataclasses.field(default_factory=list)
+    # The policies of a later migration: the same, plus some (None: none).
+    mutated: dict[str, list[PolicySpec]] | None = None
 
     @property
     def tables(self) -> list[str]:
@@ -197,6 +199,10 @@ class Case:
             for index, spec in enumerate(specs):
                 lines.append(f"  {table} p{index}: {spec.describe()}")
         lines.append(f"  fz_r3 grants: {self.grants}")
+        for table, specs in (self.mutated or {}).items():
+            for index, spec in enumerate(specs):
+                if index >= len(self.policies.get(table, [])):
+                    lines.append(f"  then {table} p{index}: {spec.describe()}")
         return "\n".join(lines)
 
 
@@ -535,6 +541,20 @@ def generate(seed: int) -> Case:
                 "inserts": inserts,
             }
         )
+    # A later migration adding policies, applied to the same database: what
+    # the first one created (helpers, earlier versions of policies) must not
+    # outlive what the second one declares.
+    extra = random.Random(seed + 1_000_003)
+    if extra.random() < 0.5:
+        first = {table: list(specs) for table, specs in case.policies.items()}
+        for _ in range(extra.randint(1, 3)):
+            table = extra.choice(case.tables)
+            for _ in range(10):
+                if _add(case, table, _policy(extra, case, table)):
+                    break
+        if extra.random() < 0.5:
+            _mirror(extra, case)
+        case.mutated, case.policies = case.policies, first
     return case
 
 
@@ -1006,6 +1026,7 @@ class Stats:
     ref_errors: int = 0
     rows: int = 0
     inserted: int = 0
+    reruns: int = 0
 
 
 class PathFuzzTests(unittest.TestCase):
@@ -1039,30 +1060,57 @@ class PathFuzzTests(unittest.TestCase):
             connection.execute(sa.text(f"CREATE DATABASE {name}"))
         return sa.create_engine(self.url.set(database=name), poolclass=pool.NullPool)
 
-    def run_case(self, seed: int, stats: Stats) -> list[str]:
-        case = generate(seed)
+    def _resolve(self, case: Case) -> type[orm.DeclarativeBase] | None:
+        """The case's models, resolved; None if the library rejects a path
+        outright (e.g. one that reads a table twice once pass-through tables
+        are left out)."""
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", paths.PathPolicyWarning)
             base = build_models(case)
             try:
                 orm.configure_mappers()
-                resolved = policy.resolved_policies(base.metadata)
+                policy.resolved_policies(base.metadata)
             except ValueError:
-                # A path the library rejects outright (e.g. one that reads a
-                # table twice once pass-through tables are left out).
-                stats.skipped_cases += 1
-                return []
-        stats.cases += 1
-        for policies in resolved.values():
+                return None
+        return base
+
+    def _apply_and_compare(
+        self,
+        case: Case,
+        base: type[orm.DeclarativeBase],
+        lib_engine: sa.Engine,
+        stats: Stats,
+    ) -> list[str] | None:
+        """Create the policies in ``lib`` and compare it with fresh
+        references; None if the library refused (with drift)."""
+        for policies in policy.resolved_policies(base.metadata).values():
             for p in policies:
                 for used in getattr(p, "access_sets", ()):
                     stats.strategies[used.strategy.value] = (
                         stats.strategies.get(used.strategy.value, 0) + 1
                     )
         stats.left_out += len(paths.path_assumptions(base.metadata).keys)
-
+        with lib_engine.begin() as connection:
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", paths.PathPolicyWarning)
+                    create_policies.create_policies_no_commit(base, connection)
+            except paths.PathAssumptionError as error:
+                if case.drift is None:
+                    return [f"rejected without drift ({error}):\n{case.describe()}"]
+                stats.rejected += 1
+                return None
+            unused = connection.execute(
+                sa.text(create_policies._UNUSED_ACCESS_SETS),
+                {
+                    "schemas": ["public", SCHEMA],
+                    "marker": access_set.ACCESS_SET_MARKER,
+                },
+            ).all()
+        problems = [
+            f"helper no policy uses left in the database: {row[1]}" for row in unused
+        ]
         ref_engine = self._database("fz_ref")
-        lib_engine = self._database("fz_lib")
         r3_engine = self._database("fz_ref_r3")
         try:
             with ref_engine.begin() as connection:
@@ -1071,23 +1119,11 @@ class PathFuzzTests(unittest.TestCase):
             with r3_engine.begin() as connection:
                 _prepare(connection, case, base)
                 _create_reference(connection, case, for_r3=True)
-            with lib_engine.begin() as connection:
-                _prepare(connection, case, base)
-                try:
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore", paths.PathPolicyWarning)
-                        create_policies.create_policies_no_commit(base, connection)
-                except paths.PathAssumptionError as error:
-                    if case.drift is None:
-                        return [f"rejected without drift ({error}):\n{case.describe()}"]
-                    stats.rejected += 1
-                    return []
             ref = _observe(ref_engine, case)
             lib = _observe(lib_engine, case)
             ref_r3 = _observe(r3_engine, case, ("fz_r3",))
         finally:
             ref_engine.dispose()
-            lib_engine.dispose()
             r3_engine.dispose()
         stats.ref_errors += sum(isinstance(v, str) for v in ref.values())
         stats.lib_errors += sum(isinstance(v, str) for v in lib.values())
@@ -1097,10 +1133,34 @@ class PathFuzzTests(unittest.TestCase):
             if k[3] != "insert" and not isinstance(v, str)
         )
         stats.inserted += sum(v == INSERTED for v in lib.values())
-        problems = compare(case, ref, lib, ref_r3)
+        problems += compare(case, ref, lib, ref_r3)
         if problems:
             return [case.describe(), *problems[:10]]
         return []
+
+    def run_case(self, seed: int, stats: Stats) -> list[str]:
+        case = generate(seed)
+        base = self._resolve(case)
+        if base is None:
+            stats.skipped_cases += 1
+            return []
+        stats.cases += 1
+        lib_engine = self._database("fz_lib")
+        try:
+            with lib_engine.begin() as connection:
+                _prepare(connection, case, base)
+            problems = self._apply_and_compare(case, base, lib_engine, stats)
+            if problems is None or problems or case.mutated is None:
+                return problems or []
+            second = dataclasses.replace(case, policies=case.mutated, mutated=None)
+            later = self._resolve(second)
+            if later is None:
+                return []
+            stats.reruns += 1
+            problems = self._apply_and_compare(second, later, lib_engine, stats)
+            return ["after a later migration:", *problems] if problems else []
+        finally:
+            lib_engine.dispose()
 
     def test_paths_never_allow_more_than_the_hand_written_policies(self) -> None:
         stats = Stats()
@@ -1119,6 +1179,7 @@ class PathFuzzTests(unittest.TestCase):
             self.assertGreater(stats.left_out, 0)
             self.assertGreater(stats.ref_errors, 0)
             self.assertGreater(stats.inserted, 0)
+            self.assertGreater(stats.reruns, 0)
 
 
 if __name__ == "__main__":

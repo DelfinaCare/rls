@@ -98,37 +98,8 @@ def check_object_owners(
     name, owner as rendered in ``OWNER TO``, or None); objects that do not
     exist are skipped."""
     for kind, qualified_name, expected in objects:
-        if AccessSetKind(kind) is AccessSetKind.function:
-            catalog, column, cast = "pg_proc", "proowner", "regprocedure"
-            name = f"{qualified_name}()"
-        else:
-            catalog, column, cast = "pg_class", "relowner", "regclass"
-            name = qualified_name
-        if expected is None:
-            trusted = "r.rolsuper OR r.rolbypassrls OR r.rolname = current_user"
-            params = {"name": name}
-        elif expected.upper() in ("CURRENT_USER", "CURRENT_ROLE", "SESSION_USER"):
-            # A keyword, resolved by Postgres as in OWNER TO.
-            trusted = f"r.rolname = {expected.lower()}"
-            params = {"name": name}
-        else:
-            trusted = "r.rolname = :expected"
-            params = {
-                "name": name,
-                "expected": (
-                    expected[1:-1].replace('""', '"')
-                    if expected.startswith('"')
-                    else expected
-                ),
-            }
-        row = connection.execute(
-            sqlalchemy.text(
-                f"SELECT r.rolname, {trusted} "
-                f"FROM {catalog} o JOIN pg_roles r ON r.oid = o.{column} "
-                f"WHERE o.oid = to_{cast}(:name)"
-            ),
-            params,
-        ).one_or_none()
+        name, sql, params = _object_owner_query(kind, qualified_name, expected)
+        row = connection.execute(sqlalchemy.text(sql), params).one_or_none()
         if row is None:
             continue
         owner, ok = row
@@ -143,6 +114,74 @@ def check_object_owners(
             )
             + ", so this package did not create it. Drop it as an administrator."
         )
+
+
+def _object_owner_query(
+    kind: str, qualified_name: str, expected: str | None
+) -> tuple[str, str, dict[str, str]]:
+    """The object's name as Postgres resolves it, and a query of its owner
+    and whether that owner is trusted (no row if it does not exist)."""
+    if AccessSetKind(kind) is AccessSetKind.function:
+        catalog, column, cast = "pg_proc", "proowner", "regprocedure"
+        name = f"{qualified_name}()"
+    else:
+        catalog, column, cast = "pg_class", "relowner", "regclass"
+        name = qualified_name
+    params = {"name": name}
+    if expected is None:
+        trusted = "r.rolsuper OR r.rolbypassrls OR r.rolname = current_user"
+    elif expected.upper() in ("CURRENT_USER", "CURRENT_ROLE", "SESSION_USER"):
+        # A keyword, resolved by Postgres as in OWNER TO.
+        trusted = f"r.rolname = {expected.lower()}"
+    else:
+        trusted = "r.rolname = :expected"
+        params["expected"] = (
+            expected[1:-1].replace('""', '"') if expected.startswith('"') else expected
+        )
+    sql = (
+        f"SELECT r.rolname, {trusted} "
+        f"FROM {catalog} o JOIN pg_roles r ON r.oid = o.{column} "
+        f"WHERE o.oid = to_{cast}(:name)"
+    )
+    return name, sql, params
+
+
+def owner_violations(
+    views: abc.Sequence[str],
+    objects: abc.Sequence[tuple[str, str, str | None]],
+) -> list[tuple[str, dict[str, str], str]]:
+    """What ``check_object_owners`` and ``check_view_owners`` check, as
+    (query returning true if the check fails, its parameters, message), for
+    migrations rendered as SQL, which cannot run them."""
+    checks = []
+    for kind, qualified_name, expected in objects:
+        name, sql, params = _object_owner_query(kind, qualified_name, expected)
+        checks.append(
+            (
+                (
+                    f"SELECT EXISTS (SELECT 1 FROM ({sql}) q (owner, trusted) "
+                    "WHERE NOT q.trusted)"
+                ),
+                params,
+                (
+                    f"The access set object {name} is owned by a role this package "
+                    "does not trust (see rls.access_set.check_object_owner)."
+                ),
+            )
+        )
+    for view in views:
+        checks.append(
+            (
+                f"SELECT EXISTS ({_VIEW_OWNER_CHECK})",
+                {"view": view},
+                (
+                    f"The owner of access set view {view} is subject to the row "
+                    "level security of a table it reads (see "
+                    "rls.access_set.check_view_owner)."
+                ),
+            )
+        )
+    return checks
 
 
 def _owner_name(create: abc.Sequence[str]) -> str | None:

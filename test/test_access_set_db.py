@@ -5,9 +5,11 @@ policies.  Every way of writing them must let every kind of session read,
 update and insert exactly the same rows as the hand-written policies.
 """
 
+import io
 import re
 import typing
 import unittest
+import warnings
 
 import sqlalchemy as sa
 import testing.postgresql
@@ -24,6 +26,7 @@ from rls import create_policies
 from rls import paths
 from rls import policy
 from rls import register
+from test import test_paths
 
 SIZES = scenario.Sizes.for_accounts(600)
 INSERT_ACCOUNTS = [1, 67, 77, 80, 81, 82, 100, 300]
@@ -937,6 +940,119 @@ class PolicyShapeTests(unittest.TestCase):
                 connection.execute(sa.text("DROP OWNED BY access_set_member"))
                 connection.execute(sa.text("DROP ROLE access_set_member"))
                 connection.execute(sa.text("DROP ROLE access_set_table_owner"))
+
+    def test_helpers_no_policy_uses_are_dropped(self) -> None:
+        """doc's staff policy reads a view until team_staff gets a
+        restrictive policy, then auto writes it inline: the view, still
+        granted and bypassing row level security, must not stay behind."""
+        base = test_paths._models()
+        staff = test_paths._resolved(base, "doc")["staff"]
+        ddl = typing.cast(access_set.AccessSetDDL, staff.access_sets[0].ddl)
+        self.assertIs(ddl.kind, access_set.AccessSetKind.view)
+
+        def team_staff_policies() -> list[typing.Any]:
+            return [
+                policy.Policy.from_path(
+                    "staff", condition_arg=test_paths.STAFF_ID, name="own"
+                ),
+                policy.Policy.from_sqla(
+                    expr=lambda: sa.false(),
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                    policy_type=policy.PolicyType.restrictive,
+                    name="none",
+                ),
+            ]
+
+        flipped = test_paths._models(team_staff_policies=team_staff_policies)
+
+        def exists() -> bool:
+            with self.engine.connect() as connection:
+                return connection.execute(
+                    sa.text("SELECT to_regclass(:name) IS NOT NULL"),
+                    {"name": ddl.qualified_name},
+                ).scalar_one()
+
+        try:
+            with self.engine.begin() as connection:
+                base.metadata.create_all(connection)
+                create_policies.create_policies_no_commit(base, connection)
+            self.assertTrue(exists())
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", paths.PathPolicyWarning)
+                with self.engine.begin() as connection:
+                    create_policies.create_policies_no_commit(flipped, connection)
+            self.assertFalse(exists())
+        finally:
+            with self.engine.begin() as connection:
+                tables = ", ".join(base.metadata.tables)
+                connection.execute(sa.text(f"DROP TABLE {tables} CASCADE"))
+
+    def test_offline_migrations_check_in_the_script(self) -> None:
+        """alembic upgrade --sql cannot check the database: the script does,
+        raising if what path policies rely on does not hold."""
+        buffer = io.StringIO()
+        context = migration.MigrationContext.configure(
+            dialect_name="postgresql",
+            opts={"as_sql": True, "output_buffer": buffer},
+        )
+        operations = typing.cast(
+            alembic_ops.RLSOp, alembic_operations.Operations(context)
+        )
+        operations.check_rls_access_set_owners(
+            [],
+            tables=[("off_parent", False)],
+            keys=[("off_child", "parent_id", "off_parent", "id")],
+        )
+        statements = [s for s in buffer.getvalue().split(";\n") if s.strip()]
+        self.assertEqual(len(statements), 3)
+        with self.engine.begin() as connection:
+            connection.execute(sa.text("CREATE TABLE off_parent (id int PRIMARY KEY)"))
+            connection.execute(
+                sa.text(
+                    "CREATE TABLE off_child (id int PRIMARY KEY, parent_id int "
+                    "CONSTRAINT off_fk REFERENCES off_parent (id))"
+                )
+            )
+        try:
+
+            def run() -> None:
+                with self.engine.begin() as connection:
+                    for statement in statements:
+                        connection.exec_driver_sql(statement)
+
+            run()
+            for change, undo, message in (
+                (
+                    "ALTER TABLE off_child ALTER CONSTRAINT off_fk DEFERRABLE",
+                    "ALTER TABLE off_child ALTER CONSTRAINT off_fk NOT DEFERRABLE",
+                    "no validated, non-deferrable foreign key",
+                ),
+                (
+                    "ALTER TABLE off_parent ENABLE ROW LEVEL SECURITY",
+                    "ALTER TABLE off_parent DISABLE ROW LEVEL SECURITY",
+                    "no declared policies",
+                ),
+                (
+                    (
+                        "CREATE POLICY hide ON off_parent AS RESTRICTIVE FOR SELECT "
+                        "USING (false)"
+                    ),
+                    "DROP POLICY hide ON off_parent",
+                    "restrictive policies",
+                ),
+            ):
+                with self.subTest(change):
+                    with self.engine.begin() as connection:
+                        connection.execute(sa.text(change))
+                    with self.assertRaisesRegex(sa.exc.DBAPIError, message):
+                        run()
+                    with self.engine.begin() as connection:
+                        connection.execute(sa.text(undo))
+                    run()
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(sa.text("DROP TABLE off_child, off_parent"))
 
     def test_helpers_are_created_in_the_current_schema(self) -> None:
         """A helper of the same name elsewhere on the search_path (which

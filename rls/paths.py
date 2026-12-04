@@ -56,6 +56,12 @@ class _Assumptions:
     policy: typing.Any
     tables: frozenset[str]
     keys: frozenset[tuple[str, str, str, str]]
+    # What the proof decided, to be proven again against the declarations
+    # as they are when the database is checked: the mapper the policy was
+    # resolved with, the steps it left out and whether it chose a view.
+    mapper: typing.Any = None
+    skipped: frozenset[int] = frozenset()
+    view: bool = False
 
 
 class PathAssumptionError(ValueError):
@@ -110,6 +116,7 @@ def path_assumptions(metadata: sqlalchemy.MetaData) -> PathAssumptions:
     for (owner, _), assumed in metadata.info.get(ASSUMPTIONS_KEY, {}).items():
         # Only the policies still declared: resolving again replaces them.
         if any(p is assumed.policy for p in declarations.get(owner, ())):
+            assumed.policy._recheck(assumed)
             tables |= assumed.tables
             keys |= assumed.keys
 
@@ -184,6 +191,63 @@ def check_path_assumptions(
                 "view, assuming the session sees all of its rows. Disable row "
                 "level security on it, or declare its policies."
             )
+
+
+def assumption_violations(
+    assumptions: PathAssumptions,
+) -> list[tuple[str, dict[str, str], str]]:
+    """What ``check_path_assumptions`` checks, as (query returning true if
+    the check fails, its parameters, message), for migrations rendered as
+    SQL, which cannot run it."""
+    checks = []
+    for source, column, target, target_column in assumptions.keys:
+        checks.append(
+            (
+                f"SELECT NOT ({_RELIED_KEY})",
+                {
+                    "table": source,
+                    "target": target,
+                    "column": column,
+                    "target_column": target_column,
+                },
+                (
+                    f"Path policies leave {target} out because {source}.{column} "
+                    "references it, but the database has no validated, "
+                    "non-deferrable foreign key on that column."
+                ),
+            )
+        )
+    for name, declared in assumptions.tables:
+        checks.append(
+            (
+                (
+                    "SELECT EXISTS (SELECT 1 FROM pg_policy p "
+                    "WHERE p.polrelid = to_regclass(:table) AND NOT p.polpermissive "
+                    "AND p.polcmd IN ('r', '*'))"
+                ),
+                {"table": name},
+                (
+                    f"Table {name} has restrictive policies the models do not "
+                    "declare, which path policies would bypass."
+                ),
+            )
+        )
+        if not declared:
+            checks.append(
+                (
+                    (
+                        "SELECT coalesce((SELECT c.relrowsecurity FROM pg_class c "
+                        "WHERE c.oid = to_regclass(:table)), false)"
+                    ),
+                    {"table": name},
+                    (
+                        f"Table {name} has row level security enabled but no "
+                        "declared policies; path policies assume the session sees "
+                        "all of its rows."
+                    ),
+                )
+            )
+    return checks
 
 
 class PathPolicyWarning(UserWarning):
@@ -271,11 +335,16 @@ def _is_unique(column: sqlalchemy.Column) -> bool:
     )
 
 
-def _mappers(mapper: orm.Mapper) -> dict[typing.Any, orm.Mapper]:
-    """The mappers of ``mapper``'s registry, by table."""
-    return {
-        m.local_table: m for m in mapper.registry.mappers if m.local_table is not None
-    }
+def _mappers(mapper: orm.Mapper) -> dict[typing.Any, orm.Mapper | None]:
+    """The mappers of ``mapper``'s registry, by table; None for a table
+    several classes map, whose relationships (read to prove a policy of the
+    table) could differ from those it was declared with."""
+    found: dict[typing.Any, orm.Mapper | None] = {}
+    for m in mapper.registry.mappers:
+        if m.local_table is None:
+            continue
+        found[m.local_table] = None if m.local_table in found else m
+    return found
 
 
 def _declared(
@@ -598,7 +667,7 @@ class PathPolicy(policy.RelationshipPolicy):
             "roles": self.roles,
         }
         if not chain.steps:
-            self._assume(own_table, relied, keys)
+            self._assume(own_table, relied, keys, mapper, skipped, view=False)
             column = policy._policy_table_column(chain.start)
             return policy.Policy.from_sqla(
                 expr=lambda value: allowed(column == value),
@@ -609,12 +678,14 @@ class PathPolicy(policy.RelationshipPolicy):
         owner = typing.cast(sqlalchemy.Table, mapper.local_table).metadata.info.get(
             ACCESS_SET_OWNER_KEY
         )
+        proven_view = False
         if strategy is None:
             strategy = self._auto_strategy(mapper, raw, chain)
             if strategy is access_set.Strategy.view:
                 # Read without their policies, likewise.
                 relied |= {step.table.fullname for step in chain.steps}
-        self._assume(own_table, relied, keys)
+                proven_view = True
+        self._assume(own_table, relied, keys, mapper, skipped, view=proven_view)
         set_name = re.sub(
             r"[^a-z0-9_]",
             "_",
@@ -655,12 +726,43 @@ class PathPolicy(policy.RelationshipPolicy):
         table: sqlalchemy.Table,
         tables: set[str],
         keys: set[tuple[str, str, str, str]],
+        mapper: orm.Mapper,
+        skipped: abc.Iterable[int],
+        view: bool,
     ) -> None:
         """Record what this policy assumes of the database, replacing what
         an earlier resolution of it assumed."""
         table.metadata.info.setdefault(ASSUMPTIONS_KEY, {})[
             (table.fullname, id(self))
-        ] = _Assumptions(self, frozenset(tables), frozenset(keys))
+        ] = _Assumptions(
+            self, frozenset(tables), frozenset(keys), mapper, frozenset(skipped), view
+        )
+
+    def _recheck(self, assumed: _Assumptions) -> None:
+        """Raise ``PathAssumptionError`` if, under the current declarations,
+        a table this policy left out, or a view it chose, is no longer
+        proven exact.  Declarations can change after the policies were
+        resolved (``register.table_policies`` called later, a policy
+        appended to a declared list, a link policy generated for a model
+        mapped later), and resolving only happens once."""
+        mapper = assumed.mapper
+        raw = self._raw_chain(mapper)
+        reasons = [
+            reason
+            for index in sorted(assumed.skipped)
+            if (reason := self._hidden(mapper, raw, index)) is not None
+        ]
+        if assumed.view and (reason := self._unprovable(mapper, raw)) is not None:
+            reasons.append(reason)
+        if reasons:
+            raise PathAssumptionError(
+                f"The path policy {list(self.path)} on "
+                f"{mapper.local_table.description!r} was resolved leaving tables "
+                "out or reading them through a view, but the declarations it "
+                f"relied on changed since: {'; '.join(reasons)}. Declare every "
+                "policy before the policies are first resolved (with the "
+                "mappers)."
+            )
 
     def _auto_strategy(
         self, mapper: orm.Mapper, raw: _Chain, chain: _Chain

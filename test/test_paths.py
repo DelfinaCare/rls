@@ -547,6 +547,87 @@ class StrategyTests(unittest.TestCase):
         after = paths.path_assumptions(Base.metadata)
         self.assertEqual(after, paths.PathAssumptions())
 
+    def test_declarations_changed_after_resolving_are_rejected(self) -> None:
+        """What a path left out, or read through a view, must still be proven
+        by the declarations as they are when the database is checked:
+        resolving happens once."""
+        # team has no policies, so member's and doc's paths leave it out.
+        some = policy.Policy.from_sqla(
+            expr=lambda: sa.literal_column("team.id") != 10,
+            condition_args=[],
+            cmd=policy.Command.select,
+            name="some",
+        )
+        every = policy.Policy.from_sqla(
+            expr=sa.true,
+            condition_args=[],
+            cmd=policy.Command.select,
+            allow_bypass_rls=False,
+            name="all",
+        )
+        for late, proven in ((some, False), (every, True)):
+            with self.subTest(late.name):
+                base = _models()
+                self.assertEqual(
+                    _strategies(_resolved(base, "doc")["staff"]),
+                    [access_set.Strategy.view],
+                )
+                register.table_policies(base.metadata.tables["team"], [late])
+                if proven:
+                    paths.path_assumptions(base.metadata)
+                else:
+                    with self.assertRaisesRegex(
+                        paths.PathAssumptionError, "'team' has no"
+                    ):
+                        paths.path_assumptions(base.metadata)
+        # Removing the policy that proved doc's view exact.
+        base = _models()
+        _resolved(base, "doc")
+        team_staff = next(
+            m.class_
+            for m in base.registry.mappers
+            if typing.cast(sa.Table, m.local_table).name == "team_staff"
+        )
+        team_staff.__rls_policies__.clear()
+        with self.assertRaisesRegex(paths.PathAssumptionError, "'team_staff'"):
+            paths.path_assumptions(base.metadata)
+
+    def test_tables_mapped_by_several_classes_are_unprovable(self) -> None:
+        """Their relationships could differ from the ones their policies were
+        declared with, so they are not left out (nor read by a view)."""
+        account_arg = policy.ConditionArg(comparator_name="account_id", type=sa.Integer)
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class Account(Base):
+            __tablename__ = "account"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_primary_key(account_arg, name="own")
+            ]
+
+        class AccountAgain(Base):
+            __table__ = Account.__table__
+
+        class Note(Base):
+            __tablename__ = "note"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            account_id: orm.Mapped[int] = orm.mapped_column(sa.ForeignKey("account.id"))
+            account: orm.Mapped[Account] = orm.relationship(viewonly=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path("account", condition_arg=account_arg)
+            ]
+
+        self.assertIsNotNone(AccountAgain)
+        (p,) = policy.resolved_policies(Base.metadata)["note"]
+        self.assertEqual(
+            _strategies(typing.cast(policy.Policy, p)), [access_set.Strategy.function]
+        )
+        self.assertEqual(paths.path_assumptions(Base.metadata), paths.PathAssumptions())
+
     def test_only_immediate_single_column_foreign_keys_skip_tables(self) -> None:
         metadata = sa.MetaData()
         target = sa.Table(

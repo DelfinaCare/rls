@@ -355,7 +355,24 @@ def check_rls_access_set_owners(
     operations: alembic_operations.Operations,
     operation: CheckAccessSetOwnersOp,
 ) -> None:
+    assumptions = paths.PathAssumptions(
+        tables=tuple((str(t[0]), bool(t[1])) for t in operation.tables),
+        keys=tuple(
+            (str(k[0]), str(k[1]), str(k[2]), str(k[3])) for k in operation.keys
+        ),
+    )
     if operations.migration_context.as_sql:
+        # The script runs later, against a database this cannot see: it
+        # checks the same, failing with an exception.
+        objects = [
+            (str(kind), str(name), owner)
+            for kind, name, owner in operation.objects  # type: ignore[misc]
+        ]
+        for query, params, message in [
+            *access_set.owner_violations(operation.views, objects),
+            *paths.assumption_violations(assumptions),
+        ]:
+            operations.execute(_escape_colons(_raise_if(query, params, message)))
         return
     connection = operations.get_bind()
     access_set.check_object_owners(
@@ -367,14 +384,23 @@ def check_rls_access_set_owners(
     )
     if operation.views:
         access_set.check_view_owners(connection, operation.views)
-    paths.check_path_assumptions(
-        connection,
-        paths.PathAssumptions(
-            tables=tuple((str(t[0]), bool(t[1])) for t in operation.tables),
-            keys=tuple(
-                (str(k[0]), str(k[1]), str(k[2]), str(k[3])) for k in operation.keys
-            ),
-        ),
+    paths.check_path_assumptions(connection, assumptions)
+
+
+def _raise_if(query: str, params: dict[str, str], message: str) -> str:
+    """A statement that raises ``message`` if ``query`` returns true."""
+    sql = str(
+        sa.text(query)
+        .bindparams(*(sa.bindparam(k, v, type_=sa.Text()) for k, v in params.items()))
+        .compile(
+            dialect=policy._POSTGRES_DIALECT, compile_kwargs={"literal_binds": True}
+        )
+    )
+    text = "'" + message.replace("'", "''").replace("%", "%%") + "'"
+    return (
+        "DO $rls_check$ BEGIN "
+        f"IF ({sql}) THEN RAISE EXCEPTION {text}; END IF; "
+        "END $rls_check$"
     )
 
 
