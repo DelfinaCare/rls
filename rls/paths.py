@@ -40,6 +40,8 @@ from rls import policy
 ACCESS_SET_OWNER_KEY = "rls_access_set_owner"
 # ``MetaData.info`` key: the policies declared on mapped tables, as declared.
 DECLARED_POLICIES_KEY = "rls_declared_policies"
+# ``MetaData.info`` key: the qualified names of the views path policies chose.
+CHOSEN_VIEWS_KEY = "rls_path_chosen_views"
 
 
 class PathPolicyWarning(UserWarning):
@@ -87,12 +89,14 @@ def _references(column: sqlalchemy.Column, target: sqlalchemy.Column) -> bool:
     a ``target`` row.  Deferrable constraints may be violated until the
     transaction commits, and a composite MATCH SIMPLE key is not checked
     while another of its columns is NULL, so only immediate single-column
-    keys count."""
+    keys count.  A key added ``NOT VALID`` does not check the rows already
+    in the table."""
     return any(
         fk.column is target
         and fk.constraint is not None
         and not fk.constraint.deferrable
         and len(fk.constraint.elements) == 1
+        and not fk.constraint.dialect_options["postgresql"]["not_valid"]
         for fk in column.foreign_keys
     )
 
@@ -159,6 +163,9 @@ def _compares_only(mapper: orm.Mapper, table: sqlalchemy.Table) -> bool:
         return False
     own = _mappers(mapper).get(table)
     for p in declared:
+        if isinstance(p, policy.ExternalPolicy):
+            # Managed elsewhere: it could read anything.
+            return False
         if getattr(p, "cmd", None) not in (policy.Command.select, policy.Command.all):
             continue
         if not isinstance(p, PathPolicy) or own is None or p._chain(own).steps:
@@ -373,6 +380,11 @@ class PathPolicy(policy.RelationshipPolicy):
             # is only proven exact for them).
             grant_to=self.roles if self.roles is not None else ("PUBLIC",),
         )
+        if self.strategy is None and strategy is access_set.Strategy.view:
+            # Checked against the database's policies once they are created.
+            ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+            metadata = typing.cast(sqlalchemy.Table, mapper.local_table).metadata
+            metadata.info.setdefault(CHOSEN_VIEWS_KEY, set()).add(ddl.qualified_name)
         start = chain.start
         return policy.Policy.from_sqla(
             expr=lambda: used.contains(start), condition_args=[], **common

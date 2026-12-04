@@ -3,6 +3,7 @@ from sqlalchemy import engine
 from sqlalchemy import orm
 
 from rls import access_set as access_set_module
+from rls import paths
 from rls import policy as policy_module
 
 
@@ -86,6 +87,19 @@ def create_policies_no_commit(
             ddl.qualified_name
             for ddl in helpers
             if ddl.kind is access_set_module.AccessSetKind.view
+        ],
+    )
+    # Policies no longer declared are not dropped here, so a view chosen
+    # because the tables it reads declare no restrictive policy could
+    # bypass one left in the database.
+    chosen = Base.metadata.info.get(paths.CHOSEN_VIEWS_KEY, set())
+    access_set_module.check_views_unrestricted(
+        connection,
+        [
+            ddl.qualified_name
+            for ddl in helpers
+            if ddl.kind is access_set_module.AccessSetKind.view
+            and ddl.qualified_name in chosen
         ],
     )
 

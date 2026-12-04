@@ -184,6 +184,39 @@ class EquivalenceTests(unittest.TestCase):
             transaction.rollback()
         return sum(bool(re.search(r"SubPlan|InitPlan", line)) for line in plan)
 
+    def test_chosen_views_reject_restrictions_left_in_the_database(self) -> None:
+        """create_policies_no_commit keeps policies that are no longer
+        declared; a view Policy.from_path chose would bypass a restrictive
+        one, so it fails.  Views chosen explicitly are the caller's call."""
+        self._apply("auto")
+        with self.engine.begin() as connection:
+            connection.execute(
+                sa.text(
+                    "CREATE POLICY stale ON provider_practice AS RESTRICTIVE "
+                    "FOR SELECT USING (true)"
+                )
+            )
+        self.addCleanup(self._drop_stale)
+        with (
+            self.assertRaisesRegex(
+                access_set.UndeclaredRestrictionError, "provider_practice: stale"
+            ),
+            self.engine.begin() as connection,
+        ):
+            create_policies.create_policies_no_commit(
+                scenario.build("auto"), connection
+            )
+        with self.engine.begin() as connection:
+            create_policies.create_policies_no_commit(
+                scenario.build("view"), connection
+            )
+
+    def _drop_stale(self) -> None:
+        with self.engine.begin() as connection:
+            connection.execute(
+                sa.text("DROP POLICY IF EXISTS stale ON provider_practice")
+            )
+
     def test_helpers_shrink_the_plan(self) -> None:
         """The plan, and the planning work, shrinks with helpers, including
         the ones Policy.from_path chooses."""

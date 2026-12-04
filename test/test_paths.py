@@ -185,6 +185,32 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(_strategies(member), [access_set.Strategy.inline])
         self.assertIn("EXISTS (SELECT 1 \nFROM team_staff", member.expr)
 
+    def test_one_table_with_external_policies_is_not_read_inline(self) -> None:
+        """A policy managed elsewhere could read other tables."""
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class Staff(Base):
+            __tablename__ = "staff"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            mentees: orm.Mapped[list[Member]] = orm.relationship(viewonly=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path("mentees", condition_arg=MEMBER_ID)
+            ]
+
+        class Member(Base):
+            __tablename__ = "member"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            mentor_id: orm.Mapped[int] = orm.mapped_column(sa.ForeignKey("staff.id"))
+            __rls_policies__: typing.ClassVar = [policy.ExternalPolicy(name="x")]
+
+        (p,) = policy.resolved_policies(Base.metadata)["staff"]
+        assert isinstance(p, policy.Policy)
+        self.assertEqual(_strategies(p), [access_set.Strategy.function])
+
     def test_one_table_with_other_policies_is_not_read_inline(self) -> None:
         def team_staff_policies() -> list[typing.Any]:
             return [
@@ -419,8 +445,14 @@ class StrategyTests(unittest.TestCase):
                 ["deferred"], ["target.id"], deferrable=True, initially="DEFERRED"
             ),
             sa.ForeignKeyConstraint(["a", "b"], ["target.id", "target.k"]),
+            sa.Column("unchecked", sa.Integer),
+            sa.ForeignKeyConstraint(
+                ["unchecked"], ["target.id"], postgresql_not_valid=True
+            ),
         )
         self.assertTrue(paths._references(source.c.plain, target.c.id))
+        # NOT VALID leaves the rows already in the table unchecked.
+        self.assertFalse(paths._references(source.c.unchecked, target.c.id))
         self.assertFalse(paths._references(source.c.deferred, target.c.id))
         self.assertFalse(paths._references(source.c.a, target.c.id))
 

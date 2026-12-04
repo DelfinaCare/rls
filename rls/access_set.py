@@ -111,6 +111,49 @@ def check_view_owners(
         )
 
 
+class UndeclaredRestrictionError(ValueError):
+    """A view ``Policy.from_path`` chose reads a table with a restrictive
+    policy the models do not declare, which the view would bypass."""
+
+
+_VIEW_RESTRICTIONS = (
+    "SELECT DISTINCT c.oid::regclass::text || ': ' || p.polname FROM pg_class v "
+    "JOIN pg_rewrite r ON r.ev_class = v.oid "
+    "JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid "
+    "AND d.refclassid = 'pg_class'::regclass "
+    "JOIN pg_class c ON c.oid = d.refobjid AND c.oid <> v.oid "
+    "JOIN pg_policy p ON p.polrelid = c.oid "
+    "WHERE v.oid = CAST(:view AS regclass) AND NOT p.polpermissive "
+    "AND p.polcmd IN ('r', '*') "
+    "ORDER BY 1"
+)
+
+
+def check_views_unrestricted(
+    connection: sqlalchemy.Connection, views: abc.Sequence[str]
+) -> None:
+    """Raise ``UndeclaredRestrictionError`` if a table one of the views
+    (qualified, quoted) reads has a restrictive ``SELECT`` or ``ALL`` policy.
+
+    ``Policy.from_path`` only chooses a view when the tables it reads declare
+    no restrictive policy, but policies that are no longer declared stay in
+    the database until they are dropped (Alembic autogenerate drops them;
+    ``create_policies_no_commit`` does not).
+    """
+    for view in views:
+        found = (
+            connection.execute(sqlalchemy.text(_VIEW_RESTRICTIONS), {"view": view})
+            .scalars()
+            .all()
+        )
+        if found:
+            raise UndeclaredRestrictionError(
+                f"Access set view {view} reads tables with restrictive policies "
+                f"the models do not declare, which it would bypass: {found}. "
+                "Drop them, declare them, or pass strategy=Strategy.inline."
+            )
+
+
 class Strategy(str, enum.Enum):
     inline = "INLINE"
     function = "FUNCTION"
