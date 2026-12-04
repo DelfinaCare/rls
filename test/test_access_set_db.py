@@ -21,6 +21,7 @@ from loadtest import access_set_scenario as scenario
 from rls import access_set
 from rls import alembic_ops
 from rls import create_policies
+from rls import paths
 from rls import policy
 from rls import register
 
@@ -199,7 +200,7 @@ class EquivalenceTests(unittest.TestCase):
         self.addCleanup(self._drop_stale)
         with (
             self.assertRaisesRegex(
-                access_set.UndeclaredRestrictionError, "provider_practice: stale"
+                paths.PathAssumptionError, r"provider_practice .*\['stale'\]"
             ),
             self.engine.begin() as connection,
         ):
@@ -210,6 +211,21 @@ class EquivalenceTests(unittest.TestCase):
             create_policies.create_policies_no_commit(
                 scenario.build("view"), connection
             )
+
+    def test_relied_tables_without_policies_must_not_enable_rls(self) -> None:
+        """A table path policies treat as without row level security (no
+        declared policies) must not have it enabled in the database."""
+        self._apply("auto")
+        metadata = sa.MetaData()
+        sa.Table("practice", metadata, sa.Column("id", sa.Integer))
+        metadata.info[paths.RELIED_TABLES_KEY] = {"practice"}
+        with self.engine.begin() as connection:
+            with self.assertRaisesRegex(
+                paths.PathAssumptionError, "practice has row level security"
+            ):
+                paths.check_relied_tables(connection, metadata, {})
+            # Declared policies explain it.
+            paths.check_relied_tables(connection, metadata, {"practice": [object()]})
 
     def _drop_stale(self) -> None:
         with self.engine.begin() as connection:

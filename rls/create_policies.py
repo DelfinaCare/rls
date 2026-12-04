@@ -89,19 +89,10 @@ def create_policies_no_commit(
             if ddl.kind is access_set_module.AccessSetKind.view
         ],
     )
-    # Policies no longer declared are not dropped here, so a view chosen
-    # because the tables it reads declare no restrictive policy could
-    # bypass one left in the database.
-    chosen = Base.metadata.info.get(paths.CHOSEN_VIEWS_KEY, set())
-    access_set_module.check_views_unrestricted(
-        connection,
-        [
-            ddl.qualified_name
-            for ddl in helpers
-            if ddl.kind is access_set_module.AccessSetKind.view
-            and ddl.qualified_name in chosen
-        ],
-    )
+    # Policies no longer declared are not dropped here, nor row level
+    # security disabled on tables that no longer declare any, so what path
+    # policies relied on is checked against the database.
+    paths.check_relied_tables(connection, Base.metadata, all_policies)
 
 
 def create_access_set(

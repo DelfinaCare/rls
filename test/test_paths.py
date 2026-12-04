@@ -305,7 +305,8 @@ class StrategyTests(unittest.TestCase):
                 secondary="team_staff", viewonly=True
             )
             __rls_policies__: typing.ClassVar = [
-                policy.Policy.from_relationship("staff", link_policies=True)
+                policy.Policy.from_relationship("staff", link_policies=True),
+                policy.Policy.from_path("staff", condition_arg=STAFF_ID),
             ]
 
         class TeamStaff(Base):
@@ -425,6 +426,79 @@ class StrategyTests(unittest.TestCase):
         self.assertFalse(paths._is_unique(table.c.b))
         # An expression index that uses the column does not make it unique.
         self.assertFalse(paths._is_unique(table.c.active))
+
+    def test_tables_are_left_out_only_if_the_session_sees_their_rows(self) -> None:
+        """note -> account enters and leaves account by its primary key.
+        Leaving it out (note.account_id = <value>) would ignore account's
+        policies, so it is only left out when they provably show the row."""
+        account_arg = policy.ConditionArg(comparator_name="account_id", type=sa.Integer)
+
+        def note_policy(account_policies: list[typing.Any]) -> policy.Policy:
+            class Base(orm.DeclarativeBase):
+                pass
+
+            register.base_wrapper(Base)
+
+            class Account(Base):
+                __tablename__ = "account"
+                id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+                __rls_policies__: typing.ClassVar = account_policies
+
+            class Note(Base):
+                __tablename__ = "note"
+                id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+                account_id: orm.Mapped[int] = orm.mapped_column(
+                    sa.ForeignKey("account.id")
+                )
+                account: orm.Mapped[Account] = orm.relationship(viewonly=True)
+                __rls_policies__: typing.ClassVar = [
+                    policy.Policy.from_path("account", condition_arg=account_arg)
+                ]
+
+            (p,) = policy.resolved_policies(Base.metadata)["note"]
+            return typing.cast(policy.Policy, p)
+
+        def restrictive() -> policy.Policy:
+            return policy.Policy.from_sqla(
+                expr=lambda: sa.column("archived").is_(False),
+                condition_args=[],
+                cmd=policy.Command.select,
+                policy_type=policy.PolicyType.restrictive,
+                name="live",
+            )
+
+        def other_rule() -> policy.Policy:
+            return policy.Policy.from_sqla(
+                expr=lambda: sa.column("public", sa.Boolean),
+                condition_args=[],
+                cmd=policy.Command.select,
+                name="public",
+            )
+
+        own = policy.Policy.from_primary_key(account_arg, name="own")
+        everyone = policy.Policy.from_sqla(
+            expr=sa.true, condition_args=[], cmd=policy.Command.select, name="all"
+        )
+        compared = "note.account_id = (SELECT CAST"
+        for name, account_policies, left_out in (
+            ("no policies", [], True),
+            ("own row", [own], True),
+            ("every row", [everyone], True),
+            ("restricted", [own, restrictive()], False),
+            ("other rule", [other_rule()], False),
+            ("external", [own, policy.ExternalPolicy(name="x")], False),
+        ):
+            with self.subTest(name):
+                p = note_policy(account_policies)
+                if left_out:
+                    self.assertIn(compared, p.expr)
+                    self.assertEqual(p.access_sets, ())
+                else:
+                    self.assertNotIn(compared, p.expr)
+                    self.assertTrue(p.access_sets)
+                    self.assertIn(
+                        "FROM account", p.access_sets[0].query_sql.replace("\n", " ")
+                    )
 
     def test_only_immediate_single_column_foreign_keys_skip_tables(self) -> None:
         metadata = sa.MetaData()

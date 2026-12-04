@@ -5,7 +5,9 @@ policy means in terms of the model's relationships, which lets the library
 choose *how* to write it. A path is turned into a chain of equalities from
 the policy's row to the context value, and tables that only pass a key
 through (entered and left by their primary key, which a foreign key on one
-side guarantees exists) are left out. Then:
+side guarantees exists, and whose rows the session provably sees) are left
+out, so the policy grants exactly what the subquery over every table of the
+path, each read under its own policies, would. Then:
 
 - **no table left**: the policy compares a column of the row itself
   (``account_id = <context value>``);
@@ -30,6 +32,7 @@ import itertools
 import re
 import typing
 import warnings
+from collections import abc
 
 import sqlalchemy
 from sqlalchemy import orm
@@ -40,8 +43,66 @@ from rls import policy
 ACCESS_SET_OWNER_KEY = "rls_access_set_owner"
 # ``MetaData.info`` key: the policies declared on mapped tables, as declared.
 DECLARED_POLICIES_KEY = "rls_declared_policies"
-# ``MetaData.info`` key: the qualified names of the views path policies chose.
-CHOSEN_VIEWS_KEY = "rls_path_chosen_views"
+# ``MetaData.info`` key: the tables path policies left out or chose a view
+# over, so whose row level security the database must not apply beyond what
+# the models declare (see ``check_relied_tables``).
+RELIED_TABLES_KEY = "rls_path_relied_tables"
+
+
+class PathAssumptionError(ValueError):
+    """The database applies row level security that path policies relied
+    on it not applying: a restrictive policy, or row level security on a
+    table without policies, which the models no longer declare."""
+
+
+_RELIED_TABLE_STATE = (
+    "SELECT c.relrowsecurity, ARRAY(SELECT p.polname FROM pg_policy p "
+    "WHERE p.polrelid = c.oid AND NOT p.polpermissive "
+    "AND p.polcmd IN ('r', '*') ORDER BY 1) "
+    "FROM pg_class c WHERE c.oid = to_regclass(:table)"
+)
+
+
+def check_relied_tables(
+    connection: sqlalchemy.Connection,
+    metadata: sqlalchemy.MetaData,
+    policies: typing.Mapping[str, typing.Sequence[typing.Any]],
+) -> None:
+    """Raise ``PathAssumptionError`` if the database could hide rows of a
+    table that path policies left out, or chose a view over, assuming it
+    does not.
+
+    Those tables declare no restrictive ``SELECT`` or ``ALL`` policy, or no
+    policy at all.  Alembic autogenerate drops policies that are no longer
+    declared and disables row level security on tables without policies;
+    ``create_policies_no_commit`` does not, so it calls this.  ``policies``
+    are the resolved policies by table.
+    """
+    for fullname in sorted(metadata.info.get(RELIED_TABLES_KEY, ())):
+        table = metadata.tables.get(fullname)
+        if table is None:
+            continue
+        name = policy.quote_table(table.name, table.schema)
+        row = connection.execute(
+            sqlalchemy.text(_RELIED_TABLE_STATE), {"table": name}
+        ).one_or_none()
+        if row is None:
+            continue
+        enabled, restrictive = row
+        if restrictive:
+            raise PathAssumptionError(
+                f"Table {name} has restrictive policies the models do not "
+                f"declare: {list(restrictive)}. Path policies leave it out or "
+                "read it through a view, which would bypass them. Drop or "
+                "declare them."
+            )
+        if enabled and not policies.get(fullname):
+            raise PathAssumptionError(
+                f"Table {name} has row level security enabled but no declared "
+                "policies. Path policies leave it out or read it through a "
+                "view, assuming the session sees all of its rows. Disable row "
+                "level security on it, or declare its policies."
+            )
 
 
 class PathPolicyWarning(UserWarning):
@@ -189,6 +250,35 @@ class PathPolicy(policy.RelationshipPolicy):
 
     def _chain(self, mapper: orm.Mapper) -> _Chain:
         """The path as equalities, without pass-through tables."""
+        return self._chains(mapper)[1]
+
+    def _chains(self, mapper: orm.Mapper) -> tuple[_Chain, _Chain]:
+        """The path as equalities: every table, and without the pass-through
+        tables that can be left out (see ``_skipped``)."""
+        raw = self._raw_chain(mapper)
+        skipped = self._skipped(mapper, raw)
+        chain = _Chain(
+            raw.start,
+            tuple(step for i, step in enumerate(raw.steps) if i not in skipped),
+        )
+        table = typing.cast(sqlalchemy.Table, mapper.local_table)
+        if any(step.table is table for step in chain.steps):
+            raise self._error(
+                mapper,
+                "the path reads the policy's own table, which Postgres rejects as "
+                "infinite recursion; use from_sqla",
+            )
+        read = [step.table for step in chain.steps]
+        repeated = {t.fullname for t in read if read.count(t) > 1}
+        if repeated:
+            raise self._error(
+                mapper,
+                f"the path reads {sorted(repeated)} more than once; use from_sqla",
+            )
+        return raw, chain
+
+    def _raw_chain(self, mapper: orm.Mapper) -> _Chain:
+        """The path as equalities, every table included."""
         table = typing.cast(sqlalchemy.Table, mapper.local_table)
         if self.condition_arg is None:
             raise self._error(mapper, "condition_arg is required")
@@ -281,25 +371,47 @@ class PathPolicy(policy.RelationshipPolicy):
             current_mapper, current_table = target, target_table
         steps[-1][2] = self._end(mapper, current_table)
         assert start is not None
-        chain = _Chain(
+        return _Chain(
             start,
             tuple(_Step(*step) for step in steps),  # type: ignore[arg-type]
         )
-        chain = _simplify(chain)
-        if any(step.table is table for step in chain.steps):
-            raise self._error(
-                mapper,
-                "the path reads the policy's own table, which Postgres rejects as "
-                "infinite recursion; use from_sqla",
-            )
-        read = [step.table for step in chain.steps]
-        repeated = {t.fullname for t in read if read.count(t) > 1}
-        if repeated:
-            raise self._error(
-                mapper,
-                f"the path reads {sorted(repeated)} more than once; use from_sqla",
-            )
-        return chain
+
+    def _skipped(self, mapper: orm.Mapper, raw: _Chain) -> set[int]:
+        """The indexes of the steps of ``raw`` that can be left out: tables
+        entered and left by their primary key, whose row a foreign key
+        guarantees exists and the session provably sees (``_hidden``), so
+        that reading them would change nothing."""
+        skipped: set[int] = set()
+        changed = True
+        while changed:
+            changed = False
+            kept = [i for i in range(len(raw.steps)) if i not in skipped]
+            for position, index in enumerate(kept):
+                step = raw.steps[index]
+                pk = _single_pk(step.table)
+                if pk is None or step.in_col is not pk or step.out_col is not pk:
+                    continue
+                previous = (
+                    raw.start
+                    if position == 0
+                    else raw.steps[kept[position - 1]].out_col
+                )
+                following = (
+                    raw.steps[kept[position + 1]].in_col
+                    if position + 1 < len(kept)
+                    else None
+                )
+                if not (
+                    _references(previous, pk)
+                    or (following is not None and _references(following, pk))
+                ):
+                    continue
+                if self._hidden(mapper, raw, index) is not None:
+                    continue
+                skipped.add(index)
+                changed = True
+                break
+        return skipped
 
     def _end(self, mapper: orm.Mapper, table: sqlalchemy.Table) -> sqlalchemy.Column:
         """The column of the last table compared with the context value."""
@@ -322,7 +434,13 @@ class PathPolicy(policy.RelationshipPolicy):
         return frozenset(step.table.fullname for step in self._chain(mapper).steps)
 
     def resolve(self, mapper: orm.Mapper) -> policy.Policy:
-        chain = self._chain(mapper)
+        raw, chain = self._chains(mapper)
+        metadata = typing.cast(sqlalchemy.Table, mapper.local_table).metadata
+        relied = metadata.info.setdefault(RELIED_TABLES_KEY, set())
+        # Left out: the database must not hide their rows after all.
+        relied.update(
+            step.table.fullname for step in raw.steps if step not in chain.steps
+        )
         arg = typing.cast(policy.ConditionArg, self.condition_arg)
         name = self.base_name or "_".join(
             [
@@ -349,7 +467,10 @@ class PathPolicy(policy.RelationshipPolicy):
             ACCESS_SET_OWNER_KEY
         )
         if strategy is None:
-            strategy = self._auto_strategy(mapper, chain)
+            strategy = self._auto_strategy(mapper, raw, chain)
+            if strategy is access_set.Strategy.view:
+                # Read without their policies, likewise.
+                relied.update(step.table.fullname for step in chain.steps)
         set_name = re.sub(
             r"[^a-z0-9_]",
             "_",
@@ -380,17 +501,14 @@ class PathPolicy(policy.RelationshipPolicy):
             # is only proven exact for them).
             grant_to=self.roles if self.roles is not None else ("PUBLIC",),
         )
-        if self.strategy is None and strategy is access_set.Strategy.view:
-            # Checked against the database's policies once they are created.
-            ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
-            metadata = typing.cast(sqlalchemy.Table, mapper.local_table).metadata
-            metadata.info.setdefault(CHOSEN_VIEWS_KEY, set()).add(ddl.qualified_name)
         start = chain.start
         return policy.Policy.from_sqla(
             expr=lambda: used.contains(start), condition_args=[], **common
         )
 
-    def _auto_strategy(self, mapper: orm.Mapper, chain: _Chain) -> access_set.Strategy:
+    def _auto_strategy(
+        self, mapper: orm.Mapper, raw: _Chain, chain: _Chain
+    ) -> access_set.Strategy:
         if len(chain.steps) == 1 and _compares_only(mapper, chain.steps[0].table):
             # Inline, the one table's policies add a comparison each to the
             # plan, which is cheaper than calling a function or planning a
@@ -398,7 +516,7 @@ class PathPolicy(policy.RelationshipPolicy):
             return access_set.Strategy.inline
         if all(_is_unique(step.out_col) for step in chain.steps):
             return access_set.Strategy.function
-        reason = self._unprovable(mapper, chain)
+        reason = self._unprovable(mapper, raw)
         if reason is None:
             return access_set.Strategy.view
         warnings.warn(
@@ -412,71 +530,98 @@ class PathPolicy(policy.RelationshipPolicy):
         )
         return access_set.Strategy.inline
 
-    def _unprovable(self, mapper: orm.Mapper, chain: _Chain) -> str | None:
+    def _unprovable(self, mapper: orm.Mapper, raw: _Chain) -> str | None:
         """Why a view, which ignores the policies of the tables it reads,
         could return rows those policies hide from the session; None if it
-        cannot.
+        cannot (every table of the path passes ``_hidden``; the ones left
+        out already did)."""
+        for index in range(len(raw.steps)):
+            reason = self._hidden(mapper, raw, index)
+            if reason is not None:
+                return reason
+        return None
 
-        A view reads only rows on the path. For each table it reads, the
-        session sees all of those rows if the table has a permissive policy
-        following the same rest of the path to the same context value
-        (applying to every role this policy applies to), and no restrictive
-        policy hides any of them.
+    def _covers(self, roles: abc.Sequence[str] | None) -> bool:
+        """Whether a policy for ``roles`` applies to every role this one
+        applies to."""
+        return roles is None or (
+            self.roles is not None and set(self.roles) <= set(roles)
+        )
+
+    def _hidden(self, mapper: orm.Mapper, raw: _Chain, index: int) -> str | None:
+        """Why the session might not see a row of ``raw.steps[index]``'s
+        table on the path (one the rest of the path leads from to the
+        context value, every row of which the session sees); None if it
+        sees every such row.
+
+        It does if the table has no policies, or if it has no restrictive
+        policy that could hide the row and a permissive one (applying to every
+        role this policy applies to) that grants every row (``true``) or
+        follows the same rest of the path to the same context value.  The proof looks only at shorter
+        paths, so it ends: the last table's policy compares its own column.
         """
         metadata = typing.cast(sqlalchemy.Table, mapper.local_table).metadata
-        mappers = _mappers(mapper)
+        step = raw.steps[index]
+        name = step.table.fullname
         arg = typing.cast(policy.ConditionArg, self.condition_arg)
-        for index, step in enumerate(chain.steps):
-            if step.table.metadata is not metadata:
-                # Its policies are declared on another base, out of sight.
-                return f"{step.table.fullname!r} belongs to another metadata"
-            name = step.table.fullname
-            table_policies = _declared(step.table)
-            if table_policies is None:
-                return (
-                    f"{name!r} has policies generated for a relationship "
-                    "(link_policies=True)"
-                )
-            if not table_policies:
-                continue
-            applies = (policy.Command.select, policy.Command.all)
-            if any(isinstance(p, policy.ExternalPolicy) for p in table_policies):
-                return (
-                    f"{step.table.fullname!r} has policies managed elsewhere "
-                    "(ExternalPolicy), which could be restrictive"
-                )
-            if any(
-                getattr(p, "policy_type", None) is policy.PolicyType.restrictive
-                and getattr(p, "cmd", None) in applies
-                for p in table_policies
+        if step.table.metadata is not metadata:
+            # Its policies are declared on another base, out of sight.
+            return f"{name!r} belongs to another metadata"
+        table_policies = _declared(step.table)
+        if table_policies is None:
+            return f"{name!r} has policies generated for a relationship (link_policies=True)"
+        if not table_policies:
+            # No row level security: Alembic disables it on tables without
+            # policies; create_policies_no_commit checks (RELIED_TABLES_KEY).
+            return None
+        applies = (policy.Command.select, policy.Command.all)
+        if any(isinstance(p, policy.ExternalPolicy) for p in table_policies):
+            return (
+                f"{name!r} has policies managed elsewhere (ExternalPolicy), which "
+                "could be restrictive"
+            )
+        if any(
+            getattr(p, "policy_type", None) is policy.PolicyType.restrictive
+            and getattr(p, "cmd", None) in applies
+            for p in table_policies
+        ):
+            return f"{name!r} has restrictive policies"
+        own = _mappers(mapper).get(step.table)
+        suffix = _Chain(step.out_col, raw.steps[index + 1 :])
+        for other in table_policies:
+            if (
+                isinstance(other, policy.Policy)
+                and other.cmd in applies
+                and other.policy_type is policy.PolicyType.permissive
+                and other.expr.strip().lower() == "true"
+                and self._covers(other.roles)
             ):
-                return f"{step.table.fullname!r} has restrictive policies"
-            own = mappers.get(step.table)
-            suffix = _Chain(step.out_col, chain.steps[index + 1 :])
-            matched = False
-            for other in table_policies:
-                if (
-                    not isinstance(other, PathPolicy)
-                    or other.cmd not in applies
-                    or other.policy_type is not policy.PolicyType.permissive
-                    or other.condition_arg is None
-                    or not _same_context_value(other.condition_arg, arg)
-                    or own is None
-                ):
-                    continue
-                if other.roles is not None and (
-                    self.roles is None or not set(self.roles) <= set(other.roles)
-                ):
-                    continue
-                if other._chain(own).same_as(suffix):
-                    matched = True
-                    break
-            if not matched:
-                return (
-                    f"{step.table.fullname!r} has no Policy.from_path policy "
-                    "granting the same rest of the path"
-                )
-        return None
+                # Every row, e.g. a reference table everyone reads.
+                return None
+            if (
+                not isinstance(other, PathPolicy)
+                or other.cmd not in applies
+                or other.policy_type is not policy.PolicyType.permissive
+                or other.condition_arg is None
+                or not _same_context_value(other.condition_arg, arg)
+                or own is None
+            ):
+                continue
+            if not self._covers(other.roles):
+                continue
+            try:
+                other_raw = other._raw_chain(own)
+            except ValueError:
+                continue
+            # The same tables and joins: the other policy grants at least
+            # what the inline subquery over them would (leaving tables out
+            # only drops conditions, and its views are proven the same way).
+            if other_raw.same_as(suffix):
+                return None
+        return (
+            f"{name!r} has no Policy.from_path policy granting the same rest of "
+            "the path"
+        )
 
 
 def _same_context_value(a: policy.ConditionArg, b: policy.ConditionArg) -> bool:
@@ -488,25 +633,3 @@ def _same_context_value(a: policy.ConditionArg, b: policy.ConditionArg) -> bool:
         return str(value.compile(dialect=policy._POSTGRES_DIALECT))
 
     return render(a) == render(b)
-
-
-def _simplify(chain: _Chain) -> _Chain:
-    """Leave out tables entered and left by their primary key, whose row a
-    foreign key guarantees exists."""
-    start, steps = chain.start, list(chain.steps)
-    changed = True
-    while changed:
-        changed = False
-        for index, step in enumerate(steps):
-            pk = _single_pk(step.table)
-            if pk is None or step.in_col is not pk or step.out_col is not pk:
-                continue
-            previous = start if index == 0 else steps[index - 1].out_col
-            following = steps[index + 1].in_col if index + 1 < len(steps) else None
-            if _references(previous, pk) or (
-                following is not None and _references(following, pk)
-            ):
-                del steps[index]
-                changed = True
-                break
-    return _Chain(start, tuple(steps))
