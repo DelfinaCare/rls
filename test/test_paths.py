@@ -293,6 +293,48 @@ class StrategyTests(unittest.TestCase):
         # An expression index that uses the column does not make it unique.
         self.assertFalse(paths._is_unique(table.c.active))
 
+    def test_only_immediate_single_column_foreign_keys_skip_tables(self) -> None:
+        metadata = sa.MetaData()
+        target = sa.Table(
+            "target",
+            metadata,
+            sa.Column("id", sa.Integer, primary_key=True),
+            sa.Column("k", sa.Integer),
+        )
+        source = sa.Table(
+            "source",
+            metadata,
+            sa.Column("plain", sa.ForeignKey("target.id")),
+            sa.Column("deferred", sa.Integer),
+            sa.Column("a", sa.Integer),
+            sa.Column("b", sa.Integer),
+            sa.ForeignKeyConstraint(
+                ["deferred"], ["target.id"], deferrable=True, initially="DEFERRED"
+            ),
+            sa.ForeignKeyConstraint(["a", "b"], ["target.id", "target.k"]),
+        )
+        self.assertTrue(paths._references(source.c.plain, target.c.id))
+        self.assertFalse(paths._references(source.c.deferred, target.c.id))
+        self.assertFalse(paths._references(source.c.a, target.c.id))
+
+    def test_models_mapped_after_resolving_still_prove_views(self) -> None:
+        base = _models()
+        policy.resolved_policies(base.metadata)
+
+        class Note(base):  # type: ignore[misc,valid-type]
+            __tablename__ = "note"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            member_id: orm.Mapped[int] = orm.mapped_column(sa.ForeignKey("member.id"))
+            member: orm.Mapped[typing.Any] = orm.relationship("Member", viewonly=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path(
+                    "member", "team", "staff", condition_arg=STAFF_ID, name="staff"
+                )
+            ]
+
+        (note,) = _resolved(base, Note.__tablename__).values()
+        self.assertEqual(_strategies(note), [lookup.Strategy.view])
+
     def test_aliased_targets_are_rejected(self) -> None:
         class Base(orm.DeclarativeBase):
             pass

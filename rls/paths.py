@@ -38,6 +38,8 @@ from rls import lookup
 from rls import policy
 
 LOOKUP_OWNER_KEY = "rls_lookup_owner"
+# ``MetaData.info`` key: the policies declared on mapped tables, as declared.
+DECLARED_POLICIES_KEY = "rls_declared_policies"
 
 
 class PathPolicyWarning(UserWarning):
@@ -81,7 +83,18 @@ def _single_pk(table: sqlalchemy.Table) -> sqlalchemy.Column | None:
 
 
 def _references(column: sqlalchemy.Column, target: sqlalchemy.Column) -> bool:
-    return any(fk.column is target for fk in column.foreign_keys)
+    """Whether a foreign key guarantees that a non-NULL ``column`` value has
+    a ``target`` row.  Deferrable constraints may be violated until the
+    transaction commits, and a composite MATCH SIMPLE key is not checked
+    while another of its columns is NULL, so only immediate single-column
+    keys count."""
+    return any(
+        fk.column is target
+        and fk.constraint is not None
+        and not fk.constraint.deferrable
+        and len(fk.constraint.elements) == 1
+        for fk in column.foreign_keys
+    )
 
 
 def _is_unique(column: sqlalchemy.Column) -> bool:
@@ -350,7 +363,11 @@ class PathPolicy(policy.RelationshipPolicy):
         policy hides any of them.
         """
         metadata = typing.cast(sqlalchemy.Table, mapper.local_table).metadata
-        declared = metadata.info.get("rls_policies", {})
+        # The declarations, which resolving the policies replaces.
+        declared = {
+            **metadata.info.get("rls_policies", {}),
+            **metadata.info.get(DECLARED_POLICIES_KEY, {}),
+        }
         mappers = {
             m.local_table: m
             for m in mapper.registry.mappers

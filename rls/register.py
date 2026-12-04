@@ -183,6 +183,13 @@ def base_wrapper_hook(mapper: orm.Mapper, class_: orm.DeclarativeMeta) -> None:
     if context_model is not None:
         _check_context_fields(table_name, rls_policies, context_model)
     class_.metadata.info["rls_policies"][table_name] = rls_policies
+    # Kept as declared: resolving replaces the entries above, and path
+    # policies mapped later read the declarations of the tables they cross.
+    from rls import paths
+
+    class_.metadata.info.setdefault(paths.DECLARED_POLICIES_KEY, {})[table_name] = list(
+        rls_policies
+    )
     # Policies derived from relationships can only be built once the mappers
     # are configured; policy.resolved_policies does that when they are used.
     pending = class_.metadata.info.setdefault(policy.RELATIONSHIP_MAPPERS_KEY, {})
