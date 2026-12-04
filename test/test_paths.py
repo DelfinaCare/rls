@@ -117,10 +117,15 @@ class StrategyTests(unittest.TestCase):
             member.expr.endswith(f"OR member.id = {SETTING.format('member_id')}")
         )
         self.assertEqual(member.access_sets, ())
-        # doc -> member: the member table only passes its key through.
+        # doc -> member: the member table only passes its key through.  The
+        # subquery over it would need SELECT on its key, and so does this.
         doc = _resolved(base, "doc")["m"]
         self.assertTrue(
-            doc.expr.endswith(f"OR doc.member_id = {SETTING.format('member_id')}")
+            doc.expr.endswith(
+                "OR (SELECT pg_catalog.has_column_privilege(CAST('member' AS "
+                "regclass), 'id', 'SELECT') AS has_column_privilege_1) AND "
+                f"doc.member_id = {SETTING.format('member_id')}"
+            )
         )
         self.assertEqual(doc.comparator_names, ("member_id",))
 
@@ -499,6 +504,48 @@ class StrategyTests(unittest.TestCase):
                     self.assertIn(
                         "FROM account", p.access_sets[0].query_sql.replace("\n", " ")
                     )
+
+    def test_assumptions_follow_the_current_resolution(self) -> None:
+        """What a path assumed when it left a table out no longer counts once
+        it resolves again and keeps the table."""
+        account_arg = policy.ConditionArg(comparator_name="account_id", type=sa.Integer)
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class Account(Base):
+            __tablename__ = "account"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_primary_key(account_arg, name="own")
+            ]
+
+        class Note(Base):
+            __tablename__ = "note"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            account_id: orm.Mapped[int] = orm.mapped_column(sa.ForeignKey("account.id"))
+            account: orm.Mapped[Account] = orm.relationship(viewonly=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path("account", condition_arg=account_arg)
+            ]
+
+        before = paths.path_assumptions(Base.metadata)
+        self.assertEqual(before.tables, (("account", True),))
+        self.assertEqual(before.keys, (("note", "account_id", "account", "id"),))
+        typing.cast(list[typing.Any], Account.__rls_policies__).append(
+            policy.Policy.from_sqla(
+                expr=lambda: sa.column("archived", sa.Boolean).is_(False),
+                condition_args=[],
+                cmd=policy.Command.select,
+                policy_type=policy.PolicyType.restrictive,
+                name="live",
+            )
+        )
+        register.base_wrapper(Base)
+        after = paths.path_assumptions(Base.metadata)
+        self.assertEqual(after, paths.PathAssumptions())
 
     def test_only_immediate_single_column_foreign_keys_skip_tables(self) -> None:
         metadata = sa.MetaData()

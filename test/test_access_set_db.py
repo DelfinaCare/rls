@@ -216,16 +216,17 @@ class EquivalenceTests(unittest.TestCase):
         """A table path policies treat as without row level security (no
         declared policies) must not have it enabled in the database."""
         self._apply("auto")
-        metadata = sa.MetaData()
-        sa.Table("practice", metadata, sa.Column("id", sa.Integer))
-        metadata.info[paths.RELIED_TABLES_KEY] = {"practice"}
         with self.engine.begin() as connection:
             with self.assertRaisesRegex(
                 paths.PathAssumptionError, "practice has row level security"
             ):
-                paths.check_relied_tables(connection, metadata, {})
+                paths.check_path_assumptions(
+                    connection, paths.PathAssumptions(tables=(("practice", False),))
+                )
             # Declared policies explain it.
-            paths.check_relied_tables(connection, metadata, {"practice": [object()]})
+            paths.check_path_assumptions(
+                connection, paths.PathAssumptions(tables=(("practice", True),))
+            )
 
     def test_earlier_versions_of_declared_policies_are_dropped(self) -> None:
         """An earlier version of a policy (another hash of its definition)
@@ -401,6 +402,89 @@ class GrantTests(unittest.TestCase):
                         ).scalar_one()
                 self.assertGreater(counts[scenario.APP_ROLE], 0)
                 self.assertEqual(counts["access_set_other"], 0)
+
+    def test_column_grants_are_enough_for_views(self) -> None:
+        """A role may select the columns a view uses through column grants,
+        as it could run the inline subquery."""
+        used = access_set.AccessSet.from_sqla(
+            "columns",
+            lambda provider: sa.select(
+                scenario.T_PROVIDER_PRACTICE.c.practice_id
+            ).where(scenario.T_PROVIDER_PRACTICE.c.provider_id == provider),
+            [scenario.PROVIDER_ID],
+            access_set.Strategy.view,
+        )
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+        with self.engine.begin() as connection:
+            create_policies.create_access_set(connection, ddl)
+            connection.execute(
+                sa.text(
+                    "GRANT SELECT (practice_id, provider_id) ON provider_practice "
+                    "TO access_set_other"
+                )
+            )
+        try:
+            with self.engine.connect() as connection, connection.begin():
+                scenario.set_session(connection, scenario.sessions()["staff"])
+                connection.execute(sa.text("SET LOCAL ROLE access_set_other"))
+                count = connection.execute(
+                    sa.text(f"SELECT count(*) FROM {ddl.qualified_name}")
+                ).scalar_one()
+            self.assertGreater(count, 0)
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text("REVOKE ALL ON provider_practice FROM access_set_other")
+                )
+
+    def test_views_that_read_no_tables(self) -> None:
+        used = access_set.AccessSet.from_sqla(
+            "no_tables",
+            lambda provider: sa.select(
+                sa.func.generate_series(provider, provider + 2, type_=sa.Integer)
+            ),
+            [scenario.PROVIDER_ID],
+            access_set.Strategy.view,
+        )
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+        with self.engine.begin() as connection:
+            create_policies.create_access_set(connection, ddl)
+        with self.engine.connect() as connection, connection.begin():
+            scenario.set_session(connection, scenario.sessions()["staff"])
+            count = connection.execute(
+                sa.text(f"SELECT count(*) FROM {ddl.qualified_name}")
+            ).scalar_one()
+        self.assertEqual(count, 3)
+
+    def test_objects_the_current_role_created_are_reused(self) -> None:
+        """A migration role that is not an administrator owns the helpers it
+        creates, and running again reuses them."""
+        used = access_set.AccessSet.from_sqla(
+            "mine",
+            lambda provider: sa.select(
+                scenario.T_PROVIDER_PRACTICE.c.practice_id
+            ).where(scenario.T_PROVIDER_PRACTICE.c.provider_id == provider),
+            [scenario.PROVIDER_ID],
+            access_set.Strategy.function,
+        )
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+        with self.engine.begin() as connection:
+            connection.execute(sa.text("CREATE ROLE access_set_migrator"))
+            connection.execute(
+                sa.text("GRANT CREATE ON SCHEMA public TO access_set_migrator")
+            )
+            connection.execute(
+                sa.text("GRANT SELECT ON provider_practice TO access_set_migrator")
+            )
+        try:
+            for _ in range(2):
+                with self.engine.begin() as connection:
+                    connection.execute(sa.text("SET LOCAL ROLE access_set_migrator"))
+                    create_policies.create_access_set(connection, ddl)
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(sa.text("DROP OWNED BY access_set_migrator"))
+                connection.execute(sa.text("DROP ROLE access_set_migrator"))
 
     def test_objects_other_roles_created_under_the_name_are_rejected(self) -> None:
         """Helper names are predictable: a role that may create objects could
@@ -596,6 +680,63 @@ class PolicyShapeTests(unittest.TestCase):
                                 sa.text(f"SELECT count(*) FROM {source}")
                             ).scalar_one()
                     self.assertEqual(counts, {"unset": 0, "patient": 1})
+
+    def test_left_out_tables_still_need_select_on_their_key(self) -> None:
+        """priv_note -> priv_account leaves priv_account out; the subquery
+        over it would fail for a role that may not select its key, so the
+        policy grants such a role nothing."""
+        account_arg = scenario.ACCOUNT_ID
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class Account(Base):
+            __tablename__ = "priv_account"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_primary_key(account_arg, name="own")
+            ]
+
+        class Note(Base):
+            __tablename__ = "priv_note"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            account_id: orm.Mapped[int] = orm.mapped_column(
+                sa.ForeignKey("priv_account.id")
+            )
+            account: orm.Mapped[Account] = orm.relationship(viewonly=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path("account", condition_arg=account_arg)
+            ]
+
+        with self.engine.begin() as connection:
+            Base.metadata.create_all(connection)
+            connection.execute(sa.text("INSERT INTO priv_account VALUES (1)"))
+            connection.execute(sa.text("INSERT INTO priv_note VALUES (10, 1)"))
+            create_policies.create_policies_no_commit(Base, connection)
+            connection.execute(sa.text("CREATE ROLE note_reader"))
+            connection.execute(sa.text("GRANT SELECT ON priv_note TO note_reader"))
+        try:
+            counts = []
+            for grant in (None, "GRANT SELECT (id) ON priv_account TO note_reader"):
+                if grant:
+                    with self.engine.begin() as connection:
+                        connection.execute(sa.text(grant))
+                with self.engine.connect() as connection, connection.begin():
+                    connection.execute(sa.text("SET LOCAL ROLE note_reader"))
+                    connection.execute(sa.text("SET LOCAL rls.account_id = '1'"))
+                    counts.append(
+                        connection.execute(
+                            sa.text("SELECT count(*) FROM priv_note")
+                        ).scalar_one()
+                    )
+            self.assertEqual(counts, [0, 1])
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(sa.text("DROP OWNED BY note_reader"))
+                connection.execute(sa.text("DROP ROLE note_reader"))
+                Base.metadata.drop_all(connection)
 
     def test_negated_access_sets_agree_with_null_keys(self) -> None:
         """A patient without a guide has the key NULL; NOT contains() must
@@ -934,6 +1075,76 @@ class AlembicTests(unittest.TestCase):
         self.assertNotIn("DropAccessSetOp", [type(op).__name__ for op in ops])
         self._run(ops)
         self.assertEqual(len(self._helpers_schema()), 1)
+
+    def test_migrations_check_what_path_policies_rely_on(self) -> None:
+        """A migration ends by checking the access set objects' owners and
+        the path policies' assumptions: Alembic does not validate foreign
+        keys, and trusts objects it finds under the helpers' names."""
+        with self.engine.begin() as connection:
+            scenario.apply_variant(connection, "baseline")
+            scenario.drop_policies(connection)
+        ops = self._autogenerate(scenario.build("auto"))
+        check = ops[-1]
+        self.assertIsInstance(check, alembic_ops.CheckAccessSetOwnersOp)
+        self.assertIn(("note", "account_id", "account", "id"), check.keys)
+        self.assertIn(("practice", True), check.tables)
+        self.assertEqual({kind for kind, _, _ in check.objects}, {"FUNCTION", "VIEW"})
+        self._run(ops)
+        # The rendered migration carries all of it.
+        rendered = autogenerate.render_python_code(
+            alembic_ops_module.UpgradeOps(ops=[check])
+        )
+        self.assertIn("keys=[[", rendered)
+        self.assertIn("['note', 'account_id', 'account', 'id']", rendered)
+        with self.engine.connect() as connection:
+            constraint = connection.execute(
+                sa.text(
+                    "SELECT conname FROM pg_constraint WHERE contype = 'f' "
+                    "AND conrelid = 'note'::regclass "
+                    "AND confrelid = 'account'::regclass"
+                )
+            ).scalar_one()
+        with (
+            self.assertRaisesRegex(paths.PathAssumptionError, "note.account_id"),
+            self.engine.begin() as connection,
+        ):
+            connection.execute(
+                sa.text(f"ALTER TABLE note DROP CONSTRAINT {constraint}")
+            )
+            connection.execute(
+                sa.text(
+                    f"ALTER TABLE note ADD CONSTRAINT {constraint} FOREIGN KEY "
+                    "(account_id) REFERENCES account (id) NOT VALID"
+                )
+            )
+            alembic_operations.Operations(
+                migration.MigrationContext.configure(connection)
+            ).invoke(check)
+        # An object another role created under a helper's name is rejected.
+        with self.engine.begin() as connection:
+            connection.execute(sa.text("CREATE ROLE alembic_other"))
+            connection.execute(
+                sa.text("GRANT CREATE ON SCHEMA public TO alembic_other")
+            )
+            connection.execute(sa.text("SET LOCAL ROLE alembic_other"))
+            connection.execute(sa.text("CREATE VIEW planted (set_key) AS SELECT 1"))
+        try:
+            with (
+                self.assertRaisesRegex(access_set.AccessSetOwnerError, "planted"),
+                self.engine.begin() as connection,
+            ):
+                alembic_operations.Operations(
+                    migration.MigrationContext.configure(connection)
+                ).invoke(
+                    alembic_ops.CheckAccessSetOwnersOp((), [("VIEW", "planted", None)])
+                )
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(sa.text("DROP VIEW planted"))
+                connection.execute(sa.text("DROP OWNED BY alembic_other"))
+                connection.execute(sa.text("DROP ROLE alembic_other"))
+            with self.engine.begin() as connection:
+                scenario.drop_policies(connection)
 
     def test_round_trip(self) -> None:
         with self.engine.begin() as connection:

@@ -79,41 +79,53 @@ _VIEW_OWNER_CHECK = (
 def check_object_owner(connection: sqlalchemy.Connection, ddl: AccessSetDDL) -> None:
     """Raise ``AccessSetOwnerError`` unless the existing object ``ddl``
     creates is owned by its ``owner``, or, without one, by an administrator
-    (a superuser or a role with BYPASSRLS), as the objects this package
-    creates are.
+    (a superuser or a role with BYPASSRLS) or the current role, which would
+    have created it.
 
-    Object names are predictable, so a role allowed to create objects in the
-    schema could otherwise create one first, returning any keys.
+    Object names are predictable, so another role allowed to create objects
+    in the schema could otherwise create one first, returning any keys.
     """
-    if ddl.kind is AccessSetKind.function:
-        found = (
-            "SELECT r.rolname, r.rolsuper OR r.rolbypassrls FROM pg_proc o "
-            "JOIN pg_roles r ON r.oid = o.proowner "
-            "WHERE o.oid = CAST(:name AS regprocedure)"
-        )
-        name = f"{ddl.qualified_name}()"
-    else:
-        found = (
-            "SELECT r.rolname, r.rolsuper OR r.rolbypassrls FROM pg_class o "
-            "JOIN pg_roles r ON r.oid = o.relowner "
-            "WHERE o.oid = CAST(:name AS regclass)"
-        )
-        name = ddl.qualified_name
-    owner, administrator = connection.execute(
-        sqlalchemy.text(found), {"name": name}
-    ).one()
-    expected = _owner_name(ddl.create)
-    if (owner == expected) if expected is not None else administrator:
-        return
-    raise AccessSetOwnerError(
-        f"The existing access set object {name} is owned by {owner!r}, "
-        + (
-            f"not {expected!r}"
-            if expected is not None
-            else "which is not an administrator"
-        )
-        + ", so this package did not create it. Drop it as an administrator."
+    check_object_owners(
+        connection, [(ddl.kind.value, ddl.qualified_name, _owner_name(ddl.create))]
     )
+
+
+def check_object_owners(
+    connection: sqlalchemy.Connection,
+    objects: abc.Sequence[tuple[str, str, str | None]],
+) -> None:
+    """``check_object_owner`` for existing objects given as (kind, qualified
+    name, owner or None); objects that do not exist are skipped."""
+    for kind, qualified_name, expected in objects:
+        if AccessSetKind(kind) is AccessSetKind.function:
+            catalog, column, cast = "pg_proc", "proowner", "regprocedure"
+            name = f"{qualified_name}()"
+        else:
+            catalog, column, cast = "pg_class", "relowner", "regclass"
+            name = qualified_name
+        row = connection.execute(
+            sqlalchemy.text(
+                "SELECT r.rolname, r.rolsuper OR r.rolbypassrls "
+                "OR r.rolname = current_user "
+                f"FROM {catalog} o JOIN pg_roles r ON r.oid = o.{column} "
+                f"WHERE o.oid = to_{cast}(:name)"
+            ),
+            {"name": name},
+        ).one_or_none()
+        if row is None:
+            continue
+        owner, trusted = row
+        if (owner == expected) if expected is not None else trusted:
+            continue
+        raise AccessSetOwnerError(
+            f"The existing access set object {name} is owned by {owner!r}, "
+            + (
+                f"not {expected!r}"
+                if expected is not None
+                else "which is neither an administrator nor the current role"
+            )
+            + ", so this package did not create it. Drop it as an administrator."
+        )
 
 
 def _owner_name(create: abc.Sequence[str]) -> str | None:
@@ -406,21 +418,7 @@ class AccessSet:
             # In a scalar subquery, evaluated once per statement.
             conditions.append(
                 sqlalchemy.select(
-                    sql.and_(
-                        *(
-                            sql.func.pg_catalog.has_table_privilege(
-                                sql.cast(
-                                    sql.literal(
-                                        policy.quote_table(table.name, table.schema),
-                                        sqlalchemy.Text(),
-                                    ),
-                                    _REGCLASS,
-                                ),
-                                "SELECT",
-                            )
-                            for table in _tables_read(select)
-                        )
-                    )
+                    sql.and_(sql.true(), *_privileges(select))
                 ).scalar_subquery()
             )
         keys = select.subquery(f"{_OBJECT_PREFIX}keys")
@@ -644,15 +642,52 @@ class _RegClass(sqlalchemy.types.UserDefinedType):
 _REGCLASS = _RegClass()
 
 
-def _tables_read(query: selectable.Select) -> list[sqlalchemy.TableClause]:
-    """The tables ``query`` reads, at any depth, in a stable order."""
-    tables: dict[tuple[str | None, str], sqlalchemy.TableClause] = {}
+def _privileges(query: selectable.Select) -> list[elements.ColumnElement]:
+    """Checks that the current role may select what ``query`` reads: each
+    column it uses (with a table-wide or column grant), or any column of a
+    table it reads without using one, as Postgres requires."""
+    tables: dict[tuple[str | None, str], set[str]] = {}
     for element in visitors.iterate(query):
         if isinstance(element, sqlalchemy.TableClause) and not isinstance(
             element, selectable.Alias
         ):
-            tables.setdefault((element.schema, element.name), element)
-    return [tables[key] for key in sorted(tables, key=lambda k: (k[0] or "", k[1]))]
+            tables.setdefault((element.schema, element.name), set())
+    for element in visitors.iterate(query):
+        if not isinstance(element, sqlalchemy.ColumnClause):
+            continue
+        table = element.table
+        while isinstance(table, selectable.Alias):
+            table = table.element
+        if isinstance(table, sqlalchemy.TableClause) and not isinstance(
+            table, selectable.Alias
+        ):
+            tables.setdefault((table.schema, table.name), set()).add(element.name)
+
+    def regclass(schema: str | None, name: str) -> elements.ColumnElement:
+        return sql.cast(
+            sql.literal(policy.quote_table(name, schema), sqlalchemy.Text()),
+            _REGCLASS,
+        )
+
+    checks: list[elements.ColumnElement] = []
+    for (schema, name), columns in sorted(
+        tables.items(), key=lambda item: (item[0][0] or "", item[0][1])
+    ):
+        if not columns:
+            checks.append(
+                sql.func.pg_catalog.has_any_column_privilege(
+                    regclass(schema, name), "SELECT"
+                )
+            )
+        checks.extend(
+            sql.func.pg_catalog.has_column_privilege(
+                regclass(schema, name),
+                sql.literal(column, sqlalchemy.Text()),
+                "SELECT",
+            )
+            for column in sorted(columns)
+        )
+    return checks
 
 
 def _from_names(query: selectable.Select) -> set[str]:

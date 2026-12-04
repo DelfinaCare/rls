@@ -36,6 +36,7 @@ from collections import abc
 
 import sqlalchemy
 from sqlalchemy import orm
+from sqlalchemy import sql
 
 from rls import access_set
 from rls import policy
@@ -43,13 +44,18 @@ from rls import policy
 ACCESS_SET_OWNER_KEY = "rls_access_set_owner"
 # ``MetaData.info`` key: the policies declared on mapped tables, as declared.
 DECLARED_POLICIES_KEY = "rls_declared_policies"
-# ``MetaData.info`` key: the tables path policies left out or chose a view
-# over, so whose row level security the database must not apply beyond what
-# the models declare (see ``check_relied_tables``).
-RELIED_TABLES_KEY = "rls_path_relied_tables"
-# ``MetaData.info`` key: the foreign keys path policies left tables out by,
-# as (table, column, referenced table, referenced column).
-RELIED_KEYS_KEY = "rls_path_relied_keys"
+# ``MetaData.info`` key: what each path policy assumes of the database, by
+# (table, id(policy)): the tables it left out or chose a view over, whose row
+# level security must not hide rows beyond what the models declare, and the
+# foreign keys it left tables out by (see ``path_assumptions``).
+ASSUMPTIONS_KEY = "rls_path_assumptions"
+
+
+@dataclasses.dataclass(frozen=True)
+class _Assumptions:
+    policy: typing.Any
+    tables: frozenset[str]
+    keys: frozenset[tuple[str, str, str, str]]
 
 
 class PathAssumptionError(ValueError):
@@ -77,33 +83,71 @@ _RELIED_KEY = (
 )
 
 
-def check_relied_tables(
-    connection: sqlalchemy.Connection,
-    metadata: sqlalchemy.MetaData,
-    policies: typing.Mapping[str, typing.Sequence[typing.Any]],
-) -> None:
-    """Raise ``PathAssumptionError`` if the database could hide rows of a
-    table that path policies left out, or chose a view over, assuming it
-    does not.
+@dataclasses.dataclass(frozen=True)
+class PathAssumptions:
+    """What the path policies of a metadata assume of the database.
 
-    Those tables declare no restrictive ``SELECT`` or ``ALL`` policy, or no
-    policy at all, and the foreign keys tables were left out by are
-    validated and not deferrable.  Alembic autogenerate drops policies that are no longer
-    declared and disables row level security on tables without policies;
-    ``create_policies_no_commit`` does not, so it calls this.  ``policies``
-    are the resolved policies by table.
+    ``tables``: (quoted table, whether it declares policies) for the tables
+    left out of a path, or read by a view chosen for one; the database must
+    not have a restrictive ``SELECT`` or ``ALL`` policy on them, nor row
+    level security on those without policies.  ``keys``: (quoted table,
+    column, quoted referenced table, referenced column) for the foreign keys
+    tables were left out by; the database must have them, validated and not
+    deferrable.
     """
+
+    tables: tuple[tuple[str, bool], ...] = ()
+    keys: tuple[tuple[str, str, str, str], ...] = ()
+
+
+def path_assumptions(metadata: sqlalchemy.MetaData) -> PathAssumptions:
+    """The ``PathAssumptions`` of the path policies currently declared on
+    ``metadata`` (resolving them first)."""
+    resolved = policy.resolved_policies(metadata)
+    declarations = metadata.info.get(DECLARED_POLICIES_KEY, {})
+    tables: set[str] = set()
+    keys: set[tuple[str, str, str, str]] = set()
+    for (owner, _), assumed in metadata.info.get(ASSUMPTIONS_KEY, {}).items():
+        # Only the policies still declared: resolving again replaces them.
+        if any(p is assumed.policy for p in declarations.get(owner, ())):
+            tables |= assumed.tables
+            keys |= assumed.keys
 
     def quoted(fullname: str) -> str | None:
         table = metadata.tables.get(fullname)
         return None if table is None else policy.quote_table(table.name, table.schema)
 
-    for table_name, column, target_name, target_column in sorted(
-        metadata.info.get(RELIED_KEYS_KEY, ())
-    ):
-        source, target = quoted(table_name), quoted(target_name)
-        if source is None or target is None:
-            continue
+    return PathAssumptions(
+        tables=tuple(
+            sorted(
+                (name, bool(resolved.get(fullname)))
+                for fullname in tables
+                if (name := quoted(fullname)) is not None
+            )
+        ),
+        keys=tuple(
+            sorted(
+                (source, column, target, target_column)
+                for table, column, referenced, target_column in keys
+                if (source := quoted(table)) is not None
+                and (target := quoted(referenced)) is not None
+            )
+        ),
+    )
+
+
+def check_path_assumptions(
+    connection: sqlalchemy.Connection, assumptions: PathAssumptions
+) -> None:
+    """Raise ``PathAssumptionError`` if the database does not hold what the
+    path policies assume (see ``PathAssumptions``).
+
+    Alembic autogenerate drops policies that are no longer declared and
+    disables row level security on tables without policies, but not
+    everything is generated, and it does not validate foreign keys; both
+    ``create_policies_no_commit`` and the end of a migration check.
+    """
+    for source, column, target, target_column in assumptions.keys:
         if not connection.execute(
             sqlalchemy.text(_RELIED_KEY),
             {
@@ -119,11 +163,7 @@ def check_relied_tables(
                 "non-deferrable foreign key on that column, so a row could "
                 "reference a missing one. Add or VALIDATE the constraint."
             )
-    for fullname in sorted(metadata.info.get(RELIED_TABLES_KEY, ())):
-        table = metadata.tables.get(fullname)
-        if table is None:
-            continue
-        name = policy.quote_table(table.name, table.schema)
+    for name, declared in assumptions.tables:
         row = connection.execute(
             sqlalchemy.text(_RELIED_TABLE_STATE), {"table": name}
         ).one_or_none()
@@ -137,7 +177,7 @@ def check_relied_tables(
                 "read it through a view, which would bypass them. Drop or "
                 "declare them."
             )
-        if enabled and not policies.get(fullname):
+        if enabled and not declared:
             raise PathAssumptionError(
                 f"Table {name} has row level security enabled but no declared "
                 "policies. Path policies leave it out or read it through a "
@@ -296,9 +336,12 @@ class PathPolicy(policy.RelationshipPolicy):
         """The path as equalities, without pass-through tables."""
         return self._chains(mapper)[1]
 
-    def _chains(self, mapper: orm.Mapper) -> tuple[_Chain, _Chain]:
+    def _chains(
+        self, mapper: orm.Mapper
+    ) -> tuple[_Chain, _Chain, dict[int, sqlalchemy.Column]]:
         """The path as equalities: every table, and without the pass-through
-        tables that can be left out (see ``_skipped``)."""
+        tables that can be left out (see ``_skipped``), and the foreign key
+        column each left-out step was left out by."""
         raw = self._raw_chain(mapper)
         skipped = self._skipped(mapper, raw)
         chain = _Chain(
@@ -319,7 +362,7 @@ class PathPolicy(policy.RelationshipPolicy):
                 mapper,
                 f"the path reads {sorted(repeated)} more than once; use from_sqla",
             )
-        return raw, chain
+        return raw, chain, skipped
 
     def _raw_chain(self, mapper: orm.Mapper) -> _Chain:
         """The path as equalities, every table included."""
@@ -435,12 +478,13 @@ class PathPolicy(policy.RelationshipPolicy):
             tuple(_Step(*step) for step in steps),  # type: ignore[arg-type]
         )
 
-    def _skipped(self, mapper: orm.Mapper, raw: _Chain) -> set[int]:
-        """The indexes of the steps of ``raw`` that can be left out: tables
-        entered and left by their primary key, whose row a foreign key
-        guarantees exists and the session provably sees (``_hidden``), so
-        that reading them would change nothing."""
-        skipped: set[int] = set()
+    def _skipped(self, mapper: orm.Mapper, raw: _Chain) -> dict[int, sqlalchemy.Column]:
+        """The steps of ``raw`` that can be left out, by index, with the
+        foreign key column they are left out by: tables entered and left by
+        their primary key, whose row a foreign key guarantees exists and the
+        session provably sees (``_hidden``), so that reading them would
+        change nothing."""
+        skipped: dict[int, sqlalchemy.Column] = {}
         changed = True
         while changed:
             changed = False
@@ -468,17 +512,7 @@ class PathPolicy(policy.RelationshipPolicy):
                     continue
                 if self._hidden(mapper, raw, index) is not None:
                     continue
-                # The database must have that key too (check_relied_tables).
-                metadata = typing.cast(sqlalchemy.Table, mapper.local_table).metadata
-                metadata.info.setdefault(RELIED_KEYS_KEY, set()).add(
-                    (
-                        typing.cast(sqlalchemy.Table, key.table).fullname,
-                        key.name,
-                        step.table.fullname,
-                        pk.name,
-                    )
-                )
-                skipped.add(index)
+                skipped[index] = key
                 changed = True
                 break
         return skipped
@@ -504,13 +538,49 @@ class PathPolicy(policy.RelationshipPolicy):
         return frozenset(step.table.fullname for step in self._chain(mapper).steps)
 
     def resolve(self, mapper: orm.Mapper) -> policy.Policy:
-        raw, chain = self._chains(mapper)
-        metadata = typing.cast(sqlalchemy.Table, mapper.local_table).metadata
-        relied = metadata.info.setdefault(RELIED_TABLES_KEY, set())
-        # Left out: the database must not hide their rows after all.
-        relied.update(
-            step.table.fullname for step in raw.steps if step not in chain.steps
-        )
+        raw, chain, skipped = self._chains(mapper)
+        own_table = typing.cast(sqlalchemy.Table, mapper.local_table)
+        # Left out: the database must not hide their rows after all, and must
+        # have the foreign keys they were left out by.
+        relied = {raw.steps[index].table.fullname for index in skipped}
+        keys = {
+            (
+                typing.cast(sqlalchemy.Table, key.table).fullname,
+                key.name,
+                raw.steps[index].table.fullname,
+                key_target.name,
+            )
+            for index, key in skipped.items()
+            if (key_target := _single_pk(raw.steps[index].table)) is not None
+        }
+        # The inline subquery would need SELECT on the columns of the tables
+        # left out (their primary key): so does the policy.
+        privileges = [
+            sql.func.pg_catalog.has_column_privilege(
+                sql.cast(
+                    sql.literal(
+                        policy.quote_table(step.table.name, step.table.schema),
+                        sqlalchemy.Text(),
+                    ),
+                    access_set._REGCLASS,
+                ),
+                sql.literal(
+                    typing.cast(sqlalchemy.Column, _single_pk(step.table)).name,
+                    sqlalchemy.Text(),
+                ),
+                sql.literal("SELECT", sqlalchemy.Text()),
+            )
+            for index, step in sorted((index, raw.steps[index]) for index in skipped)
+        ]
+
+        def allowed(condition: typing.Any) -> typing.Any:
+            if not privileges:
+                return condition
+            # Evaluated once per statement.
+            return sql.and_(
+                sqlalchemy.select(sql.and_(*privileges)).scalar_subquery(), condition
+            )
+
         arg = typing.cast(policy.ConditionArg, self.condition_arg)
         name = self.base_name or "_".join(
             [
@@ -528,9 +598,12 @@ class PathPolicy(policy.RelationshipPolicy):
             "roles": self.roles,
         }
         if not chain.steps:
+            self._assume(own_table, relied, keys)
             column = policy._policy_table_column(chain.start)
             return policy.Policy.from_sqla(
-                expr=lambda value: column == value, condition_args=[arg], **common
+                expr=lambda value: allowed(column == value),
+                condition_args=[arg],
+                **common,
             )
         strategy = self.strategy
         owner = typing.cast(sqlalchemy.Table, mapper.local_table).metadata.info.get(
@@ -540,7 +613,8 @@ class PathPolicy(policy.RelationshipPolicy):
             strategy = self._auto_strategy(mapper, raw, chain)
             if strategy is access_set.Strategy.view:
                 # Read without their policies, likewise.
-                relied.update(step.table.fullname for step in chain.steps)
+                relied |= {step.table.fullname for step in chain.steps}
+        self._assume(own_table, relied, keys)
         set_name = re.sub(
             r"[^a-z0-9_]",
             "_",
@@ -573,8 +647,20 @@ class PathPolicy(policy.RelationshipPolicy):
         )
         start = chain.start
         return policy.Policy.from_sqla(
-            expr=lambda: used.contains(start), condition_args=[], **common
+            expr=lambda: allowed(used.contains(start)), condition_args=[], **common
         )
+
+    def _assume(
+        self,
+        table: sqlalchemy.Table,
+        tables: set[str],
+        keys: set[tuple[str, str, str, str]],
+    ) -> None:
+        """Record what this policy assumes of the database, replacing what
+        an earlier resolution of it assumed."""
+        table.metadata.info.setdefault(ASSUMPTIONS_KEY, {})[
+            (table.fullname, id(self))
+        ] = _Assumptions(self, frozenset(tables), frozenset(keys))
 
     def _auto_strategy(
         self, mapper: orm.Mapper, raw: _Chain, chain: _Chain
@@ -642,7 +728,7 @@ class PathPolicy(policy.RelationshipPolicy):
             return f"{name!r} has policies generated for a relationship (link_policies=True)"
         if not table_policies:
             # No row level security: Alembic disables it on tables without
-            # policies; create_policies_no_commit checks (RELIED_TABLES_KEY).
+            # policies; path_assumptions records the assumption for checking.
             return None
         applies = (policy.Command.select, policy.Command.all)
         if any(isinstance(p, policy.ExternalPolicy) for p in table_policies):

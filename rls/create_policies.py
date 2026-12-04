@@ -131,7 +131,7 @@ def create_policies_no_commit(
     # Policies no longer declared are not dropped here, nor row level
     # security disabled on tables that no longer declare any, so what path
     # policies relied on is checked against the database.
-    paths.check_relied_tables(connection, Base.metadata, all_policies)
+    paths.check_path_assumptions(connection, paths.path_assumptions(Base.metadata))
 
 
 def create_access_set(
