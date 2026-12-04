@@ -5,7 +5,8 @@ policy of each kind costs, and how it compares with other ways of writing
 the same rule), the [number of policies](#number-of-policies) (how the
 cost grows with the number of policies, chain depth and tables) and
 [session lookups](#session-lookups) (planning cost of nested cross-table
-policies, and the helpers that avoid it).
+policies, and the helpers that avoid it). Each also runs the policies
+declared with `Policy.from_path`, see [path policies](#path-policies).
 
 # Relationship policies
 
@@ -753,3 +754,116 @@ executions on a connection, but not the execution start-up), PostgreSQL
 versions other than 18, and JIT (off here; the planner's estimates for
 these policies can turn it on for cheap scans, see [Things to
 watch](#things-to-watch)).
+
+# Path policies
+
+`Policy.from_path` chooses how to write a policy from its relationships
+(see the [README](../README.md#policyfrom_path-and-policyfrom_primary_key)).
+Each load test has a variant declared that way, compared with the existing
+variants on the same data:
+
+```bash
+python -m loadtest.session_lookups --variants baseline function view mixed auto
+python -m loadtest.relationship_policies --scale 1 --accounts 1000 --repeats 5 --sample-accounts 5 --planning --variants none generated path
+python -m loadtest.policy_count --parts chain --depths 0 1 2 4 6 8
+```
+
+PostgreSQL 18.7, 2 vCPUs, JIT off unless stated. Every path variant
+returned the same rows as the variant it is compared with (the load tests'
+own checks), and the session lookup unit tests check the same for `auto`.
+
+## Care platform schema (`session_lookups.py`, variant `auto`)
+
+The relationship rules (owner, staff of the patient's practices, linked
+account read, assigned guide) declared with `from_path` /
+`from_primary_key`; linked account write permissions and account chains,
+which are not paths, are function lookups as in `mixed`. `auto` chooses:
+row comparisons for the owner rules, functions for the linked account and
+the guide (one key per session), and one shared view for the patients of
+the provider's practices (`user_practice ⋈ provider_practice`, proven exact
+by those tables' own path policies). That is `mixed`, the hand-picked
+variant, and it performs like it.
+
+Planning + execution in ms at 100,000 accounts:
+
+| query | session | baseline | function | view | mixed | auto |
+|---|---|---|---|---|---|---|
+| `UPDATE account` (1 row) | staff | 9.57 + 2.25 | 0.30 + 4.56 | 1.87 + 0.35 | 1.33 + 0.29 | 1.43 + 0.33 |
+| | big_staff | 9.47 + 2.51 | 0.31 + **785** | 1.80 + 0.43 | 1.32 + 0.37 | 1.42 + 0.43 |
+| | linked | 9.47 + 2.29 | 0.30 + 0.45 | 1.81 + 0.35 | 1.34 + 0.51 | 1.35 + 0.55 |
+| `SELECT provider` (1 row) | patient | 5.75 + 1.04 | 0.10 + 0.11 | 0.15 + 0.05 | 0.09 + 0.11 | 0.13 + 0.18 |
+| `note` ⋈ `account` ⋈ `provider` | staff | 11.44 + 2.29 | 0.56 + 2.46 | 1.30 + 0.22 | 0.93 + 0.18 | 1.01 + 0.22 |
+| | big_staff | 11.61 + 2.46 | 0.49 + **378** | 1.29 + 0.28 | 0.98 + 0.27 | 1.05 + 0.30 |
+| `UPDATE note` (1 row) | staff | 13.59 + 3.15 | 0.46 + 5.21 | 2.37 + 0.45 | 1.83 + 0.40 | 1.84 + 0.43 |
+| | big_staff | 14.18 + 3.58 | 0.46 + **953** | 2.65 + 0.62 | 1.82 + 0.54 | 1.84 + 0.57 |
+| median of all | | 7.78 + 2.17 | 0.24 + 0.34 | 0.90 + 0.18 | 0.67 + 0.19 | 0.76 + 0.23 |
+
+At 10,000 accounts (with the row check, scans included) the medians are
+3.79 + 2.39 ms (`baseline`), 0.39 + 0.30 (`mixed`) and 0.38 + 0.26
+(`auto`).
+
+The helpers perform as in [session lookups](#session-lookups): moving the
+unset-value check into the policy (see below) changed little for lookups
+that join two or three tables.
+
+## Relationship policies (`relationship_policies.py`, variant `path`)
+
+`books`, `chapters` and `articles` follow their relationships to the
+`account_id` of `authors` and `tags` (`column="account_id"`), and choose a
+view each; `article_tags` reads links with `from_path("tag")` and keeps the
+generated write policies. 1,000 accounts, 5 accounts × 5 runs, median ms,
+JIT on (as in the tables above):
+
+| query | generated | path | planning: generated | planning: path |
+|---|---|---|---|---|
+| books.point | 0.06 | 0.06 | 0.14 | 0.15 |
+| books.page | 12.86 | 10.84 | 0.18 | 0.18 |
+| chapters.count | 242 | 161 | 0.26 | 0.41 |
+| chapters.point | 0.09 | 0.07 | 0.24 | 0.39 |
+| chapters.page | 42.70 | 15.63 | 0.28 | 0.41 |
+| chapters.join_page | 44.92 | 17.12 | 0.63 | 0.75 |
+| chapters.update_one | 0.19 | 0.15 | 0.43 | 0.63 |
+| articles.count | 37.57 | 23.38 | 0.54 | 0.42 |
+| articles.page | 8.88 | 4.90 | 0.54 | 0.41 |
+| articles.update_all | 58.84 | 39.38 | 1.01 | 0.69 |
+| article_tags.count | 41.42 | 50.34 | 0.15 | 0.17 |
+| article_tags.selectin | 2.46 | 1.37 | 0.36 | 0.35 |
+| article_tags.insert_batch | 8.41 | 6.16 | | |
+
+With one or two levels of relationships there is little planning to save:
+paths plan within 0.2 ms of `from_relationship` (a two-table view for
+chapters costs a little more than the nested `EXISTS`), and run the same or
+faster, most on scans and pages, where the view's join replaces a hashed
+subplan per level.
+
+## Chain of relationship policies (`policy_count.py`, style `path`)
+
+`level_<k>` follows `parent` k times to `level_0.account_id`: one view per
+level that joins the tables below it. 200,000 rows per table (20,000 in
+`level_0`), the account sees 1/1,000, median ms:
+
+| depth | count: generated | count: path | point: generated | point: path | point planning: generated | point planning: path |
+|---|---|---|---|---|---|---|
+| 1 | 19.94 | 22.42 | 0.04 | 0.05 | 0.12 | 0.14 |
+| 2 | 57.53 | 23.86 | 0.07 | 0.06 | 0.21 | 0.36 |
+| 4 | 130 | 26.31 | 0.22 | 0.09 | 0.87 | 0.90 |
+| 6 | 214 | 25.74 | 0.79 | 0.11 | 3.65 | 1.94 |
+| 8 | 298 | 28.65 | 4.04 | 0.13 | 17.00 | 3.26 |
+
+The nested `EXISTS` of `from_relationship` plan and run longer with every
+level; a path's view plans like an ordinary join and runs as one chain of
+index probes. A `function` strategy for the same chain plans in 0.09 ms but
+plans its body when it runs: 82 ms per point lookup at depth 8.
+
+## The unset-value check
+
+The first version of the session lookups put the check for unset context
+values (`<value> IS NOT NULL`) into each helper's query. A condition without
+column references in a query that joins several tables made Postgres plan
+the joins far longer: 21 ms instead of 1.2 ms for a view joining eight
+tables (70 ms instead of 3 ms inside a policy), and 64 ms for the depth 8
+point lookup above. The check now sits in the policy (`<value> IS NOT NULL
+AND <membership>`), which costs nothing, and still keeps the lookup from running
+while the value is unset. For the two- and three-table lookups of the care
+platform schema the difference is small (view: 1.5 → 1.4 ms planning for
+the one-row `UPDATE` at 10,000 accounts).

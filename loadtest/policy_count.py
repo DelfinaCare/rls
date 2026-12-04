@@ -57,12 +57,16 @@ from sqlalchemy import sql
 
 from rls import alembic_ops  # noqa: F401  (registers the comparators)
 from rls import create_policies
+from rls import lookup
 from rls import policy
 from rls import register
 
 ROLE = "loadtest_user"
 ACCOUNT_ID = policy.ConditionArg(comparator_name="account_id", type=sqlalchemy.Integer)
 STYLES = ("legacy", "generated")
+# The chain also runs with the policies declared with Policy.from_path,
+# which follow the chain to level_0's account_id in one lookup per level.
+CHAIN_STYLES = (*STYLES, "path")
 
 # The settings as the library renders them, and as it did before.
 _SETTING = "CAST(nullif(current_setting('rls.{name}', true), '') AS {type})"
@@ -295,7 +299,7 @@ def run_policies(
 # --- Part 2: a chain of relationship policies ------------------------------
 
 
-def _chain_models(depth: int) -> type[orm.DeclarativeBase]:
+def _chain_models(depth: int, paths: bool = False) -> type[orm.DeclarativeBase]:
     class Base(orm.DeclarativeBase):
         pass
 
@@ -309,7 +313,9 @@ def _chain_models(depth: int) -> type[orm.DeclarativeBase]:
         if parent is None:
             namespace["account_id"] = orm.mapped_column(sqlalchemy.Integer, index=True)
             namespace["__rls_policies__"] = [
-                policy.Policy.from_sqla(
+                policy.Policy.from_path(condition_arg=ACCOUNT_ID, column="account_id")
+                if paths
+                else policy.Policy.from_sqla(
                     expr=lambda x: sql.column("account_id") == x,
                     condition_args=[ACCOUNT_ID],
                     cmd=policy.Command.all,
@@ -320,7 +326,13 @@ def _chain_models(depth: int) -> type[orm.DeclarativeBase]:
                 sqlalchemy.ForeignKey(f"level_{level - 1}.id"), index=True
             )
             namespace["parent"] = orm.relationship(parent)
-            namespace["__rls_policies__"] = [policy.Policy.from_relationship("parent")]
+            namespace["__rls_policies__"] = [
+                policy.Policy.from_path(
+                    *["parent"] * level, condition_arg=ACCOUNT_ID, column="account_id"
+                )
+                if paths
+                else policy.Policy.from_relationship("parent")
+            ]
         parent = type(f"Level{level}", (Base,), namespace)
     return Base
 
@@ -366,11 +378,21 @@ def run_chain(admin: sqlalchemy.Engine, timer: Timer, args: argparse.Namespace) 
             for level in args.depths
         }
 
+    path_base = _chain_models(depth, paths=True)
+    path_resolved = typing.cast(
+        dict[str, list[policy.Policy]], policy.resolved_policies(path_base.metadata)
+    )
     results: dict[tuple[int, str], list[float]] = {}
-    for style in STYLES:
+    for style in CHAIN_STYLES:
         with admin.begin() as connection:
-            for table, policies in resolved.items():
-                _replace_policies(connection, table, policies, style)
+            if style == "path":
+                for ddl in lookup.helper_ddls(path_base.metadata):
+                    create_policies.create_lookup_helper(connection, ddl)
+                for table, policies in path_resolved.items():
+                    _replace_policies(connection, table, policies, "generated")
+            else:
+                for table, policies in resolved.items():
+                    _replace_policies(connection, table, policies, style)
         for level in args.depths:
             _progress(f"chain     depth {level} {style}")
             count = f"SELECT count(*) FROM level_{level}"
@@ -386,17 +408,18 @@ def run_chain(admin: sqlalchemy.Engine, timer: Timer, args: argparse.Namespace) 
         f"### Chain of relationship policies\n\n{args.rows:,} rows per table "
         f"({args.rows // 10:,} in `level_0`), of which the account sees "
         f"1/{args.accounts:,}. Reading `level_<depth>` applies depth + 1 "
-        "policies. Median ms: `legacy` / `generated`.\n"
+        "policies. Median ms: `legacy` / `generated` / `path` (Policy.from_path, "
+        "one view per level).\n"
     )
     names = ("count", "count, bypass_rls", "point", "point, planning")
     _table(
-        ["depth"] + [f"{name}: {style}" for name in names for style in STYLES],
+        ["depth"] + [f"{name}: {style}" for name in names for style in CHAIN_STYLES],
         [
             [str(level)]
             + [
                 _ms(results[level, style][index])
                 for index in range(len(names))
-                for style in STYLES
+                for style in CHAIN_STYLES
             ]
             for level in args.depths
         ],
