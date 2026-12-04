@@ -363,11 +363,10 @@ class PathPolicy(policy.RelationshipPolicy):
         policy hides any of them.
         """
         metadata = typing.cast(sqlalchemy.Table, mapper.local_table).metadata
-        # The declarations, which resolving the policies replaces.
-        declared = {
-            **metadata.info.get("rls_policies", {}),
-            **metadata.info.get(DECLARED_POLICIES_KEY, {}),
-        }
+        current = metadata.info.get("rls_policies", {})
+        # The declarations of mapped tables, which resolving the policies
+        # replaces (one resolved policy for each declared one).
+        declarations = metadata.info.get(DECLARED_POLICIES_KEY, {})
         mappers = {
             m.local_table: m
             for m in mapper.registry.mappers
@@ -378,7 +377,17 @@ class PathPolicy(policy.RelationshipPolicy):
             if step.table.metadata is not metadata:
                 # Its policies are declared on another base, out of sight.
                 return f"{step.table.fullname!r} belongs to another metadata"
-            table_policies = declared.get(step.table.fullname, [])
+            name = step.table.fullname
+            table_policies = current.get(name, [])
+            if name in declarations:
+                if len(table_policies) > len(declarations[name]):
+                    # Policies were added for it: the ones generated for the
+                    # association table of a relationship (link_policies).
+                    return (
+                        f"{name!r} has policies generated for a relationship "
+                        "(link_policies=True)"
+                    )
+                table_policies = declarations[name]
             if not table_policies:
                 continue
             applies = (policy.Command.select, policy.Command.all)

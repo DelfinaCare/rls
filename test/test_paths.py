@@ -200,6 +200,79 @@ class StrategyTests(unittest.TestCase):
                 self.assertEqual(_strategies(p), [access_set.Strategy.inline])
                 self.assertIn("EXISTS (SELECT 1 \nFROM team_staff", p.expr)
 
+    def test_policies_added_after_mapping_count(self) -> None:
+        """The declarations are read as they are when the path resolves, so
+        a restrictive policy appended after mapping is seen."""
+        base = _models()
+        team_staff = next(
+            m.class_
+            for m in base.registry.mappers
+            if typing.cast(sa.Table, m.local_table).name == "team_staff"
+        )
+        team_staff.__rls_policies__.append(
+            policy.Policy.from_sqla(
+                expr=lambda: sa.false(),
+                condition_args=[],
+                cmd=policy.Command.select,
+                policy_type=policy.PolicyType.restrictive,
+                name="late",
+            )
+        )
+        with self.assertWarnsRegex(paths.PathPolicyWarning, "restrictive"):
+            p = _resolved(base, "member")["team_staff"]
+        self.assertEqual(_strategies(p), [access_set.Strategy.inline])
+
+    def test_generated_link_policies_count(self) -> None:
+        """An association table declared without policies still has the ones
+        a relationship generates for it (link_policies=True)."""
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class Staff(Base):
+            __tablename__ = "staff"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_primary_key(STAFF_ID, name="own")
+            ]
+
+        class Team(Base):
+            __tablename__ = "team"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            staff: orm.Mapped[list[Staff]] = orm.relationship(
+                secondary="team_staff", viewonly=True
+            )
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_relationship("staff", link_policies=True)
+            ]
+
+        class TeamStaff(Base):
+            __tablename__ = "team_staff"
+            team_id: orm.Mapped[int] = orm.mapped_column(
+                sa.ForeignKey("team.id"), primary_key=True
+            )
+            staff_id: orm.Mapped[int] = orm.mapped_column(
+                sa.ForeignKey("staff.id"), primary_key=True
+            )
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = []
+
+        class Member(Base):
+            __tablename__ = "member"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            team_id: orm.Mapped[int] = orm.mapped_column(sa.ForeignKey("team.id"))
+            team: orm.Mapped[Team] = orm.relationship(viewonly=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path("team", "staff", condition_arg=STAFF_ID)
+            ]
+
+        with self.assertWarnsRegex(paths.PathPolicyWarning, "link_policies"):
+            (p,) = policy.resolved_policies(Base.metadata)["member"]
+        self.assertEqual(
+            _strategies(typing.cast(policy.Policy, p)), [access_set.Strategy.inline]
+        )
+
     def test_role_scoped_policies_prove_policies_for_the_same_roles(self) -> None:
         def team_staff_policies() -> list[typing.Any]:
             return [

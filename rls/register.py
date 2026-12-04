@@ -185,9 +185,10 @@ def base_wrapper_hook(mapper: orm.Mapper, class_: orm.DeclarativeMeta) -> None:
     class_.metadata.info["rls_policies"][table_name] = rls_policies
     # Kept as declared: resolving replaces the entries above, and path
     # policies mapped later read the declarations of the tables they cross.
+    # The list itself, not a copy, so that policies added to it later count.
     from rls import paths
 
-    class_.metadata.info.setdefault(paths.DECLARED_POLICIES_KEY, {})[table_name] = list(
+    class_.metadata.info.setdefault(paths.DECLARED_POLICIES_KEY, {})[table_name] = (
         rls_policies
     )
     # Policies derived from relationships can only be built once the mappers
