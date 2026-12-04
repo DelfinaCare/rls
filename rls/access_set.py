@@ -95,7 +95,8 @@ def check_object_owners(
     objects: abc.Sequence[tuple[str, str, str | None]],
 ) -> None:
     """``check_object_owner`` for existing objects given as (kind, qualified
-    name, owner or None); objects that do not exist are skipped."""
+    name, owner as rendered in ``OWNER TO``, or None); objects that do not
+    exist are skipped."""
     for kind, qualified_name, expected in objects:
         if AccessSetKind(kind) is AccessSetKind.function:
             catalog, column, cast = "pg_proc", "proowner", "regprocedure"
@@ -103,24 +104,40 @@ def check_object_owners(
         else:
             catalog, column, cast = "pg_class", "relowner", "regclass"
             name = qualified_name
+        if expected is None:
+            trusted = "r.rolsuper OR r.rolbypassrls OR r.rolname = current_user"
+            params = {"name": name}
+        elif expected.upper() in ("CURRENT_USER", "CURRENT_ROLE", "SESSION_USER"):
+            # A keyword, resolved by Postgres as in OWNER TO.
+            trusted = f"r.rolname = {expected.lower()}"
+            params = {"name": name}
+        else:
+            trusted = "r.rolname = :expected"
+            params = {
+                "name": name,
+                "expected": (
+                    expected[1:-1].replace('""', '"')
+                    if expected.startswith('"')
+                    else expected
+                ),
+            }
         row = connection.execute(
             sqlalchemy.text(
-                "SELECT r.rolname, r.rolsuper OR r.rolbypassrls "
-                "OR r.rolname = current_user "
+                f"SELECT r.rolname, {trusted} "
                 f"FROM {catalog} o JOIN pg_roles r ON r.oid = o.{column} "
                 f"WHERE o.oid = to_{cast}(:name)"
             ),
-            {"name": name},
+            params,
         ).one_or_none()
         if row is None:
             continue
-        owner, trusted = row
-        if (owner == expected) if expected is not None else trusted:
+        owner, ok = row
+        if ok:
             continue
         raise AccessSetOwnerError(
             f"The existing access set object {name} is owned by {owner!r}, "
             + (
-                f"not {expected!r}"
+                f"not {expected}"
                 if expected is not None
                 else "which is neither an administrator nor the current role"
             )
@@ -129,11 +146,11 @@ def check_object_owners(
 
 
 def _owner_name(create: abc.Sequence[str]) -> str | None:
-    """The role an ``ALTER ... OWNER TO`` statement of ``create`` names."""
+    """The role an ``ALTER ... OWNER TO`` statement of ``create`` names, as
+    rendered there (quoted if needed, or a keyword such as CURRENT_USER)."""
     for statement in create:
         if statement.startswith("ALTER ") and " OWNER TO " in statement:
-            role = statement.rsplit(" OWNER TO ", 1)[1]
-            return role[1:-1].replace('""', '"') if role.startswith('"') else role
+            return statement.rsplit(" OWNER TO ", 1)[1]
     return None
 
 
@@ -652,6 +669,7 @@ def _privileges(query: selectable.Select) -> list[elements.ColumnElement]:
             element, selectable.Alias
         ):
             tables.setdefault((element.schema, element.name), set())
+    unbound = False
     for element in visitors.iterate(query):
         if not isinstance(element, sqlalchemy.ColumnClause):
             continue
@@ -662,6 +680,11 @@ def _privileges(query: selectable.Select) -> list[elements.ColumnElement]:
             table, selectable.Alias
         ):
             tables.setdefault((table.schema, table.name), set()).add(element.name)
+        elif table is None and not element.is_literal:
+            # A column of no known table (sqlalchemy.column("id")): which
+            # table it comes from cannot be told, so every table must grant
+            # SELECT on all of its columns.
+            unbound = True
 
     def regclass(schema: str | None, name: str) -> elements.ColumnElement:
         return sql.cast(
@@ -673,6 +696,13 @@ def _privileges(query: selectable.Select) -> list[elements.ColumnElement]:
     for (schema, name), columns in sorted(
         tables.items(), key=lambda item: (item[0][0] or "", item[0][1])
     ):
+        if unbound:
+            checks.append(
+                sql.func.pg_catalog.has_table_privilege(
+                    regclass(schema, name), "SELECT"
+                )
+            )
+            continue
         if not columns:
             checks.append(
                 sql.func.pg_catalog.has_any_column_privilege(

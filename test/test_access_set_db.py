@@ -437,6 +437,71 @@ class GrantTests(unittest.TestCase):
                     sa.text("REVOKE ALL ON provider_practice FROM access_set_other")
                 )
 
+    def test_columns_of_no_known_table_need_table_wide_select(self) -> None:
+        """sqlalchemy.column("practice_id") could come from any table the view
+        reads, so a column grant on the others is not enough."""
+        used = access_set.AccessSet.from_sqla(
+            "unbound",
+            lambda provider: (
+                sa.select(sa.column("practice_id", sa.Integer))
+                .select_from(scenario.T_PROVIDER_PRACTICE)
+                .where(scenario.T_PROVIDER_PRACTICE.c.provider_id == provider)
+            ),
+            [scenario.PROVIDER_ID],
+            access_set.Strategy.view,
+        )
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+        with self.engine.begin() as connection:
+            create_policies.create_access_set(connection, ddl)
+        counts = []
+        try:
+            for grant in (
+                "GRANT SELECT (provider_id) ON provider_practice TO access_set_other",
+                "GRANT SELECT ON provider_practice TO access_set_other",
+            ):
+                with self.engine.begin() as connection:
+                    connection.execute(sa.text(grant))
+                with self.engine.connect() as connection, connection.begin():
+                    scenario.set_session(connection, scenario.sessions()["staff"])
+                    connection.execute(sa.text("SET LOCAL ROLE access_set_other"))
+                    counts.append(
+                        connection.execute(
+                            sa.text(f"SELECT count(*) FROM {ddl.qualified_name}")
+                        ).scalar_one()
+                    )
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text("REVOKE ALL ON provider_practice FROM access_set_other")
+                )
+        self.assertEqual(counts[0], 0)
+        self.assertGreater(counts[1], 0)
+
+    def test_owner_keywords_are_resolved(self) -> None:
+        """owner="CURRENT_USER" is rendered as the keyword; the object's
+        owner is the role it resolves to."""
+        used = access_set.AccessSet.from_sqla(
+            "keyword_owner",
+            lambda provider: sa.select(
+                scenario.T_PROVIDER_PRACTICE.c.practice_id
+            ).where(scenario.T_PROVIDER_PRACTICE.c.provider_id == provider),
+            [scenario.PROVIDER_ID],
+            access_set.Strategy.view,
+            owner="CURRENT_USER",
+        )
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+        for _ in range(2):
+            with self.engine.begin() as connection:
+                create_policies.create_access_set(connection, ddl)
+        with self.engine.begin() as connection:
+            access_set.check_object_owners(
+                connection, [("VIEW", ddl.qualified_name, "CURRENT_USER")]
+            )
+            with self.assertRaises(access_set.AccessSetOwnerError):
+                access_set.check_object_owners(
+                    connection, [("VIEW", ddl.qualified_name, "access_set_other")]
+                )
+
     def test_views_that_read_no_tables(self) -> None:
         used = access_set.AccessSet.from_sqla(
             "no_tables",
