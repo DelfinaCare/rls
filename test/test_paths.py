@@ -126,7 +126,8 @@ class StrategyTests(unittest.TestCase):
 
     def test_a_path_with_at_most_one_key_uses_a_function(self) -> None:
         """staff -> mentees: a member has one mentor, so a member session
-        has one key."""
+        has one key.  (Members' own policy reads another table, so inline
+        would plan it in every staff policy.)"""
 
         def staff_policies() -> list[typing.Any]:
             return [policy.Policy.from_path("mentees", condition_arg=MEMBER_ID)]
@@ -146,6 +147,17 @@ class StrategyTests(unittest.TestCase):
             __tablename__ = "member"
             id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
             mentor_id: orm.Mapped[int] = orm.mapped_column(sa.ForeignKey("staff.id"))
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_sqla(
+                    expr=lambda: sa.column("id").in_(
+                        sa.select(sa.column("member_id")).select_from(
+                            sa.table("enrollment")
+                        )
+                    ),
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                )
+            ]
 
         (p,) = policy.resolved_policies(Base.metadata)["staff"]
         assert isinstance(p, policy.Policy)
@@ -164,8 +176,30 @@ class StrategyTests(unittest.TestCase):
             "member.team_id = team_staff.team_id \nWHERE team_staff.staff_id = ",
             query,
         )
-        # member's own team_staff policy has the same access set.
-        member = _resolved(base, "member")["team_staff"]
+
+    def test_one_table_with_comparison_policies_is_read_inline(self) -> None:
+        """member -> team -> staff reads only team_staff, whose policy compares
+        its own column: inline adds one comparison to the plan, which is
+        cheaper than a view or a function."""
+        member = _resolved(_models(), "member")["team_staff"]
+        self.assertEqual(_strategies(member), [access_set.Strategy.inline])
+        self.assertIn("EXISTS (SELECT 1 \nFROM team_staff", member.expr)
+
+    def test_one_table_with_other_policies_is_not_read_inline(self) -> None:
+        def team_staff_policies() -> list[typing.Any]:
+            return [
+                policy.Policy.from_path("staff", condition_arg=STAFF_ID),
+                # Reads another table.
+                policy.Policy.from_sqla(
+                    expr=lambda: sa.column("team_id").in_(
+                        sa.select(sa.column("id")).select_from(sa.table("team"))
+                    ),
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                ),
+            ]
+
+        member = _resolved(_models(team_staff_policies), "member")["team_staff"]
         self.assertEqual(_strategies(member), [access_set.Strategy.view])
 
     def test_unprovable_paths_fall_back_to_inline_with_a_warning(self) -> None:

@@ -908,10 +908,16 @@ the last three columns):
 | articles.update_all | 52.57 | 40.77 | 42.65 | 0.92 | 0.69 | 1.15 |
 | article_tags.insert_batch | 8.09 | 6.19 | 10.23 | 0.20 | 0.21 | 0.24 |
 
-The automatic choice plans no slower than inline anywhere except a one-hop
-view (`books.point`: 0.23 against 0.16 ms), and runs as fast or faster. For
-one or two relationships both cost up to 0.3 ms more to plan than
-`from_relationship`, and scans and pages run faster.
+In this run, the one-hop view (`books.point`: 0.23 against 0.16 ms) was the
+only place the automatic choice planned slower than inline. A path that reads
+a single table whose policies only compare its own columns is therefore now
+written inline: `books` (authors' policy is `account_id = <value>`) plans in
+0.17 ms (0.15 inline in the same run, with the same policy). Every other row,
+and the care-platform schema's choices, are unchanged, and so is the chain of
+relationship policies (point planning 0.39, 0.93 and 3.55 ms at depths 2, 4
+and 8). The automatic choice runs as fast as inline or faster. For one or two
+relationships, both cost up to 0.3 ms more to plan than `from_relationship`,
+and scans and pages run faster.
 
 ## Declaring with the new APIs costs nothing
 

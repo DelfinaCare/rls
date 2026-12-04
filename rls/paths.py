@@ -122,6 +122,50 @@ def _is_unique(column: sqlalchemy.Column) -> bool:
     )
 
 
+def _mappers(mapper: orm.Mapper) -> dict[typing.Any, orm.Mapper]:
+    """The mappers of ``mapper``'s registry, by table."""
+    return {
+        m.local_table: m for m in mapper.registry.mappers if m.local_table is not None
+    }
+
+
+def _declared(
+    table: sqlalchemy.Table,
+) -> list[policy.Policy | policy.ExternalPolicy | policy.RelationshipPolicy] | None:
+    """The policies declared on ``table``, as declared; None if policies were
+    generated for it (for the association table of a relationship with
+    ``link_policies=True``), which are not declarations."""
+    info = table.metadata.info
+    current = info.get("rls_policies", {}).get(table.fullname, [])
+    # Resolving the policies replaces those of mapped tables, one resolved
+    # policy for each declared one; the declarations are kept apart.
+    declarations = info.get(DECLARED_POLICIES_KEY, {})
+    if table.fullname not in declarations:
+        return list(current)
+    declared = declarations[table.fullname]
+    if len(current) > len(declared):
+        return None
+    return list(declared)
+
+
+def _compares_only(mapper: orm.Mapper, table: sqlalchemy.Table) -> bool:
+    """Whether every policy that applies when ``table`` is read is a
+    comparison of its own columns with a context value, so that reading it
+    inline plans no further tables."""
+    if table.metadata is not typing.cast(sqlalchemy.Table, mapper.local_table).metadata:
+        return False
+    declared = _declared(table)
+    if declared is None:
+        return False
+    own = _mappers(mapper).get(table)
+    for p in declared:
+        if getattr(p, "cmd", None) not in (policy.Command.select, policy.Command.all):
+            continue
+        if not isinstance(p, PathPolicy) or own is None or p._chain(own).steps:
+            return False
+    return True
+
+
 class PathPolicy(policy.RelationshipPolicy):
     """A policy declared with ``Policy.from_path``; resolved, like
     ``Policy.from_relationship``, once the mappers are configured."""
@@ -335,6 +379,11 @@ class PathPolicy(policy.RelationshipPolicy):
         )
 
     def _auto_strategy(self, mapper: orm.Mapper, chain: _Chain) -> access_set.Strategy:
+        if len(chain.steps) == 1 and _compares_only(mapper, chain.steps[0].table):
+            # Inline, the one table's policies add a comparison each to the
+            # plan, which is cheaper than calling a function or planning a
+            # view (0.16 against 0.23 ms in the load test).
+            return access_set.Strategy.inline
         if all(_is_unique(step.out_col) for step in chain.steps):
             return access_set.Strategy.function
         reason = self._unprovable(mapper, chain)
@@ -363,31 +412,19 @@ class PathPolicy(policy.RelationshipPolicy):
         policy hides any of them.
         """
         metadata = typing.cast(sqlalchemy.Table, mapper.local_table).metadata
-        current = metadata.info.get("rls_policies", {})
-        # The declarations of mapped tables, which resolving the policies
-        # replaces (one resolved policy for each declared one).
-        declarations = metadata.info.get(DECLARED_POLICIES_KEY, {})
-        mappers = {
-            m.local_table: m
-            for m in mapper.registry.mappers
-            if m.local_table is not None
-        }
+        mappers = _mappers(mapper)
         arg = typing.cast(policy.ConditionArg, self.condition_arg)
         for index, step in enumerate(chain.steps):
             if step.table.metadata is not metadata:
                 # Its policies are declared on another base, out of sight.
                 return f"{step.table.fullname!r} belongs to another metadata"
             name = step.table.fullname
-            table_policies = current.get(name, [])
-            if name in declarations:
-                if len(table_policies) > len(declarations[name]):
-                    # Policies were added for it: the ones generated for the
-                    # association table of a relationship (link_policies).
-                    return (
-                        f"{name!r} has policies generated for a relationship "
-                        "(link_policies=True)"
-                    )
-                table_policies = declarations[name]
+            table_policies = _declared(step.table)
+            if table_policies is None:
+                return (
+                    f"{name!r} has policies generated for a relationship "
+                    "(link_policies=True)"
+                )
             if not table_policies:
                 continue
             applies = (policy.Command.select, policy.Command.all)
