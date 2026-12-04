@@ -283,6 +283,53 @@ The new row stays inaccessible to its creator until it is linked, and Postgres a
 
 The join condition is only known once SQLAlchemy has configured the mappers, so `from_relationship` returns a `RelationshipPolicy` declaration rather than a `Policy`. Alembic autogenerate and `create_policies_no_commit` resolve it for you (which configures the mappers, so the related model can be defined later in the file or in another module), and that is when the errors above are raised. Call `rls.policy.resolved_policies(Base.metadata)` to resolve and inspect the policies yourself, for example in a test. The policy has to be declared on the model whose table holds the relationship's columns, which matters for joined-table inheritance.
 
+#### Policy.from_path and Policy.from_primary_key
+
+Most policies that read other tables follow relationships to the row the session's identity points at: a note belongs to an account, which belongs to practices, which have staff, one of whom is the current provider. `Policy.from_path` declares such a policy by its relationships, which lets the library choose how to write it (see [Session lookups](#session-lookups) for why that matters):
+
+```python
+provider_id = ConditionArg(comparator_name="provider_id", type=Integer)
+account_id = ConditionArg(comparator_name="account_id", type=Integer)
+
+
+class Note(Base):
+    __tablename__ = "notes"
+    ...
+    account: Mapped[Account] = relationship()
+
+    __rls_policies__ = [
+        # notes.account_id = <account_id>
+        Policy.from_path("account", condition_arg=account_id, name="owner"),
+        # the account is in a practice the current provider works at
+        Policy.from_path(
+            "account", "practices", "staff", condition_arg=provider_id, name="staff"
+        ),
+    ]
+
+
+class Account(Base):
+    __tablename__ = "accounts"
+    ...
+    __rls_policies__ = [
+        Policy.from_primary_key(account_id, name="owner")
+    ]  # id = <account_id>
+```
+
+Each name is a relationship of the model the previous one leads to (many-to-one, one-to-many or many-to-many through an association table, each joining on one column). The last model's primary key is compared with the context value, or its `column` (`Policy.from_path("author", condition_arg=account_id, column="account_id")`: a book is accessible when its author's `account_id` is the session's). With no path, the table's own primary key (`from_primary_key`) or `column` is compared.
+
+Like `from_relationship(..., condition_arg=...)`, a path policy follows the rows on the path, not what the session may see of the tables in between. The library turns the path into equalities and leaves out tables that only pass a key through (entered and left by their primary key, whose row a foreign key guarantees): `notes → accounts → practices → staff` reads only `user_practice ⋈ provider_practice`, and `Policy.from_path("account", ...)` is just `notes.account_id = <account_id>`. Then, unless `strategy=` is given:
+
+| The path... | Written as | Because |
+|---|---|---|
+| needs no other table | a comparison on the row (`account_id = <value>`) | nothing to look up |
+| yields at most one key per session (every table read is joined toward the context value on a unique column: a patient's guide, a linked account's patient) | a `SECURITY INVOKER` function | no planning cost, rows visible exactly as inline, and a one-key set costs nothing to compute |
+| can yield many keys (the patients of a provider's practices) | a `security_barrier` view, if it is provably exact (below) | cost independent of the set's size |
+| otherwise | the inline subquery, with a `rls.paths.PathPolicyWarning` | correct, without the planning benefit |
+
+A view ignores the policies of the tables it reads (its owner bypasses them, see [ownership](#session-lookups)), so the library only uses one when that cannot show the session a row those policies hide: every table the view reads must have a permissive `from_path` policy (for `SELECT` or `ALL`, applying to every role the new policy applies to) that follows the same rest of the path to the same context value, and no restrictive policy. In the example, `user_practice` needs `Policy.from_path("practice", "staff", condition_arg=provider_id)` and `provider_practice` needs `Policy.from_path("provider", condition_arg=provider_id)`: then they let the provider see exactly the rows the view reads. Declare the tables in between with `from_path` to get views; anything else falls back to inline with a warning saying which table blocked it.
+
+The helpers of policies with the same path are shared, and the policies are resolved (and checked for cycles) with the mappers, like `from_relationship`'s. In the [load tests](loadtest/README.md#path-policies), the care platform schema declared with paths chooses what a hand-tuned version would and plans 7–45x faster than hand-written policies (a one-row `UPDATE`: 1.4 + 0.3 ms against 9.5 + 2.3), whatever the session; on a chain of eight relationships, paths plan in 3.3 ms against 17 ms, read one row in 0.13 ms against 4 ms and count in 29 ms against 298 ms; and one or two relationships cost about the same as `from_relationship`. Policies that follow what the session can see of a related row (`from_relationship` without `condition_arg`) are unchanged.
+
 #### Session lookups
 
 A policy whose subquery reads another table, such as "staff can access the rows of their practices' patients", also applies that table's policies inside the subquery, and those tables' policies apply theirs, recursively. Postgres plans the whole tree for every statement on the table, and with several such policies per table that adds up. In the [load test](loadtest/README.md#session-lookups), a one-row `UPDATE` of a table with six permissive policies, three of which read other tables, plans more than 200 subplans: about 8 ms of planning against 2 ms of execution, for every session, including `bypass_rls()` sessions (bypassing is checked when the statement runs, after it is planned). Applications rarely reuse plans (psycopg only prepares a statement after five executions on the same connection), so most statements pay this.
@@ -356,12 +403,12 @@ Rules of thumb, which the [load test](loadtest/README.md#session-lookups) bears 
 3. Mix them: the strategy is per lookup, and a table's policies can use lookups of both kinds.
 4. `security_definer=True` saves little over `SECURITY INVOKER` (within 0.1 ms for small sets, about 20% for large ones). Consider it only when the tables the function reads have expensive policies of their own.
 
-**Ownership.** By default this package enables *and forces* RLS on every table ([`RlsMode`](#rls-mode)), so a table's owner is subject to its policies like anyone else. A view, or a `SECURITY DEFINER` function, owned by the role that ran the migration (usually the tables' owner) is then still subject to the policies of the tables it reads: the results are the same (the policies read the same session settings), but a view gives no planning benefit. To skip those policies, the helper's owner must not be subject to them:
+**Ownership.** A view reads the tables with its owner's privileges, and only shrinks the plan if its owner is not subject to their policies. This package assumes migrations run as an administrator (a superuser or a role with `BYPASSRLS`), who then owns the views, and checks it: creating a view (with `create_policies_no_commit` or the Alembic operation) raises `rls.lookup.LookupOwnerError` if its owner is subject to the row level security of a table it reads. This matters because, by default, this package enables *and forces* RLS on every table ([`RlsMode`](#rls-mode)), so a table's owner is subject to its policies like anyone else. If migrations do not run as such a role:
 
-- pass `owner="<role>"` with a role that has `BYPASSRLS` (and `SELECT` on the tables it reads; the migration role must be a member of it), or
+- pass `owner="<role>"` (or `register.base_wrapper(Base, lookup_owner="<role>")` for the views `Policy.from_path` chooses) with a role that has `BYPASSRLS` (and `SELECT` on the tables it reads; the migration role must be a member of it), or
 - set `__rls_mode__ = RlsMode.enable` on the tables the lookup reads, so that their owner, who also owns the helper, bypasses their policies.
 
-A view, or a `SECURITY DEFINER` function, also evaluates the policies of the tables it reads (if its owner is subject to them) as its owner, not as the session's role. With policies limited to some `roles` (`TO ...`), that can change the result either way: a permissive policy for the application role does not let the owner see those rows (fewer keys), and a restrictive policy for the application role does not restrict the owner (more keys). Whenever a helper is not `SECURITY INVOKER`, check that it returns the same rows for every kind of session (see below), whoever owns it.
+A `SECURITY DEFINER` function is not checked: if its owner is subject to the policies of the tables it reads, it still removes the planning cost, but evaluates them as its owner, not as the session's role. With policies limited to some `roles` (`TO ...`), that can change the result either way (a permissive policy for the application role does not let the owner see those rows, a restrictive one does not restrict the owner), so check that it returns the same rows for every kind of session (see below).
 
 **Security.** A `SECURITY INVOKER` function changes nothing about who sees what: it runs the lookup's query as the session, with the session's settings and policies. Its body is SQL-standard (`BEGIN ATOMIC`), so tables and functions are resolved when it is created, as in views and policies, and its `search_path` is pinned (`pg_catalog, pg_temp`).
 
@@ -375,7 +422,7 @@ A view, or a `SECURITY DEFINER` function, whose owner bypasses RLS on the tables
 
 **Details.**
 
-- A lookup returns no keys while any of its context values is unset (`NULL`). The check has no column references, so Postgres evaluates it once, before the query ("One-Time Filter"), skips the query when it fails, and index scans never see the `NULL` (some, like GIN array searches, would reject it). A query whose key is not a plain column, or that has `GROUP BY`, `DISTINCT`, `LIMIT`..., may aggregate (an aggregate returns a row even from no input rows), so its result is checked too.
+- `contains` is false while any of the lookup's context values is unset (`NULL`): the policy checks `<value> IS NOT NULL AND <membership>`. The check comes first, so Postgres does not run the lookup at all (index scans in it never see the `NULL`, which some, like GIN array searches, reject, and a query that returns a row from no input rows, like an aggregate, cannot grant anything). The check is in the policy rather than in the lookup's query: in a query that joins several tables, a condition without column references makes Postgres plan the joins far longer (20x for eight tables in the load test).
 - All strategies answer `false`, never `NULL`, for a key that is not in the set (`IN` alone would be `NULL` when the set or the column holds `NULL`s), so a negated lookup (`not_(lookup.contains(...))`) also allows the same rows whatever the strategy.
 - The helper is named `rls_lookup_<name>_<hash>`, where the hash covers its whole definition (query, strategy, owner, grants, schema). Changing a lookup creates a new helper and renames the policies that use it, and autogenerate drops the old one; nothing is altered in place. Pass `schema=` to create it in a schema other than the connection's `current_schema()`.
 - Like policies, a helper's query names its tables as declared: unqualified tables are resolved, once, by the `search_path` of the connection that creates the helper (and a downgrade that recreates a dropped helper resolves them again). Run migrations with the same `search_path` they were generated with, or declare the tables' `schema`, when several schemas hold tables of the same name.
