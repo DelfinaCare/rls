@@ -101,7 +101,7 @@ class RowVisibleFunction:
     the session can see the row of ``table_name`` whose ``column_name``
     equals the argument.
 
-    It is a plain (``SECURITY INVOKER``) function, so the lookup applies the
+    It is a plain (``SECURITY INVOKER``) function, so the access set applies the
     table's own RLS policies.  Postgres rejects a policy that reads a table
     whose policies read the policy's table back (as an association table and
     the model whose relationship policy reads it do), even when nothing would
@@ -409,8 +409,8 @@ class Policy(pydantic.BaseModel):
     ``comparator_names`` are the context fields the policy reads, used to
     validate the context model (see ``rls.register``).
 
-    ``lookups`` are the ``rls.lookup.SessionLookup`` objects the expressions
-    use, whose helper objects are created with the policy.
+    ``access sets`` are the ``rls.access_set.AccessSet`` objects the expressions
+    use, whose database objects are created with the policy.
     """
 
     model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
@@ -422,8 +422,8 @@ class Policy(pydantic.BaseModel):
     check_expr: str | None = None
     roles: tuple[str, ...] | None = None
     comparator_names: tuple[str, ...] = ()
-    # rls.lookup.SessionLookup, which imports this module.
-    lookups: tuple[typing.Any, ...] = ()
+    # rls.access_set.AccessSet, which imports this module.
+    access_sets: tuple[typing.Any, ...] = ()
 
     @pydantic.model_validator(mode="after")
     def _check_policy(self) -> typing.Self:
@@ -462,7 +462,7 @@ class Policy(pydantic.BaseModel):
         policy expressions when storing them, so alembic autogenerate detects
         changes by comparing policy names rather than expressions.
         """
-        from rls import lookup
+        from rls import access_set
 
         if isinstance(roles, str):
             raise TypeError("roles must be a sequence of role names, not a string")
@@ -476,12 +476,12 @@ class Policy(pydantic.BaseModel):
         compiled_check_expr = (
             _compile(check_clause) if check_clause is not None else None
         )
-        lookups = tuple(
+        access_sets = tuple(
             dict.fromkeys(
                 [
-                    *lookup.lookups_in(clause),
+                    *access_set.access_sets_in(clause),
                     *(
-                        lookup.lookups_in(check_clause)
+                        access_set.access_sets_in(check_clause)
                         if check_clause is not None
                         else ()
                     ),
@@ -513,11 +513,15 @@ class Policy(pydantic.BaseModel):
                 dict.fromkeys(
                     [
                         *(arg.comparator_name for arg in condition_args),
-                        *(name for used in lookups for name in used.comparator_names),
+                        *(
+                            name
+                            for used in access_sets
+                            for name in used.comparator_names
+                        ),
                     ]
                 )
             ),
-            lookups=lookups,
+            access_sets=access_sets,
         )
 
     @classmethod

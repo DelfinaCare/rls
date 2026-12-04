@@ -2,7 +2,7 @@ import sqlalchemy
 from sqlalchemy import engine
 from sqlalchemy import orm
 
-from rls import lookup as lookup_module
+from rls import access_set as access_set_module
 from rls import policy as policy_module
 
 
@@ -95,7 +95,7 @@ def create_lookup_helper(
     ddl: lookup_module.HelperDDL,
     check_owner: bool = True,
 ) -> None:
-    """Create a session lookup's helper object unless it already exists.
+    """Create an access set's database object unless it already exists.
 
     Its name covers its whole definition, so an existing object of that name
     is already up to date.  Helpers that are no longer used are not dropped.
@@ -106,7 +106,7 @@ def create_lookup_helper(
     # the same name elsewhere on the search_path reads other tables.
     catalog, namespace, extra = (
         ("pg_proc", "pronamespace", "proname = :name AND pronargs = 0")
-        if ddl.kind is lookup_module.HelperKind.function
+        if ddl.kind is access_set_module.AccessSetKind.function
         else ("pg_class", "relnamespace", "relname = :name AND relkind = 'v'")
     )
     schema = "current_schema()" if ddl.schema is None else ":schema"

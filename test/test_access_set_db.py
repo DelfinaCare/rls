@@ -1,6 +1,6 @@
-"""Session lookups against a real database.
+"""Access sets against a real database.
 
-The scenario (``loadtest/lookup_scenario.py``) has nested cross-table
+The scenario (``loadtest/access_set_scenario.py``) has nested cross-table
 policies.  Every way of writing them must let every kind of session read,
 update and insert exactly the same rows as the hand-written policies.
 """
@@ -17,16 +17,16 @@ from alembic.operations import ops as alembic_ops_module
 from alembic.runtime import migration
 from sqlalchemy import orm
 
-from loadtest import lookup_scenario as scenario
+from loadtest import access_set_scenario as scenario
+from rls import access_set
 from rls import alembic_ops
 from rls import create_policies
-from rls import lookup
 from rls import policy
 from rls import register
 
 SIZES = scenario.Sizes.for_accounts(600)
 INSERT_ACCOUNTS = [1, 67, 77, 80, 81, 82, 100, 300]
-HELPERS = 7  # lookups of the scenario with a helper object each
+HELPERS = 7  # access sets of the scenario with a database object each
 
 
 def _start() -> tuple[testing.postgresql.Postgresql, sa.Engine]:
@@ -103,16 +103,16 @@ class EquivalenceTests(unittest.TestCase):
                         )
 
     def _helpers(self) -> dict[str, tuple[str, str, bool, list[str] | None]]:
-        """The lookup helpers: name -> (kind, owner, security definer, config)."""
+        """The access set helpers: name -> (kind, owner, security definer, config)."""
         with self.engine.connect() as connection:
             rows = connection.execute(
                 sa.text(
                     "SELECT p.proname, 'function', pg_get_userbyid(p.proowner), "
                     "p.prosecdef, p.proconfig FROM pg_proc p "
-                    "WHERE p.proname LIKE 'rls_lookup_%' "
+                    "WHERE p.proname LIKE 'rls_access_set_%' "
                     "UNION ALL SELECT c.relname, 'view', pg_get_userbyid(c.relowner), "
                     "false, c.reloptions FROM pg_class c "
-                    "WHERE c.relkind = 'v' AND c.relname LIKE 'rls_lookup_%'"
+                    "WHERE c.relkind = 'v' AND c.relname LIKE 'rls_access_set_%'"
                 )
             ).all()
         return {row[0]: tuple(row[1:]) for row in rows}  # type: ignore[misc]
@@ -193,7 +193,7 @@ class EquivalenceTests(unittest.TestCase):
             self._apply(variant)
             counts[variant] = self._subplans(statement)
         self.assertGreater(counts["baseline"], 50)
-        # Inline lookups keep the whole tree (plus the unset-value checks).
+        # Inline access sets keep the whole tree (plus the unset-value checks).
         self.assertGreaterEqual(counts["inline"], counts["baseline"])
         self.assertLess(counts["function"] * 3, counts["baseline"])
         self.assertLess(counts["view"] * 2, counts["baseline"])
@@ -210,15 +210,15 @@ class GrantTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.postgresql, cls.engine = _start()
         with cls.engine.begin() as connection:
-            connection.execute(sa.text("CREATE ROLE lookup_other"))
+            connection.execute(sa.text("CREATE ROLE access_set_other"))
 
     @classmethod
     def tearDownClass(cls) -> None:
         cls.engine.dispose()
         cls.postgresql.stop()
 
-    def _note_count(self, strategy: lookup.Strategy, grant_to: list[str]) -> int:
-        staff_patients = lookup.SessionLookup.from_sqla(
+    def _note_count(self, strategy: access_set.Strategy, grant_to: list[str]) -> int:
+        staff_patients = access_set.AccessSet.from_sqla(
             "grant_patients",
             lambda provider: (
                 sa.select(scenario.T_USER_PRACTICE.c.account_id)
@@ -258,26 +258,26 @@ class GrantTests(unittest.TestCase):
             return connection.execute(sa.text("SELECT count(*) FROM note")).scalar_one()
 
     def test_granted_roles_can_use_the_helper(self) -> None:
-        for strategy in (lookup.Strategy.function, lookup.Strategy.view):
+        for strategy in (access_set.Strategy.function, access_set.Strategy.view):
             for grant_to in (["PUBLIC"], [scenario.APP_ROLE]):
                 with self.subTest(strategy=strategy, grant_to=grant_to):
                     self.assertGreater(self._note_count(strategy, grant_to), 0)
 
     def test_other_roles_cannot(self) -> None:
-        for strategy in (lookup.Strategy.function, lookup.Strategy.view):
+        for strategy in (access_set.Strategy.function, access_set.Strategy.view):
             with (
                 self.subTest(strategy=strategy),
                 self.assertRaisesRegex(sa.exc.ProgrammingError, "permission denied"),
             ):
-                self._note_count(strategy, ["lookup_other"])
+                self._note_count(strategy, ["access_set_other"])
 
     def test_default_privileges_do_not_reach_the_helper(self) -> None:
         """Default privileges would give a new helper to other roles; only
         grant_to may use it."""
         grants = [
-            "GRANT SELECT ON TABLES TO lookup_other",
+            "GRANT SELECT ON TABLES TO access_set_other",
             "GRANT SELECT ON TABLES TO PUBLIC",
-            "GRANT EXECUTE ON FUNCTIONS TO lookup_other",
+            "GRANT EXECUTE ON FUNCTIONS TO access_set_other",
         ]
         with self.engine.begin() as connection:
             for grant in grants:
@@ -285,22 +285,26 @@ class GrantTests(unittest.TestCase):
         self.addCleanup(self._revoke_defaults, grants)
         for strategy, check in (
             (
-                lookup.Strategy.function,
+                access_set.Strategy.function,
                 "has_function_privilege(:role, p.oid, 'EXECUTE')",
             ),
-            (lookup.Strategy.view, "has_table_privilege(:role, c.oid, 'SELECT')"),
+            (access_set.Strategy.view, "has_table_privilege(:role, c.oid, 'SELECT')"),
         ):
             with self.subTest(strategy=strategy):
                 self.assertGreater(self._note_count(strategy, [scenario.APP_ROLE]), 0)
-                if strategy is lookup.Strategy.function:
-                    helper = "FROM pg_proc p WHERE p.proname LIKE 'rls_lookup_grant%'"
+                if strategy is access_set.Strategy.function:
+                    helper = (
+                        "FROM pg_proc p WHERE p.proname LIKE 'rls_access_set_grant%'"
+                    )
                 else:
-                    helper = "FROM pg_class c WHERE c.relname LIKE 'rls_lookup_grant%'"
+                    helper = (
+                        "FROM pg_class c WHERE c.relname LIKE 'rls_access_set_grant%'"
+                    )
                 with self.engine.connect() as connection:
                     for role, allowed in (
                         (scenario.APP_ROLE, True),
-                        ("lookup_other", False),
-                        (scenario.LOOKUP_RLS_OWNER, False),
+                        ("access_set_other", False),
+                        (scenario.ACCESS_SET_RLS_OWNER, False),
                     ):
                         self.assertEqual(
                             connection.execute(
@@ -318,7 +322,7 @@ class GrantTests(unittest.TestCase):
 
 
 class PolicyShapeTests(unittest.TestCase):
-    """Lookups whose queries or uses differ from the scenario's."""
+    """Access sets whose queries or uses differ from the scenario's."""
 
     postgresql: testing.postgresql.Postgresql
     engine: sa.Engine
@@ -362,11 +366,11 @@ class PolicyShapeTests(unittest.TestCase):
                 ).scalar_one()
         return counts
 
-    def test_an_aggregate_lookup_has_no_keys_while_unset(self) -> None:
+    def test_an_aggregate_access_set_has_no_keys_while_unset(self) -> None:
         sessions = {"unset": {}, "patient": {"account_id": str(scenario.PATIENT)}}
-        for strategy in lookup.Strategy:
+        for strategy in access_set.Strategy:
             with self.subTest(strategy):
-                used = lookup.SessionLookup.from_sqla(
+                used = access_set.AccessSet.from_sqla(
                     "aggregate",
                     lambda a: sa.select(
                         sa.func.coalesce(sa.func.max(scenario.T_ACCOUNT.c.id), 1)
@@ -379,7 +383,7 @@ class PolicyShapeTests(unittest.TestCase):
                 )
                 self.assertEqual(counts, {"unset": 0, "patient": 3})
 
-    def test_negated_lookups_agree_with_null_keys(self) -> None:
+    def test_negated_access_sets_agree_with_null_keys(self) -> None:
         """A patient without a guide has the key NULL; NOT contains() must
         allow every provider whatever the strategy."""
         with self.engine.connect() as connection:
@@ -392,8 +396,8 @@ class PolicyShapeTests(unittest.TestCase):
             "unset": {},
         }
         results = {}
-        for strategy in lookup.Strategy:
-            used = lookup.SessionLookup.from_sqla(
+        for strategy in access_set.Strategy:
+            used = access_set.AccessSet.from_sqla(
                 "guides",
                 lambda a: sa.select(scenario.T_ACCOUNT.c.guide_id).where(
                     scenario.T_ACCOUNT.c.id == a
@@ -408,13 +412,15 @@ class PolicyShapeTests(unittest.TestCase):
             )
         providers = SIZES.providers
         self.assertEqual(
-            results[lookup.Strategy.inline],
+            results[access_set.Strategy.inline],
             {"unguided": providers, "guided": providers - 1, "unset": providers},
         )
         self.assertEqual(
-            results[lookup.Strategy.function], results[lookup.Strategy.inline]
+            results[access_set.Strategy.function], results[access_set.Strategy.inline]
         )
-        self.assertEqual(results[lookup.Strategy.view], results[lookup.Strategy.inline])
+        self.assertEqual(
+            results[access_set.Strategy.view], results[access_set.Strategy.inline]
+        )
 
     def _owned_view_base(self, owner: str) -> type[orm.DeclarativeBase]:
         """provider_practice with its own policy, and note with a policy
@@ -515,19 +521,19 @@ class PolicyShapeTests(unittest.TestCase):
     def test_helpers_are_created_in_the_current_schema(self) -> None:
         """A helper of the same name elsewhere on the search_path (which
         reads that schema's tables) does not stand in for it."""
-        used = lookup.SessionLookup.from_sqla(
+        used = access_set.AccessSet.from_sqla(
             "tenant",
             lambda p: sa.select(scenario.T_PROVIDER_PRACTICE.c.practice_id).where(
                 scenario.T_PROVIDER_PRACTICE.c.provider_id == p
             ),
             [scenario.PROVIDER_ID],
         )
-        ddl = typing.cast(lookup.HelperDDL, used.ddl)
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
         with self.engine.begin() as connection:
-            create_policies.create_lookup_helper(connection, ddl)
+            create_policies.create_access_set(connection, ddl)
             connection.execute(sa.text("CREATE SCHEMA tenant"))
             connection.execute(sa.text("SET LOCAL search_path TO tenant, public"))
-            create_policies.create_lookup_helper(connection, ddl)
+            create_policies.create_access_set(connection, ddl)
             schemas = (
                 connection.execute(
                     sa.text(
@@ -544,13 +550,13 @@ class PolicyShapeTests(unittest.TestCase):
 
 
 def _membership(
-    used: lookup.SessionLookup, column: sa.ColumnElement
+    used: access_set.AccessSet, column: sa.ColumnElement
 ) -> typing.Callable[[], sa.ColumnElement]:
     return lambda: used.contains(column)
 
 
 def _negated(
-    used: lookup.SessionLookup, column: sa.ColumnElement
+    used: access_set.AccessSet, column: sa.ColumnElement
 ) -> typing.Callable[[], sa.ColumnElement]:
     return lambda: sa.not_(used.contains(column))
 
@@ -618,15 +624,15 @@ class AlembicTests(unittest.TestCase):
     def _lk_base(
         self, tables: dict[str, bool], helper_schema: str | None = "helpers"
     ) -> type[orm.DeclarativeBase]:
-        """Tables lk_<name>, whose policy uses a function lookup in the
+        """Tables lk_<name>, whose policy uses a function access set in the
         helpers schema if the value is True."""
-        staff_practices = lookup.SessionLookup.from_sqla(
+        staff_practices = access_set.AccessSet.from_sqla(
             "lk_practices",
             lambda provider: sa.select(
                 scenario.T_PROVIDER_PRACTICE.c.practice_id
             ).where(scenario.T_PROVIDER_PRACTICE.c.provider_id == provider),
             [scenario.PROVIDER_ID],
-            lookup.Strategy.function,
+            access_set.Strategy.function,
             schema=helper_schema,
         )
 
@@ -634,7 +640,7 @@ class AlembicTests(unittest.TestCase):
             pass
 
         register.base_wrapper(Base)
-        for name, uses_lookup in tables.items():
+        for name, uses_access_set in tables.items():
             table = sa.Table(
                 name,
                 Base.metadata,
@@ -647,7 +653,7 @@ class AlembicTests(unittest.TestCase):
                 [
                     policy.Policy.from_sqla(
                         expr=_membership(staff_practices, column)
-                        if uses_lookup
+                        if uses_access_set
                         else sa.false,
                         condition_args=[],
                         cmd=policy.Command.select,
@@ -680,7 +686,7 @@ class AlembicTests(unittest.TestCase):
         # in the metadata uses any more, goes once the policy is dropped.
         ops = self._lk_ops(self._lk_base({"lk_note_b": False}))
         names = [type(op).__name__ for op in ops]
-        self.assertEqual(names, ["DropPolicyOp", "DropSessionLookupOp", "DropTableOp"])
+        self.assertEqual(names, ["DropPolicyOp", "DropAccessSetOp", "DropTableOp"])
         self._run(ops)
         self.assertEqual(self._helpers_schema(), [])
 
@@ -693,7 +699,7 @@ class AlembicTests(unittest.TestCase):
             self._lk_base({"lk_note_e": False}, helper_schema=None),
             default_schema_only=True,
         )
-        self.assertIn("DropSessionLookupOp", [type(op).__name__ for op in ops])
+        self.assertIn("DropAccessSetOp", [type(op).__name__ for op in ops])
         self._run(ops)
 
     def test_helpers_still_used_by_other_policies_are_kept(self) -> None:
@@ -711,7 +717,7 @@ class AlembicTests(unittest.TestCase):
 
         ops = self._lk_ops(self._lk_base({"lk_note_c": False}))
         self.assertIn("DropPolicyOp", [type(op).__name__ for op in ops])
-        self.assertNotIn("DropSessionLookupOp", [type(op).__name__ for op in ops])
+        self.assertNotIn("DropAccessSetOp", [type(op).__name__ for op in ops])
         self._run(ops)
         self.assertEqual(len(self._helpers_schema()), 1)
 
@@ -730,7 +736,7 @@ class AlembicTests(unittest.TestCase):
         helpers = [
             i
             for i, op in enumerate(ops)
-            if isinstance(op, alembic_ops.CreateSessionLookupOp)
+            if isinstance(op, alembic_ops.CreateAccessSetOp)
         ]
         self.assertEqual(len(helpers), HELPERS)
         self.assertLess(max(helpers), min(creates))
@@ -747,19 +753,17 @@ class AlembicTests(unittest.TestCase):
             (type(op).__name__, getattr(op, "kind", None))
             for op in ops
             if isinstance(
-                op, alembic_ops.CreateSessionLookupOp | alembic_ops.DropSessionLookupOp
+                op, alembic_ops.CreateAccessSetOp | alembic_ops.DropAccessSetOp
             )
         ]
         self.assertEqual(
             kinds,
-            [("CreateSessionLookupOp", "VIEW"), ("DropSessionLookupOp", "FUNCTION")],
+            [("CreateAccessSetOp", "VIEW"), ("DropAccessSetOp", "FUNCTION")],
         )
         # The view owners are checked last, once RLS is set.
         self.assertIsInstance(ops[-1], alembic_ops.CheckSessionLookupOwnersOp)
         drop_index = next(
-            i
-            for i, op in enumerate(ops)
-            if isinstance(op, alembic_ops.DropSessionLookupOp)
+            i for i, op in enumerate(ops) if isinstance(op, alembic_ops.DropAccessSetOp)
         )
         self.assertTrue(
             all(
@@ -777,9 +781,9 @@ class AlembicTests(unittest.TestCase):
         self.assertEqual(self._autogenerate(function_base), [])
         self.assertEqual(_all_visibility(self.engine), expected)
 
-        # Without lookups, autogenerate drops every helper.
+        # Without access sets, autogenerate drops every helper.
         ops = self._autogenerate(scenario.build("baseline"))
-        drops = [op for op in ops if isinstance(op, alembic_ops.DropSessionLookupOp)]
+        drops = [op for op in ops if isinstance(op, alembic_ops.DropAccessSetOp)]
         self.assertEqual(len(drops), HELPERS)
         self._run(ops)
         self.assertEqual(self._autogenerate(scenario.build("baseline")), [])

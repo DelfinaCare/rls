@@ -8,7 +8,7 @@ from alembic.autogenerate import api as autogenerate_api
 from alembic.operations import ops as migrate_ops
 from alembic.util import DispatchPriority
 
-from . import lookup
+from . import access_set
 from . import policy
 
 SUPPRESS_ALEMBIC_GENERATION_ENV_VAR = "RLS_SUPPRESS_ALEMBIC_GENERATION"
@@ -195,9 +195,9 @@ def drop_rls_row_visible_function(
     operations.execute(_escape_colons(operation.to_function().drop_sql))
 
 
-class _SessionLookupOp(alembic_operations.MigrateOperation):
-    """Base class of the operations on the helper objects (functions and
-    views) of session lookups (see ``lookup.SessionLookup``).
+class _AccessSetOp(alembic_operations.MigrateOperation):
+    """Base class of the operations on the database objects (functions and
+    views) of access sets (see ``access_set.AccessSet``).
 
     They carry the helper's statements, so a migration does not depend on
     the declarations it was generated from.
@@ -226,9 +226,9 @@ class _SessionLookupOp(alembic_operations.MigrateOperation):
             "schemaname": self.schemaname,
         }
 
-    def to_ddl(self) -> lookup.HelperDDL:
-        return lookup.HelperDDL(
-            kind=lookup.HelperKind(self.kind),
+    def to_ddl(self) -> access_set.AccessSetDDL:
+        return access_set.AccessSetDDL(
+            kind=access_set.AccessSetKind(self.kind),
             name=self.name,
             schema=self.schemaname,
             create=self.create,
@@ -236,7 +236,7 @@ class _SessionLookupOp(alembic_operations.MigrateOperation):
         )
 
     @classmethod
-    def from_ddl(cls, ddl: lookup.HelperDDL) -> typing.Self:
+    def from_ddl(cls, ddl: access_set.AccessSetDDL) -> typing.Self:
         return cls(
             kind=ddl.kind.value,
             name=ddl.name,
@@ -246,12 +246,12 @@ class _SessionLookupOp(alembic_operations.MigrateOperation):
         )
 
 
-@alembic_operations.Operations.register_operation("create_rls_session_lookup")
-class CreateSessionLookupOp(_SessionLookupOp):
-    """Create the helper object of a session lookup."""
+@alembic_operations.Operations.register_operation("create_rls_access_set")
+class CreateAccessSetOp(_AccessSetOp):
+    """Create the database object of an access set."""
 
     @classmethod
-    def create_rls_session_lookup(
+    def create_rls_access_set(
         cls,
         operations: alembic_operations.Operations,
         kind: str,
@@ -260,18 +260,18 @@ class CreateSessionLookupOp(_SessionLookupOp):
         drop: str,
         **kw: typing.Any,
     ) -> None:
-        operations.invoke(CreateSessionLookupOp(kind, name, create, drop, **kw))
+        operations.invoke(CreateAccessSetOp(kind, name, create, drop, **kw))
 
-    def reverse(self) -> DropSessionLookupOp:
-        return DropSessionLookupOp(**self._kwargs())
+    def reverse(self) -> DropAccessSetOp:
+        return DropAccessSetOp(**self._kwargs())
 
 
-@alembic_operations.Operations.register_operation("drop_rls_session_lookup")
-class DropSessionLookupOp(_SessionLookupOp):
-    """Drop the helper object of a session lookup."""
+@alembic_operations.Operations.register_operation("drop_rls_access_set")
+class DropAccessSetOp(_AccessSetOp):
+    """Drop the database object of an access set."""
 
     @classmethod
-    def drop_rls_session_lookup(
+    def drop_rls_access_set(
         cls,
         operations: alembic_operations.Operations,
         kind: str,
@@ -280,25 +280,25 @@ class DropSessionLookupOp(_SessionLookupOp):
         drop: str,
         **kw: typing.Any,
     ) -> None:
-        operations.invoke(DropSessionLookupOp(kind, name, create, drop, **kw))
+        operations.invoke(DropAccessSetOp(kind, name, create, drop, **kw))
 
-    def reverse(self) -> CreateSessionLookupOp:
-        return CreateSessionLookupOp(**self._kwargs())
+    def reverse(self) -> CreateAccessSetOp:
+        return CreateAccessSetOp(**self._kwargs())
 
 
-@alembic_operations.Operations.implementation_for(CreateSessionLookupOp)
-def create_rls_session_lookup(
+@alembic_operations.Operations.implementation_for(CreateAccessSetOp)
+def create_rls_access_set(
     operations: alembic_operations.Operations,
-    operation: CreateSessionLookupOp,
+    operation: CreateAccessSetOp,
 ) -> None:
     for statement in operation.to_ddl().statements:
         operations.execute(_escape_colons(statement))
 
 
-@alembic_operations.Operations.implementation_for(DropSessionLookupOp)
-def drop_rls_session_lookup(
+@alembic_operations.Operations.implementation_for(DropAccessSetOp)
+def drop_rls_access_set(
     operations: alembic_operations.Operations,
-    operation: DropSessionLookupOp,
+    operation: DropAccessSetOp,
 ) -> None:
     operations.execute(_escape_colons(operation.drop))
 
@@ -409,7 +409,7 @@ class RLSOp(typing.Protocol):
         schemaname: str | None = None,
     ) -> None: ...
 
-    def create_rls_session_lookup(
+    def create_rls_access_set(
         self,
         kind: str,
         name: str,
@@ -516,8 +516,8 @@ def render_drop_rls_row_visible_function(
     return _render_function_op("drop_rls_row_visible_function", op)
 
 
-def _render_lookup_op(
-    autogen_context: autogenerate_api.AutogenContext, method: str, op: _SessionLookupOp
+def _render_access_set_op(
+    autogen_context: autogenerate_api.AutogenContext, method: str, op: _AccessSetOp
 ) -> str:
     _add_rls_imports(autogen_context)
     return (
@@ -542,14 +542,14 @@ def render_check_rls_session_lookup_owners(
 def render_create_rls_session_lookup(
     autogen_context: autogenerate_api.AutogenContext, op: CreateSessionLookupOp
 ) -> str:
-    return _render_lookup_op(autogen_context, "create_rls_session_lookup", op)
+    return _render_access_set_op(autogen_context, "create_rls_access_set", op)
 
 
-@autogenerate.renderers.dispatch_for(DropSessionLookupOp)
-def render_drop_rls_session_lookup(
-    autogen_context: autogenerate_api.AutogenContext, op: DropSessionLookupOp
+@autogenerate.renderers.dispatch_for(DropAccessSetOp)
+def render_drop_rls_access_set(
+    autogen_context: autogenerate_api.AutogenContext, op: DropAccessSetOp
 ) -> str:
-    return _render_lookup_op(autogen_context, "drop_rls_session_lookup", op)
+    return _render_access_set_op(autogen_context, "drop_rls_access_set", op)
 
 
 def _schema_expr(schemaname: str | None) -> typing.Any:
@@ -927,14 +927,12 @@ def _policies_using_are_in(
     )
 
 
-def _session_lookup_ops(
+def _access_set_ops(
     autogen_context: autogenerate_api.AutogenContext,
     upgrade_ops: migrate_ops.UpgradeOps,
-) -> tuple[
-    list[CreateSessionLookupOp], list[DropSessionLookupOp], list[DropSessionLookupOp]
-]:
-    """Return the operations that create the helper objects of the session
-    lookups the policies use, and that drop the ones no longer used.
+) -> tuple[list[CreateAccessSetOp], list[DropAccessSetOp], list[DropAccessSetOp]]:
+    """Return the operations that create the database objects of the session
+    access sets the policies use, and that drop the ones no longer used.
 
     Helper names cover their whole definition, so a helper is either
     missing, present and up to date, or no longer used.  A helper that is
@@ -944,7 +942,9 @@ def _session_lookup_ops(
     use them to be dropped.
     """
     metadatas = [m for m in _metadatas(autogen_context) if "rls_policies" in m.info]
-    ddls = [ddl for metadata in metadatas for ddl in lookup.helper_ddls(metadata)]
+    ddls = [
+        ddl for metadata in metadatas for ddl in access_set.access_set_ddls(metadata)
+    ]
     connection = autogen_context.connection
     assert connection is not None, "RLS autogenerate requires a database connection"
     current_schema: str = connection.execute(
@@ -967,14 +967,14 @@ def _session_lookup_ops(
             "AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
             "AND obj_description(c.oid, 'pg_class') LIKE :marker"
         ),
-        {"marker": f"{lookup.LOOKUP_MARKER}%"},
+        {"marker": f"{access_set.ACCESS_SET_MARKER}%"},
     ).all()
     dropped_policies, dropped_tables = _scheduled_drops(upgrade_ops, current_schema)
     present = set()
-    early: list[DropSessionLookupOp] = []
-    late: list[DropSessionLookupOp] = []
+    early: list[DropAccessSetOp] = []
+    late: list[DropAccessSetOp] = []
     for row in existing:
-        ddl = lookup.HelperDDL.from_comment(row.comment)
+        ddl = access_set.AccessSetDDL.from_comment(row.comment)
         if ddl is None:
             continue
         ddl = ddl.in_schema(row.nspname)
@@ -999,14 +999,14 @@ def _session_lookup_ops(
             {"catalog": row.catalog, "oid": row.oid},
         ).all()
         if all(tuple(dep) in dropped_policies for dep in dependents):
-            early.append(DropSessionLookupOp.from_ddl(ddl))
+            early.append(DropAccessSetOp.from_ddl(ddl))
         elif all(
             tuple(dep) in dropped_policies or (dep[0], dep[1]) in dropped_tables
             for dep in dependents
         ):
-            late.append(DropSessionLookupOp.from_ddl(ddl))
+            late.append(DropAccessSetOp.from_ddl(ddl))
     creates = [
-        CreateSessionLookupOp.from_ddl(ddl)
+        CreateAccessSetOp.from_ddl(ddl)
         for key, ddl in wanted.items()
         if key not in present
     ]
@@ -1098,11 +1098,11 @@ def reorder_policy_operations(
     creates_and_drops = _row_visible_function_ops(autogen_context)
     function_creates: list[migrate_ops.MigrateOperation] = [*creates_and_drops[0]]
     function_drops: list[migrate_ops.MigrateOperation] = [*creates_and_drops[1]]
-    # The helpers of session lookups also read tables (and Postgres records
+    # The helpers of access sets also read tables (and Postgres records
     # that), so unused ones are dropped as soon as the policies that used
     # them are, before the tables they read may be dropped; or, if some of
     # those policies go with their table, after the tables are dropped.
-    lookup_creates, lookup_drops, late_lookup_drops = _session_lookup_ops(
+    set_creates, set_drops, late_set_drops = _access_set_ops(
         autogen_context, upgrade_ops
     )
     owner_check = _owner_check_op(autogen_context, upgrade_ops, lookup_creates)
@@ -1127,14 +1127,14 @@ def reorder_policy_operations(
                 )
     top_level[:] = (
         drops
-        + list(lookup_drops)
+        + list(set_drops)
         + [
             op
             for op in top_level
             if not (isinstance(op, migrate_ops.ModifyTableOps) and not op.ops)
         ]
-        + list(late_lookup_drops)
-        + list(lookup_creates)
+        + list(late_set_drops)
+        + list(set_creates)
         + function_creates
         + creates
         + function_drops

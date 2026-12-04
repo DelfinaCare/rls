@@ -1,4 +1,4 @@
-"""Unit tests of session lookups (no database)."""
+"""Unit tests of access sets (no database)."""
 
 import typing
 import unittest
@@ -9,8 +9,8 @@ from alembic import autogenerate
 from alembic.operations import ops as alembic_ops_module
 from sqlalchemy import orm
 
+from rls import access_set
 from rls import alembic_ops
-from rls import lookup
 from rls import policy
 from rls import register
 
@@ -32,15 +32,15 @@ def _query(provider: sa.ColumnElement) -> sa.Select:
     )
 
 
-def _lookup(
-    strategy: lookup.Strategy = lookup.Strategy.function, **kw: typing.Any
-) -> lookup.SessionLookup:
-    return lookup.SessionLookup.from_sqla(
+def _access_set(
+    strategy: access_set.Strategy = access_set.Strategy.function, **kw: typing.Any
+) -> access_set.AccessSet:
+    return access_set.AccessSet.from_sqla(
         "team_patients", _query, [PROVIDER_ID], strategy, **kw
     )
 
 
-def _policy(used: lookup.SessionLookup) -> policy.Policy:
+def _policy(used: access_set.AccessSet) -> policy.Policy:
     return policy.Policy.from_sqla(
         expr=lambda: used.contains(notes.c.account_id),
         condition_args=[],
@@ -56,7 +56,7 @@ SETTING = (
 
 class RenderTests(unittest.TestCase):
     def test_inline_is_a_correlated_exists(self) -> None:
-        expr = _policy(_lookup(lookup.Strategy.inline)).expr
+        expr = _policy(_access_set(access_set.Strategy.inline)).expr
         self.assertIn(
             "EXISTS (SELECT 1 \nFROM members JOIN staff ON staff.team_id = "
             "members.team_id \nWHERE staff.provider_id = ",
@@ -65,10 +65,10 @@ class RenderTests(unittest.TestCase):
         self.assertTrue(expr.endswith("AND members.account_id = notes.account_id)))"))
 
     def test_inline_uses_a_derived_table_when_needed(self) -> None:
-        """When the key is not a column, or the lookup reads a table with the
+        """When the key is not a column, or the access set reads a table with the
         policy table's name (whose columns the policy's column would refer
         to), the query becomes a derived table."""
-        unnested = lookup.SessionLookup.from_sqla(
+        unnested = access_set.AccessSet.from_sqla(
             "unnested",
             lambda p: sa.select(
                 sa.func.unnest(
@@ -76,20 +76,20 @@ class RenderTests(unittest.TestCase):
                 )
             ),
             [PROVIDER_ID],
-            lookup.Strategy.inline,
+            access_set.Strategy.inline,
         )
         same_table = sa.table("members", sa.column("account_id", sa.Integer))
         for used, column, alias in (
-            (unnested, notes.c.account_id, "rls_lookup_unnested"),
+            (unnested, notes.c.account_id, "rls_access_set_unnested"),
             (
-                _lookup(lookup.Strategy.inline),
+                _access_set(access_set.Strategy.inline),
                 same_table.c.account_id,
-                "rls_lookup_team_patients",
+                "rls_access_set_team_patients",
             ),
         ):
             with self.subTest(alias):
                 sql_text = str(used.contains(column).compile())
-                self.assertIn(f") AS {alias} \nWHERE {alias}.lookup_key = ", sql_text)
+                self.assertIn(f") AS {alias} \nWHERE {alias}.set_key = ", sql_text)
 
     def test_the_unset_check_is_part_of_the_policy(self) -> None:
         """contains() is false while a context value is unset; the check is
@@ -114,14 +114,14 @@ class RenderTests(unittest.TestCase):
             lambda q: q.group_by(members.c.account_id).having(sa.func.count() > 1),
             lambda q: q.distinct(),
         ):
-            used = lookup.SessionLookup.from_sqla(
+            used = access_set.AccessSet.from_sqla(
                 "limited",
                 lambda p, change=change: change(_query(p)),
                 [PROVIDER_ID],
-                lookup.Strategy.inline,
+                access_set.Strategy.inline,
             )
             sql_text = str(used.contains(notes.c.account_id).compile())
-            self.assertIn(") AS rls_lookup_limited \nWHERE ", sql_text)
+            self.assertIn(") AS rls_access_set_limited \nWHERE ", sql_text)
 
     def test_inline_treats_any_table_or_alias_of_the_same_name_as_a_collision(
         self,
@@ -142,35 +142,35 @@ class RenderTests(unittest.TestCase):
             ("cte", lambda p: _query(p).join(cte, cte.c.team_id == members.c.team_id)),
         ):
             with self.subTest(name):
-                used = lookup.SessionLookup.from_sqla(
-                    "collides", query, [PROVIDER_ID], lookup.Strategy.inline
+                used = access_set.AccessSet.from_sqla(
+                    "collides", query, [PROVIDER_ID], access_set.Strategy.inline
                 )
                 sql_text = str(used.contains(notes.c.account_id).compile())
                 self.assertIn(
-                    ") AS rls_lookup_collides \nWHERE "
-                    "rls_lookup_collides.lookup_key = notes.account_id",
+                    ") AS rls_access_set_collides \nWHERE "
+                    "rls_access_set_collides.set_key = notes.account_id",
                     sql_text,
                 )
 
     def test_the_derived_table_never_takes_the_policy_table_name(self) -> None:
-        used = lookup.SessionLookup.from_sqla(
+        used = access_set.AccessSet.from_sqla(
             "keys",
             lambda p: sa.select(
                 sa.func.abs(members.c.account_id, type_=sa.Integer)
             ).where(members.c.team_id == p),
             [PROVIDER_ID],
-            lookup.Strategy.inline,
+            access_set.Strategy.inline,
         )
-        shadowed = sa.table("rls_lookup_keys", sa.column("lookup_key", sa.Integer))
-        sql_text = str(used.contains(shadowed.c.lookup_key).compile())
+        shadowed = sa.table("rls_access_set_keys", sa.column("set_key", sa.Integer))
+        sql_text = str(used.contains(shadowed.c.set_key).compile())
         self.assertIn(
-            ") AS rls_lookup_q_keys \nWHERE rls_lookup_q_keys.lookup_key = "
-            "rls_lookup_keys.lookup_key",
+            ") AS rls_access_set_q_keys \nWHERE rls_access_set_q_keys.set_key = "
+            "rls_access_set_keys.set_key",
             sql_text,
         )
 
     def test_function_is_an_in_subquery(self) -> None:
-        used = _lookup()
+        used = _access_set()
         self.assertTrue(
             _policy(used).expr.endswith(
                 f"IS NOT NULL AND coalesce(notes.account_id IN "
@@ -179,52 +179,52 @@ class RenderTests(unittest.TestCase):
         )
 
     def test_view_is_a_correlated_exists_over_the_view(self) -> None:
-        used = _lookup(lookup.Strategy.view)
+        used = _access_set(access_set.Strategy.view)
         self.assertIn(
-            f"EXISTS (SELECT 1 \nFROM {used.helper_name} \n"
-            f"WHERE {used.helper_name}.lookup_key = notes.account_id)",
+            f"EXISTS (SELECT 1 \nFROM {used.object_name} \n"
+            f"WHERE {used.object_name}.set_key = notes.account_id)",
             _policy(used).expr,
         )
 
     def test_bypass_is_checked_first(self) -> None:
-        for strategy in lookup.Strategy:
+        for strategy in access_set.Strategy:
             with self.subTest(strategy):
                 self.assertTrue(
-                    _policy(_lookup(strategy)).expr.startswith(
+                    _policy(_access_set(strategy)).expr.startswith(
                         "(SELECT CAST(nullif(current_setting('rls.bypass_rls'"
                     )
                 )
 
     def test_schema_qualified_columns_and_helpers(self) -> None:
         table = sa.table("Notes", sa.column("account_id"), schema="App")
-        used = _lookup(lookup.Strategy.view, schema="Helpers")
+        used = _access_set(access_set.Strategy.view, schema="Helpers")
         expr = policy.Policy.from_sqla(
             expr=lambda: used.contains(table.c.account_id),
             condition_args=[],
             cmd=policy.Command.select,
         ).expr
-        self.assertIn(f'FROM "Helpers".{used.helper_name}', expr)
+        self.assertIn(f'FROM "Helpers".{used.object_name}', expr)
         self.assertIn('= "App"."Notes".account_id', expr)
 
 
 class PolicyIntegrationTests(unittest.TestCase):
-    def test_policy_records_the_lookups_and_their_context_fields(self) -> None:
-        used = _lookup()
+    def test_policy_records_the_access_sets_and_their_context_fields(self) -> None:
+        used = _access_set()
         p = _policy(used)
-        self.assertEqual(p.lookups, (used,))
+        self.assertEqual(p.access_sets, (used,))
         self.assertEqual(p.comparator_names, ("provider_id",))
 
-    def test_policies_without_lookups_are_unchanged(self) -> None:
+    def test_policies_without_access_sets_are_unchanged(self) -> None:
         p = policy.Policy.from_sqla(
             expr=lambda x: sa.column("owner_id") == x,
             condition_args=[PROVIDER_ID],
             cmd=policy.Command.all,
         )
-        self.assertEqual(p.lookups, ())
+        self.assertEqual(p.access_sets, ())
         self.assertEqual(p.comparator_names, ("provider_id",))
 
-    def test_a_lookup_used_twice_is_recorded_once(self) -> None:
-        used = _lookup()
+    def test_a_access_set_used_twice_is_recorded_once(self) -> None:
+        used = _access_set()
         p = policy.Policy.from_sqla(
             expr=lambda: sa.or_(
                 used.contains(notes.c.account_id), used.contains(notes.c.account_id)
@@ -233,10 +233,10 @@ class PolicyIntegrationTests(unittest.TestCase):
             condition_args=[],
             cmd=policy.Command.update,
         )
-        self.assertEqual(p.lookups, (used,))
+        self.assertEqual(p.access_sets, (used,))
 
     def test_prebuilt_and_negated_expressions_are_recorded(self) -> None:
-        used, other = _lookup(), _lookup(lookup.Strategy.view)
+        used, other = _access_set(), _access_set(access_set.Strategy.view)
         prebuilt = used.contains(notes.c.account_id)
         p = policy.Policy.from_sqla(
             expr=lambda: sa.and_(prebuilt, sa.not_(other.contains(notes.c.account_id))),
@@ -247,34 +247,34 @@ class PolicyIntegrationTests(unittest.TestCase):
         self.assertIn(" AND NOT (", p.expr)
         self.assertIn("IS NOT NULL AND (EXISTS (SELECT 1", p.expr)
 
-    def test_changing_the_lookup_renames_the_helper_and_policy(self) -> None:
-        base = _lookup()
+    def test_changing_the_access_set_renames_the_helper_and_policy(self) -> None:
+        base = _access_set()
         variants = [
-            _lookup(lookup.Strategy.view),
-            _lookup(security_definer=True),
-            _lookup(owner="lookup_owner"),
-            _lookup(grant_to=["app"]),
-            _lookup(schema="other"),
-            lookup.SessionLookup.from_sqla(
+            _access_set(access_set.Strategy.view),
+            _access_set(security_definer=True),
+            _access_set(owner="access_set_owner"),
+            _access_set(grant_to=["app"]),
+            _access_set(schema="other"),
+            access_set.AccessSet.from_sqla(
                 "team_patients",
                 lambda p: _query(p).where(members.c.account_id > 0),
                 [PROVIDER_ID],
             ),
         ]
-        names = {base.helper_name} | {v.helper_name for v in variants}
+        names = {base.object_name} | {v.object_name for v in variants}
         self.assertEqual(len(names), len(variants) + 1)
         policy_names = {_policy(base).name} | {_policy(v).name for v in variants}
         self.assertEqual(len(policy_names), len(variants) + 1)
-        self.assertEqual(_lookup().helper_name, base.helper_name)
-        self.assertEqual(_lookup(), base)
+        self.assertEqual(_access_set().object_name, base.object_name)
+        self.assertEqual(_access_set(), base)
 
-    def test_helper_names_fit_postgres_identifiers(self) -> None:
-        used = lookup.SessionLookup.from_sqla("x" * 80, _query, [PROVIDER_ID])
-        name = typing.cast(str, used.helper_name)
+    def test_object_names_fit_postgres_identifiers(self) -> None:
+        used = access_set.AccessSet.from_sqla("x" * 80, _query, [PROVIDER_ID])
+        name = typing.cast(str, used.object_name)
         self.assertLessEqual(len(name.encode()), 63)
-        self.assertTrue(name.startswith("rls_lookup_xxx"))
+        self.assertTrue(name.startswith("rls_access_set_xxx"))
 
-    def test_context_validation_covers_lookup_fields(self) -> None:
+    def test_context_validation_covers_access_set_fields(self) -> None:
         class Context(pydantic.BaseModel):
             account_id: int
 
@@ -282,7 +282,7 @@ class PolicyIntegrationTests(unittest.TestCase):
             pass
 
         register.base_wrapper(Base, Context)
-        used = _lookup()
+        used = _access_set()
         with self.assertRaisesRegex(ValueError, "provider_id"):
             # Mapping the class registers its policies, which raises.
             type(
@@ -295,13 +295,13 @@ class PolicyIntegrationTests(unittest.TestCase):
                 },
             )
 
-    def test_session_lookups_lists_helpers_once(self) -> None:
+    def test_session_access_sets_lists_helpers_once(self) -> None:
         class Base(orm.DeclarativeBase):
             pass
 
         register.base_wrapper(Base)
-        function, view = _lookup(), _lookup(lookup.Strategy.view)
-        inline = _lookup(lookup.Strategy.inline)
+        function, view = _access_set(), _access_set(access_set.Strategy.view)
+        inline = _access_set(access_set.Strategy.inline)
 
         class Note(Base):
             __tablename__ = "notes"
@@ -327,20 +327,22 @@ class PolicyIntegrationTests(unittest.TestCase):
             {Note.__tablename__, Other.__tablename__}, set(Base.metadata.tables)
         )
         self.assertEqual(
-            sorted(u.helper_name or "" for u in lookup.session_lookups(Base.metadata)),
-            sorted([function.helper_name or "", view.helper_name or ""]),
+            sorted(
+                u.object_name or "" for u in access_set.used_access_sets(Base.metadata)
+            ),
+            sorted([function.object_name or "", view.object_name or ""]),
         )
 
 
 class DDLTests(unittest.TestCase):
     def test_function(self) -> None:
-        ddl = typing.cast(lookup.HelperDDL, _lookup().ddl)
+        ddl = typing.cast(access_set.AccessSetDDL, _access_set().ddl)
         create, comment, revoke, revoke_inherited, grant = ddl.statements
         self.assertTrue(
             create.startswith(
                 f"CREATE FUNCTION {ddl.name}() RETURNS SETOF INTEGER LANGUAGE sql "
                 "STABLE PARALLEL SAFE SET search_path = pg_catalog, pg_temp\n"
-                "BEGIN ATOMIC\nSELECT members.account_id AS lookup_key"
+                "BEGIN ATOMIC\nSELECT members.account_id AS set_key"
             )
         )
         self.assertNotIn("SECURITY DEFINER", create)
@@ -354,10 +356,10 @@ class DDLTests(unittest.TestCase):
 
     def test_definer_function_with_owner_and_roles(self) -> None:
         ddl = typing.cast(
-            lookup.HelperDDL,
-            _lookup(
+            access_set.AccessSetDDL,
+            _access_set(
                 security_definer=True,
-                owner="Lookup Owner",
+                owner="Set Owner",
                 grant_to=["app", "PUBLIC"],
                 schema="Helpers",
             ).ddl,
@@ -371,19 +373,19 @@ class DDLTests(unittest.TestCase):
             (
                 f"REVOKE ALL ON FUNCTION {name}() FROM PUBLIC",
                 f"GRANT EXECUTE ON FUNCTION {name}() TO app, PUBLIC",
-                f'ALTER FUNCTION {name}() OWNER TO "Lookup Owner"',
+                f'ALTER FUNCTION {name}() OWNER TO "Set Owner"',
             ),
         )
 
     def test_view(self) -> None:
         ddl = typing.cast(
-            lookup.HelperDDL,
-            _lookup(lookup.Strategy.view, owner="owner", grant_to=["app"]).ddl,
+            access_set.AccessSetDDL,
+            _access_set(access_set.Strategy.view, owner="owner", grant_to=["app"]).ddl,
         )
         self.assertTrue(
             ddl.create[0].startswith(
-                f"CREATE VIEW {ddl.name} (lookup_key) WITH (security_barrier) AS\n"
-                "SELECT members.account_id AS lookup_key"
+                f"CREATE VIEW {ddl.name} (set_key) WITH (security_barrier) AS\n"
+                "SELECT members.account_id AS set_key"
             )
         )
         self.assertIn(f"'{ddl.name}'::regclass", ddl.create[1])
@@ -398,30 +400,40 @@ class DDLTests(unittest.TestCase):
         self.assertEqual(ddl.drop, f"DROP VIEW IF EXISTS {ddl.name}")
 
     def test_inline_has_no_helper(self) -> None:
-        used = _lookup(lookup.Strategy.inline)
-        self.assertIsNone(used.helper_name)
+        used = _access_set(access_set.Strategy.inline)
+        self.assertIsNone(used.object_name)
         self.assertIsNone(used.ddl)
 
     def test_comment_round_trip(self) -> None:
-        for strategy in (lookup.Strategy.function, lookup.Strategy.view):
-            ddl = typing.cast(lookup.HelperDDL, _lookup(strategy, schema="s").ddl)
-            self.assertEqual(lookup.HelperDDL.from_comment(ddl.comment), ddl)
-        for comment in (None, "", "other", f"{lookup.LOOKUP_MARKER}{{", "rls_lookup"):
-            self.assertIsNone(lookup.HelperDDL.from_comment(comment))
+        for strategy in (access_set.Strategy.function, access_set.Strategy.view):
+            ddl = typing.cast(
+                access_set.AccessSetDDL, _access_set(strategy, schema="s").ddl
+            )
+            self.assertEqual(access_set.AccessSetDDL.from_comment(ddl.comment), ddl)
+        for comment in (
+            None,
+            "",
+            "other",
+            f"{access_set.ACCESS_SET_MARKER}{{",
+            "rls_access_set",
+        ):
+            self.assertIsNone(access_set.AccessSetDDL.from_comment(comment))
 
     def test_reflected_helpers_are_bound_to_their_schema(self) -> None:
-        for strategy in (lookup.Strategy.function, lookup.Strategy.view):
-            ddl = typing.cast(lookup.HelperDDL, _lookup(strategy).ddl)
+        for strategy in (access_set.Strategy.function, access_set.Strategy.view):
+            ddl = typing.cast(access_set.AccessSetDDL, _access_set(strategy).ddl)
             bound = ddl.in_schema("Tenant")
             self.assertEqual(bound.schema, "Tenant")
             self.assertIn(f'"Tenant".{ddl.name}', bound.create[0])
             self.assertTrue(all(f'"Tenant".{ddl.name}' in st for st in bound.create))
             self.assertIn(f'"Tenant".{ddl.name}', bound.drop)
-            qualified = typing.cast(lookup.HelperDDL, _lookup(strategy, schema="s").ddl)
+            qualified = typing.cast(
+                access_set.AccessSetDDL, _access_set(strategy, schema="s").ddl
+            )
             self.assertIs(qualified.in_schema("other"), qualified)
 
     def test_the_comment_is_quoted(self) -> None:
-        ddl = typing.cast(lookup.HelperDDL, _lookup().ddl)
+        ddl = typing.cast(access_set.AccessSetDDL, _access_set().ddl)
         comment = ddl.statements[1]
         literal = comment.split(" IS ", 1)[1]
         self.assertEqual(literal[1:-1].replace("''", "'"), ddl.comment)
@@ -433,19 +445,19 @@ class ValidationTests(unittest.TestCase):
             (
                 ValueError,
                 "lowercase identifier",
-                lambda: lookup.SessionLookup.from_sqla("Bad", _query, [PROVIDER_ID]),
+                lambda: access_set.AccessSet.from_sqla("Bad", _query, [PROVIDER_ID]),
             ),
             (
                 ValueError,
                 "no condition_args",
-                lambda: lookup.SessionLookup.from_sqla(
+                lambda: access_set.AccessSet.from_sqla(
                     "x", lambda: sa.select(members.c.account_id), []
                 ),
             ),
             (
                 ValueError,
                 "exactly one column",
-                lambda: lookup.SessionLookup.from_sqla(
+                lambda: access_set.AccessSet.from_sqla(
                     "x",
                     lambda p: sa.select(members.c.account_id, members.c.team_id),
                     [PROVIDER_ID],
@@ -454,43 +466,49 @@ class ValidationTests(unittest.TestCase):
             (
                 TypeError,
                 "must return a sqlalchemy Select",
-                lambda: lookup.SessionLookup.from_sqla(
+                lambda: access_set.AccessSet.from_sqla(
                     "x", lambda p: members.c.account_id == p, [PROVIDER_ID]
                 ),
             ),
             (
                 TypeError,
                 "has no type",
-                lambda: lookup.SessionLookup.from_sqla(
+                lambda: access_set.AccessSet.from_sqla(
                     "x", lambda p: sa.select(sa.column("untyped")), [PROVIDER_ID]
                 ),
             ),
             (
                 ValueError,
                 "security_definer",
-                lambda: _lookup(lookup.Strategy.view, security_definer=True),
+                lambda: _access_set(access_set.Strategy.view, security_definer=True),
             ),
-            (ValueError, "owner", lambda: _lookup(lookup.Strategy.inline, owner="o")),
             (
                 ValueError,
-                "nested lookups are not supported",
-                lambda: lookup.SessionLookup.from_sqla(
+                "owner",
+                lambda: _access_set(access_set.Strategy.inline, owner="o"),
+            ),
+            (
+                ValueError,
+                "nested access sets are not supported",
+                lambda: access_set.AccessSet.from_sqla(
                     "outer",
-                    lambda p: _query(p).where(_lookup().contains(members.c.account_id)),
+                    lambda p: _query(p).where(
+                        _access_set().contains(members.c.account_id)
+                    ),
                     [PROVIDER_ID],
                 ),
             ),
-            (TypeError, "grant_to", lambda: _lookup(grant_to="app")),
-            (ValueError, "grant_to", lambda: _lookup(grant_to=[])),
+            (TypeError, "grant_to", lambda: _access_set(grant_to="app")),
+            (ValueError, "grant_to", lambda: _access_set(grant_to=[])),
             (
                 ValueError,
                 "bound to the policy's table",
-                lambda: _lookup().contains(sa.column("account_id")),
+                lambda: _access_set().contains(sa.column("account_id")),
             ),
             (
                 ValueError,
                 "bound to the policy's table",
-                lambda: _lookup().contains(sa.literal_column("notes.account_id")),
+                lambda: _access_set().contains(sa.literal_column("notes.account_id")),
             ),
         ]
         for error, message, build in cases:
@@ -500,23 +518,23 @@ class ValidationTests(unittest.TestCase):
 
 class AlembicRenderTests(unittest.TestCase):
     def test_render_create_and_drop(self) -> None:
-        ddl = typing.cast(lookup.HelperDDL, _lookup(schema="s").ddl)
-        create = alembic_ops.CreateSessionLookupOp.from_ddl(ddl)
+        ddl = typing.cast(access_set.AccessSetDDL, _access_set(schema="s").ddl)
+        create = alembic_ops.CreateAccessSetOp.from_ddl(ddl)
         drop = create.reverse()
-        self.assertIsInstance(drop, alembic_ops.DropSessionLookupOp)
+        self.assertIsInstance(drop, alembic_ops.DropAccessSetOp)
         self.assertEqual(drop.to_ddl(), ddl)
         self.assertEqual(drop.reverse().to_ddl(), ddl)
         rendered = autogenerate.render_python_code(
             alembic_ops_module.UpgradeOps(ops=[create, drop])
         )
         self.assertIn(
-            "typing.cast(alembic_ops.RLSOp, op).create_rls_session_lookup("
+            "typing.cast(alembic_ops.RLSOp, op).create_rls_access_set("
             f"kind='FUNCTION', name={ddl.name!r}, create={list(ddl.create)!r}, "
             f"drop={ddl.drop!r}, schemaname='s')",
             rendered,
         )
         self.assertIn(
-            "typing.cast(alembic_ops.RLSOp, op).drop_rls_session_lookup(", rendered
+            "typing.cast(alembic_ops.RLSOp, op).drop_rls_access_set(", rendered
         )
 
 
