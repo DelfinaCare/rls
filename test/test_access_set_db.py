@@ -442,43 +442,69 @@ class GrantTests(unittest.TestCase):
 
     def test_columns_of_no_known_table_need_table_wide_select(self) -> None:
         """sqlalchemy.column("practice_id") could come from any table the view
-        reads, so a column grant on the others is not enough."""
-        used = access_set.AccessSet.from_sqla(
-            "unbound",
-            lambda provider: (
+        reads, and so could literal SQL, so a column grant on the others is
+        not enough."""
+        table = scenario.T_PROVIDER_PRACTICE
+        queries: dict[str, typing.Callable[[typing.Any], sa.Select]] = {
+            "unbound": lambda provider: (
                 sa.select(sa.column("practice_id", sa.Integer))
-                .select_from(scenario.T_PROVIDER_PRACTICE)
-                .where(scenario.T_PROVIDER_PRACTICE.c.provider_id == provider)
+                .select_from(table)
+                .where(table.c.provider_id == provider)
             ),
-            [scenario.PROVIDER_ID],
-            access_set.Strategy.view,
-        )
-        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
-        with self.engine.begin() as connection:
-            create_policies.create_access_set(connection, ddl)
-        counts = []
-        try:
-            for grant in (
-                "GRANT SELECT (provider_id) ON provider_practice TO access_set_other",
-                "GRANT SELECT ON provider_practice TO access_set_other",
-            ):
-                with self.engine.begin() as connection:
-                    connection.execute(sa.text(grant))
-                with self.engine.connect() as connection, connection.begin():
-                    scenario.set_session(connection, scenario.sessions()["staff"])
-                    connection.execute(sa.text("SET LOCAL ROLE access_set_other"))
-                    counts.append(
-                        connection.execute(
-                            sa.text(f"SELECT count(*) FROM {ddl.qualified_name}")
-                        ).scalar_one()
-                    )
-        finally:
-            with self.engine.begin() as connection:
-                connection.execute(
-                    sa.text("REVOKE ALL ON provider_practice FROM access_set_other")
+            "literal": lambda provider: (
+                sa.select(sa.literal_column("practice_id", sa.Integer))
+                .select_from(table)
+                .where(table.c.provider_id == provider)
+            ),
+            "text": lambda provider: sa.select(table.c.practice_id).where(
+                table.c.provider_id == provider, sa.text("true")
+            ),
+        }
+        for name, query in queries.items():
+            with self.subTest(name):
+                used = access_set.AccessSet.from_sqla(
+                    name,
+                    query,
+                    [scenario.PROVIDER_ID],
+                    access_set.Strategy.view,
                 )
-        self.assertEqual(counts[0], 0)
-        self.assertGreater(counts[1], 0)
+                ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+                with self.engine.begin() as connection:
+                    create_policies.create_access_set(connection, ddl)
+                counts = []
+                try:
+                    for grant in (
+                        (
+                            "GRANT SELECT (provider_id, practice_id) ON "
+                            "provider_practice TO access_set_other"
+                        ),
+                        "GRANT SELECT ON provider_practice TO access_set_other",
+                    ):
+                        with self.engine.begin() as connection:
+                            connection.execute(sa.text(grant))
+                        with self.engine.connect() as connection, connection.begin():
+                            scenario.set_session(
+                                connection, scenario.sessions()["staff"]
+                            )
+                            connection.execute(
+                                sa.text("SET LOCAL ROLE access_set_other")
+                            )
+                            counts.append(
+                                connection.execute(
+                                    sa.text(
+                                        f"SELECT count(*) FROM {ddl.qualified_name}"
+                                    )
+                                ).scalar_one()
+                            )
+                finally:
+                    with self.engine.begin() as connection:
+                        connection.execute(
+                            sa.text(
+                                "REVOKE ALL ON provider_practice FROM access_set_other"
+                            )
+                        )
+                self.assertEqual(counts[0], 0)
+                self.assertGreater(counts[1], 0)
 
     def test_owner_keywords_are_resolved(self) -> None:
         """owner="CURRENT_USER" is rendered as the keyword; the object's
@@ -987,6 +1013,57 @@ class PolicyShapeTests(unittest.TestCase):
             with self.engine.begin() as connection:
                 tables = ", ".join(base.metadata.tables)
                 connection.execute(sa.text(f"DROP TABLE {tables} CASCADE"))
+
+    def test_helpers_check_the_tables_their_path_left_out(self) -> None:
+        """doc's staff view leaves team and staff out; a role granted the view
+        reads it directly only if it may select their keys, as the subquery
+        over every table would require."""
+        base = test_paths._models()
+        ddl = typing.cast(
+            access_set.AccessSetDDL,
+            test_paths._resolved(base, "doc")["staff"].access_sets[0].ddl,
+        )
+        try:
+            with self.engine.begin() as connection:
+                base.metadata.create_all(connection)
+                create_policies.create_policies_no_commit(base, connection)
+                for statement in (
+                    "INSERT INTO staff VALUES (1)",
+                    "INSERT INTO team VALUES (10)",
+                    "INSERT INTO team_staff VALUES (10, 1)",
+                    "INSERT INTO member VALUES (100, 10, 1)",
+                    "CREATE ROLE path_reader",
+                    "GRANT SELECT ON member, team_staff, team TO path_reader",
+                ):
+                    connection.execute(sa.text(statement))
+            keys = []
+            for grant in (None, "GRANT SELECT (id) ON staff TO path_reader"):
+                if grant:
+                    with self.engine.begin() as connection:
+                        connection.execute(sa.text(grant))
+                with self.engine.connect() as connection, connection.begin():
+                    connection.execute(sa.text("SET LOCAL ROLE path_reader"))
+                    connection.execute(sa.text("SET LOCAL rls.staff_id = '1'"))
+                    keys.append(
+                        connection.execute(
+                            sa.text(f"SELECT set_key FROM {ddl.qualified_name}")
+                        )
+                        .scalars()
+                        .all()
+                    )
+            self.assertEqual(keys, [[], [100]])
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text(f"DROP TABLE {', '.join(base.metadata.tables)} CASCADE")
+                )
+                connection.execute(
+                    sa.text(
+                        "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE "
+                        "rolname = 'path_reader') THEN DROP OWNED BY path_reader; "
+                        "DROP ROLE path_reader; END IF; END $$"
+                    )
+                )
 
     def test_offline_migrations_check_in_the_script(self) -> None:
         """alembic upgrade --sql cannot check the database: the script does,

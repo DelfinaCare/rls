@@ -45,6 +45,10 @@ _ROLE_KEYWORDS = frozenset({"PUBLIC", "CURRENT_ROLE", "CURRENT_USER", "SESSION_U
 # have unresolved ``RelationshipPolicy`` entries to their mapper.
 _POLICIES_KEY = "rls_policies"
 RELATIONSHIP_MAPPERS_KEY = "rls_relationship_mappers"
+# ``MetaData.info`` key: the declarations each resolved table had when it was
+# resolved.  Policies declared on it later are not installed (resolving only
+# happens once), so path proofs must not rely on them.
+RESOLVED_DECLARATIONS_KEY = "rls_resolved_declarations"
 
 
 class Command(str, enum.Enum):
@@ -288,7 +292,11 @@ def _wrap_rls_value_setting(
         # the subquery already has costs nothing.
         type_name = value.type.compile(dialect=_POSTGRES_DIALECT)
         subquery = f"CAST({subquery} AS {type_name})"
-    return sql.literal_column(subquery, type_=value.type)
+    column = sql.literal_column(subquery, type_=value.type)
+    # It reads no table: access set helpers need no privilege for it (an
+    # attribute, so that copies SQLAlchemy makes of the column keep it).
+    column._rls_setting = True  # type: ignore[attr-defined]
+    return column
 
 
 def compile_sqla_expr(
@@ -1319,6 +1327,9 @@ def resolved_policies(
             functions_by.pop(table_name, None)
         generated_by.update(new_generated)
         functions_by.update(new_functions)
+        snapshots = metadata.info.setdefault(RESOLVED_DECLARATIONS_KEY, {})
+        for table_name in pending:
+            snapshots[table_name] = tuple(policies[table_name])
         policies.update(resolved)
         pending.clear()
     return policies

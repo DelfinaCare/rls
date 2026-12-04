@@ -592,6 +592,44 @@ class StrategyTests(unittest.TestCase):
         with self.assertRaisesRegex(paths.PathAssumptionError, "'team_staff'"):
             paths.path_assumptions(base.metadata)
 
+    def test_policies_appended_after_resolving_prove_nothing(self) -> None:
+        """A policy appended to a table whose policies were already resolved
+        is not installed, so a path resolved later must not rely on it."""
+        a = policy.ConditionArg(comparator_name="a", type=sa.Integer)
+        b = policy.ConditionArg(comparator_name="b", type=sa.Integer)
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class Account(Base):
+            __tablename__ = "account"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_primary_key(a, name="by_a")
+            ]
+
+        policy.resolved_policies(Base.metadata)
+        typing.cast(list[typing.Any], Account.__rls_policies__).append(
+            policy.Policy.from_primary_key(b, name="by_b")
+        )
+
+        class Note(Base):
+            __tablename__ = "note"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            account_id: orm.Mapped[int] = orm.mapped_column(sa.ForeignKey("account.id"))
+            account: orm.Mapped[Account] = orm.relationship(viewonly=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path("account", condition_arg=b)
+            ]
+
+        (p,) = policy.resolved_policies(Base.metadata)["note"]
+        # account is read (by a function), not left out.
+        self.assertEqual(
+            _strategies(typing.cast(policy.Policy, p)), [access_set.Strategy.function]
+        )
+
     def test_tables_mapped_by_several_classes_are_unprovable(self) -> None:
         """Their relationships could differ from the ones their policies were
         declared with, so they are not left out (nor read by a view)."""

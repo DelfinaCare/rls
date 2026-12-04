@@ -710,6 +710,10 @@ def _privileges(query: selectable.Select) -> list[elements.ColumnElement]:
             tables.setdefault((element.schema, element.name), set())
     unbound = False
     for element in visitors.iterate(query):
+        if isinstance(element, elements.TextClause):
+            # Opaque SQL could read any column of any table.
+            unbound = True
+            continue
         if not isinstance(element, sqlalchemy.ColumnClause):
             continue
         table = element.table
@@ -719,10 +723,14 @@ def _privileges(query: selectable.Select) -> list[elements.ColumnElement]:
             table, selectable.Alias
         ):
             tables.setdefault((table.schema, table.name), set()).add(element.name)
-        elif table is None and not element.is_literal:
-            # A column of no known table (sqlalchemy.column("id")): which
-            # table it comes from cannot be told, so every table must grant
-            # SELECT on all of its columns.
+        elif table is None and not (
+            element.is_literal
+            and (getattr(element, "_rls_setting", False) or element.name.isdigit())
+        ):
+            # A column of no known table (sqlalchemy.column("id")), or literal
+            # SQL (sqlalchemy.literal_column("practice_id")) other than a
+            # context value or a number: which table it reads cannot be told,
+            # so every table must grant SELECT on all of its columns.
             unbound = True
 
     def regclass(schema: str | None, name: str) -> elements.ColumnElement:

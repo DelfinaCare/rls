@@ -352,7 +352,9 @@ def _declared(
 ) -> list[policy.Policy | policy.ExternalPolicy | policy.RelationshipPolicy] | None:
     """The policies declared on ``table``, as declared; None if policies were
     generated for it (for the association table of a relationship with
-    ``link_policies=True``), which are not declarations."""
+    ``link_policies=True``), which are not declarations, or if they changed
+    after the table's policies were resolved (the installed policies are
+    the ones resolved then)."""
     info = table.metadata.info
     current = info.get("rls_policies", {}).get(table.fullname, [])
     # Resolving the policies replaces those of mapped tables, one resolved
@@ -362,6 +364,14 @@ def _declared(
         return list(current)
     declared = declarations[table.fullname]
     if len(current) > len(declared):
+        return None
+    snapshot = info.get(policy.RESOLVED_DECLARATIONS_KEY, {}).get(table.fullname)
+    if snapshot is not None and (
+        len(snapshot) != len(declared)
+        or any(a is not b for a, b in zip(snapshot, declared, strict=True))
+    ):
+        # Changed since the table's policies were resolved: what is
+        # installed is the snapshot, not these.
         return None
     return list(declared)
 
@@ -700,11 +710,18 @@ class PathPolicy(policy.RelationshipPolicy):
             joined: sqlalchemy.FromClause = steps[0].table
             for previous, step in itertools.pairwise(steps):
                 joined = joined.join(step.table, previous.out_col == step.in_col)
-            return (
+            selected = (
                 sqlalchemy.select(steps[0].in_col)
                 .select_from(joined)
                 .where(steps[-1].out_col == value)
             )
+            if privileges:
+                # The tables left out, in the helper itself: a role granted
+                # it can read it directly, without the policy's check.
+                selected = selected.where(
+                    sqlalchemy.select(sql.and_(*privileges)).scalar_subquery()
+                )
+            return selected
 
         used = access_set.AccessSet.from_sqla(
             set_name,
@@ -827,7 +844,11 @@ class PathPolicy(policy.RelationshipPolicy):
             return f"{name!r} belongs to another metadata"
         table_policies = _declared(step.table)
         if table_policies is None:
-            return f"{name!r} has policies generated for a relationship (link_policies=True)"
+            return (
+                f"{name!r} has policies generated for a relationship "
+                "(link_policies=True), or declared after its policies were "
+                "resolved"
+            )
         if not table_policies:
             # No row level security: Alembic disables it on tables without
             # policies; path_assumptions records the assumption for checking.

@@ -197,7 +197,9 @@ def _drop_unused_access_sets(
                     "keys to the roles granted it. Drop it as its owner or an "
                     "administrator."
                 )
-            connection.execute(sqlalchemy.text(f"DROP {kind} {identity}"))
+            connection.execute(
+                sqlalchemy.text(f"DROP {kind} {identity}".replace(":", "\\:"))
+            )
             dropped = True
 
 
