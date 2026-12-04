@@ -4,7 +4,7 @@ Three load tests: [relationship policies](#relationship-policies) (what a
 policy of each kind costs, and how it compares with other ways of writing
 the same rule), the [number of policies](#number-of-policies) (how the
 cost grows with the number of policies, chain depth and tables) and
-[session lookups](#session-lookups) (planning cost of nested cross-table
+[access sets](#access-sets) (planning cost of nested cross-table
 policies, and the helpers that avoid it). Each also runs the policies
 declared with `Policy.from_path`, see [path policies](#path-policies).
 
@@ -763,21 +763,21 @@ Each load test has a variant declared that way, compared with the existing
 variants on the same data:
 
 ```bash
-python -m loadtest.session_lookups --variants baseline function view mixed auto auto_inline
+python -m loadtest.access_sets --variants baseline function view mixed auto auto_inline
 python -m loadtest.relationship_policies --scale 1 --accounts 1000 --repeats 5 --sample-accounts 5 --planning --variants none generated path path_inline
 python -m loadtest.policy_count --parts chain --depths 0 1 2 4 6 8
 ```
 
 PostgreSQL 18.7, 2 vCPUs, JIT off unless stated. Every path variant
 returned the same rows as the variant it is compared with (the load tests'
-own checks), and the session lookup unit tests check the same for `auto`.
+own checks), and the access set unit tests check the same for `auto`.
 
-## Care platform schema (`session_lookups.py`, variant `auto`)
+## Care platform schema (`access_sets.py`, variant `auto`)
 
 The relationship rules (owner, staff of the patient's practices, linked
 account read, assigned guide) declared with `from_path` /
 `from_primary_key`; linked account write permissions and account chains,
-which are not paths, are function lookups as in `mixed`. `auto` chooses:
+which are not paths, are function access sets as in `mixed`. `auto` chooses:
 row comparisons for the owner rules, functions for the linked account and
 the guide (one key per session), and one shared view for the patients of
 the provider's practices (`user_practice ⋈ provider_practice`, proven exact
@@ -802,8 +802,8 @@ At 10,000 accounts (with the row check, scans included) the medians are
 3.79 + 2.39 ms (`baseline`), 0.39 + 0.30 (`mixed`) and 0.38 + 0.26
 (`auto`).
 
-The helpers perform as in [session lookups](#session-lookups): moving the
-unset-value check into the policy (see below) changed little for lookups
+The helpers perform as in [access sets](#access-sets): moving the
+unset-value check into the policy (see below) changed little for access sets
 that join two or three tables.
 
 ## Relationship policies (`relationship_policies.py`, variant `path`)
@@ -853,13 +853,13 @@ level that joins the tables below it. 200,000 rows per table (20,000 in
 The nested `EXISTS` of `from_relationship` plan and run longer with every
 level; a path's view plans like an ordinary join and runs as one chain of
 index probes. A `function` strategy for the same chain plans in 0.09 ms but
-plans its body when it runs: 82 ms per point lookup at depth 8.
+plans its body when it runs: 82 ms per point access set at depth 8.
 
 ## Automatic or inline
 
 Each path variant also runs with `strategy=Strategy.inline`: the same
 declarations, written as the correlated `EXISTS` a hand-written policy would
-be (`auto_inline` in `session_lookups.py`, `path_inline` in the other two).
+be (`auto_inline` in `access_sets.py`, `path_inline` in the other two).
 That isolates what the automatic choice buys, and shows that it never costs
 anything. Every inline variant returns the same rows too.
 
@@ -932,13 +932,13 @@ machine (median ms; 500 tables in the second table):
 
 ## The unset-value check
 
-The first version of the session lookups put the check for unset context
+The first version of the access sets put the check for unset context
 values (`<value> IS NOT NULL`) into each helper's query. A condition without
 column references in a query that joins several tables made Postgres plan
 the joins far longer: 21 ms instead of 1.2 ms for a view joining eight
 tables (70 ms instead of 3 ms inside a policy), and 64 ms for the depth 8
-point lookup above. The check now sits in the policy (`<value> IS NOT NULL
-AND <membership>`), which costs nothing, and still keeps the lookup from running
-while the value is unset. For the two- and three-table lookups of the care
+point access set above. The check now sits in the policy (`<value> IS NOT NULL
+AND <membership>`), which costs nothing, and still keeps the access set from running
+while the value is unset. For the two- and three-table access sets of the care
 platform schema the difference is small (view: 1.5 → 1.4 ms planning for
 the one-row `UPDATE` at 10,000 accounts).

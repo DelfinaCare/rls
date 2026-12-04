@@ -38,9 +38,9 @@ def create_policies_no_commit(
     # Policies may call these helper functions, so they are created first.
     for function in policy_module.row_visible_functions(Base.metadata):
         connection.execute(sqlalchemy.text(function.create_sql.replace(":", "\\:")))
-    helpers = lookup_module.helper_ddls(Base.metadata)
+    helpers = access_set_module.access_set_ddls(Base.metadata)
     for ddl in helpers:
-        create_lookup_helper(connection, ddl, check_owner=False)
+        create_access_set(connection, ddl, check_owner=False)
     for table, rls_settings in all_policies.items():
         if not rls_settings:
             continue
@@ -80,26 +80,26 @@ def create_policies_no_commit(
             )
     # Once every table has its final row level security settings, including
     # views that already existed.
-    lookup_module.check_view_owners(
+    access_set_module.check_view_owners(
         connection,
         [
             ddl.qualified_name
             for ddl in helpers
-            if ddl.kind is lookup_module.HelperKind.view
+            if ddl.kind is access_set_module.AccessSetKind.view
         ],
     )
 
 
-def create_lookup_helper(
+def create_access_set(
     connection: engine.Connection,
-    ddl: lookup_module.HelperDDL,
+    ddl: access_set_module.AccessSetDDL,
     check_owner: bool = True,
 ) -> None:
     """Create an access set's database object unless it already exists.
 
     Its name covers its whole definition, so an existing object of that name
     is already up to date.  Helpers that are no longer used are not dropped.
-    With ``check_owner``, a view is checked with ``lookup.check_view_owner``
+    With ``check_owner``, a view is checked with ``access_set.check_view_owner``
     (pass False to check later, once the tables' row level security is set).
     """
     # A helper without a schema is created in the current schema; one of
@@ -122,4 +122,4 @@ def create_lookup_helper(
         for statement in ddl.statements:
             connection.execute(sqlalchemy.text(statement.replace(":", "\\:")))
     if check_owner:
-        lookup_module.check_view_owner(connection, ddl)
+        access_set_module.check_view_owner(connection, ddl)

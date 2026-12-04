@@ -98,8 +98,8 @@ import sqlalchemy
 from sqlalchemy import orm
 from sqlalchemy import sql
 
+from rls import access_set
 from rls import create_policies
-from rls import lookup
 from rls import policy
 from rls import register
 
@@ -220,7 +220,7 @@ def _link_write_policies() -> list[policy.Policy]:
     ]
 
 
-def _path_base(strategy: lookup.Strategy | None) -> type[orm.DeclarativeBase]:
+def _path_base(strategy: access_set.Strategy | None) -> type[orm.DeclarativeBase]:
     class PathBase(orm.DeclarativeBase):
         pass
 
@@ -296,7 +296,7 @@ def _path_base(strategy: lookup.Strategy | None) -> type[orm.DeclarativeBase]:
 
 PATH_BASES = {
     "path": _path_base(None),
-    "path_inline": _path_base(lookup.Strategy.inline),
+    "path_inline": _path_base(access_set.Strategy.inline),
 }
 
 
@@ -542,8 +542,8 @@ def _set_variant(connection: sqlalchemy.Connection, variant: str) -> bool:
     variant does not apply to every table."""
     exprs = _variant_exprs()[variant]
     if variant in PATH_BASES:
-        for ddl in lookup.helper_ddls(PATH_BASES[variant].metadata):
-            create_policies.create_lookup_helper(connection, ddl)
+        for ddl in access_set.access_set_ddls(PATH_BASES[variant].metadata):
+            create_policies.create_access_set(connection, ddl)
     for table in BENCH_TABLES + OWNER_TABLES:
         names: list[str] = list(
             connection.execute(

@@ -55,9 +55,9 @@ from alembic import migration
 from sqlalchemy import orm
 from sqlalchemy import sql
 
+from rls import access_set
 from rls import alembic_ops  # noqa: F401  (registers the comparators)
 from rls import create_policies
-from rls import lookup
 from rls import policy
 from rls import register
 
@@ -65,7 +65,7 @@ ROLE = "loadtest_user"
 ACCOUNT_ID = policy.ConditionArg(comparator_name="account_id", type=sqlalchemy.Integer)
 STYLES = ("legacy", "generated")
 # The chain also runs with the policies declared with Policy.from_path,
-# which follow the chain to level_0's account_id in one lookup per level.
+# which follow the chain to level_0's account_id in one access set per level.
 CHAIN_STYLES = (*STYLES, "path", "path_inline")
 
 # The settings as the library renders them, and as it did before.
@@ -316,7 +316,7 @@ def run_policies(
 
 
 def _chain_models(
-    depth: int, paths: bool = False, strategy: lookup.Strategy | None = None
+    depth: int, paths: bool = False, strategy: access_set.Strategy | None = None
 ) -> type[orm.DeclarativeBase]:
     class Base(orm.DeclarativeBase):
         pass
@@ -402,7 +402,7 @@ def run_chain(admin: sqlalchemy.Engine, timer: Timer, args: argparse.Namespace) 
     path_bases = {
         "path": _chain_models(depth, paths=True),
         "path_inline": _chain_models(
-            depth, paths=True, strategy=lookup.Strategy.inline
+            depth, paths=True, strategy=access_set.Strategy.inline
         ),
     }
     results: dict[tuple[int, str], list[float]] = {}
@@ -414,8 +414,8 @@ def run_chain(admin: sqlalchemy.Engine, timer: Timer, args: argparse.Namespace) 
                     dict[str, list[policy.Policy]],
                     policy.resolved_policies(path_base.metadata),
                 )
-                for ddl in lookup.helper_ddls(path_base.metadata):
-                    create_policies.create_lookup_helper(connection, ddl)
+                for ddl in access_set.access_set_ddls(path_base.metadata):
+                    create_policies.create_access_set(connection, ddl)
                 for table, policies in path_resolved.items():
                     _replace_policies(connection, table, policies, "generated")
             else:

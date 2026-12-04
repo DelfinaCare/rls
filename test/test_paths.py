@@ -7,7 +7,7 @@ import warnings
 import sqlalchemy as sa
 from sqlalchemy import orm
 
-from rls import lookup
+from rls import access_set
 from rls import paths
 from rls import policy
 from rls import register
@@ -99,8 +99,8 @@ def _resolved(base: type[orm.DeclarativeBase], table: str) -> dict[str, policy.P
     }
 
 
-def _strategies(p: policy.Policy) -> list[lookup.Strategy]:
-    return [used.strategy for used in p.lookups]
+def _strategies(p: policy.Policy) -> list[access_set.Strategy]:
+    return [used.strategy for used in p.access_sets]
 
 
 class StrategyTests(unittest.TestCase):
@@ -116,7 +116,7 @@ class StrategyTests(unittest.TestCase):
         self.assertTrue(
             member.expr.endswith(f"OR member.id = {SETTING.format('member_id')}")
         )
-        self.assertEqual(member.lookups, ())
+        self.assertEqual(member.access_sets, ())
         # doc -> member: the member table only passes its key through.
         doc = _resolved(base, "doc")["m"]
         self.assertTrue(
@@ -149,24 +149,24 @@ class StrategyTests(unittest.TestCase):
 
         (p,) = policy.resolved_policies(Base.metadata)["staff"]
         assert isinstance(p, policy.Policy)
-        self.assertEqual(_strategies(p), [lookup.Strategy.function])
-        self.assertIn("SELECT member.mentor_id AS lookup_key", p.lookups[0].query_sql)
-        self.assertIn("WHERE member.id = ", p.lookups[0].query_sql)
+        self.assertEqual(_strategies(p), [access_set.Strategy.function])
+        self.assertIn("SELECT member.mentor_id AS set_key", p.access_sets[0].query_sql)
+        self.assertIn("WHERE member.id = ", p.access_sets[0].query_sql)
 
     def test_a_path_with_many_keys_uses_a_view_when_provably_exact(self) -> None:
         base = _models()
         staff = _resolved(base, "doc")["staff"]
-        self.assertEqual(_strategies(staff), [lookup.Strategy.view])
-        query = staff.lookups[0].query_sql
+        self.assertEqual(_strategies(staff), [access_set.Strategy.view])
+        query = staff.access_sets[0].query_sql
         # member and staff only pass keys through and are not read.
         self.assertIn(
-            "SELECT member.id AS lookup_key \nFROM member JOIN team_staff ON "
+            "SELECT member.id AS set_key \nFROM member JOIN team_staff ON "
             "member.team_id = team_staff.team_id \nWHERE team_staff.staff_id = ",
             query,
         )
-        # member's own team_staff policy has the same lookup.
+        # member's own team_staff policy has the same access set.
         member = _resolved(base, "member")["team_staff"]
-        self.assertEqual(_strategies(member), [lookup.Strategy.view])
+        self.assertEqual(_strategies(member), [access_set.Strategy.view])
 
     def test_unprovable_paths_fall_back_to_inline_with_a_warning(self) -> None:
         cases: dict[str, typing.Callable[[], list[typing.Any]]] = {
@@ -197,7 +197,7 @@ class StrategyTests(unittest.TestCase):
                 base = _models(team_staff_policies)
                 with self.assertWarns(paths.PathPolicyWarning):
                     p = _resolved(base, "member")["team_staff"]
-                self.assertEqual(_strategies(p), [lookup.Strategy.inline])
+                self.assertEqual(_strategies(p), [access_set.Strategy.inline])
                 self.assertIn("EXISTS (SELECT 1 \nFROM team_staff", p.expr)
 
     def test_role_scoped_policies_prove_policies_for_the_same_roles(self) -> None:
@@ -222,7 +222,7 @@ class StrategyTests(unittest.TestCase):
         warnings.simplefilter("ignore", paths.PathPolicyWarning)
         base = _models(team_staff_policies, doc_policies)
         (doc,) = _resolved(base, "doc").values()
-        self.assertEqual(_strategies(doc), [lookup.Strategy.view])
+        self.assertEqual(_strategies(doc), [access_set.Strategy.view])
 
     def test_more_unprovable_paths(self) -> None:
         """Policies managed elsewhere could be restrictive, and the same
@@ -246,7 +246,7 @@ class StrategyTests(unittest.TestCase):
                 base = _models(team_staff_policies)
                 with self.assertWarns(paths.PathPolicyWarning):
                     p = _resolved(base, "member")["team_staff"]
-                self.assertEqual(_strategies(p), [lookup.Strategy.inline])
+                self.assertEqual(_strategies(p), [access_set.Strategy.inline])
 
     def test_helpers_are_granted_to_the_policy_roles(self) -> None:
         def team_staff_policies() -> list[typing.Any]:
@@ -270,9 +270,9 @@ class StrategyTests(unittest.TestCase):
         warnings.simplefilter("ignore", paths.PathPolicyWarning)
         base = _models(team_staff_policies, doc_policies)
         (doc,) = _resolved(base, "doc").values()
-        self.assertEqual(doc.lookups[0].grant_to, ("app_user",))
+        self.assertEqual(doc.access_sets[0].grant_to, ("app_user",))
         unscoped = _resolved(_models(), "doc")["staff"]
-        self.assertEqual(unscoped.lookups[0].grant_to, ("PUBLIC",))
+        self.assertEqual(unscoped.access_sets[0].grant_to, ("PUBLIC",))
 
     def test_partial_unique_indexes_are_not_unique(self) -> None:
         metadata = sa.MetaData()
@@ -333,7 +333,7 @@ class StrategyTests(unittest.TestCase):
             ]
 
         (note,) = _resolved(base, Note.__tablename__).values()
-        self.assertEqual(_strategies(note), [lookup.Strategy.view])
+        self.assertEqual(_strategies(note), [access_set.Strategy.view])
 
     def test_aliased_targets_are_rejected(self) -> None:
         class Base(orm.DeclarativeBase):
@@ -434,7 +434,7 @@ class StrategyTests(unittest.TestCase):
         with self.assertWarnsRegex(paths.PathPolicyWarning, "another metadata"):
             (p,) = policy.resolved_policies(Base.metadata)["member"]
         assert isinstance(p, policy.Policy)
-        self.assertEqual(_strategies(p), [lookup.Strategy.inline])
+        self.assertEqual(_strategies(p), [access_set.Strategy.inline])
 
     def test_strategy_can_be_chosen(self) -> None:
         def doc_policies() -> list[typing.Any]:
@@ -444,25 +444,27 @@ class StrategyTests(unittest.TestCase):
                     "team",
                     "staff",
                     condition_arg=STAFF_ID,
-                    strategy=lookup.Strategy.function,
+                    strategy=access_set.Strategy.function,
                 )
             ]
 
         (doc,) = _resolved(_models(doc_policies=doc_policies), "doc").values()
-        self.assertEqual(_strategies(doc), [lookup.Strategy.function])
+        self.assertEqual(_strategies(doc), [access_set.Strategy.function])
 
-    def test_the_lookup_owner_is_used_for_views(self) -> None:
+    def test_the_access_set_owner_is_used_for_views(self) -> None:
         base = _models()
-        base.metadata.info[paths.LOOKUP_OWNER_KEY] = "lookup_owner"
+        base.metadata.info[paths.ACCESS_SET_OWNER_KEY] = "access_set_owner"
         staff = _resolved(base, "doc")["staff"]
-        self.assertEqual(staff.lookups[0].owner, "lookup_owner")
+        self.assertEqual(staff.access_sets[0].owner, "access_set_owner")
 
-    def test_lookup_owner_is_registered(self) -> None:
+    def test_access_set_owner_is_registered(self) -> None:
         class Base(orm.DeclarativeBase):
             pass
 
-        register.base_wrapper(Base, lookup_owner="lookup_owner")
-        self.assertEqual(Base.metadata.info[paths.LOOKUP_OWNER_KEY], "lookup_owner")
+        register.base_wrapper(Base, access_set_owner="access_set_owner")
+        self.assertEqual(
+            Base.metadata.info[paths.ACCESS_SET_OWNER_KEY], "access_set_owner"
+        )
 
     def test_unknown_relationships_are_rejected(self) -> None:
         def doc_policies() -> list[typing.Any]:

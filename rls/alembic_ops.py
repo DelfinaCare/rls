@@ -303,10 +303,10 @@ def drop_rls_access_set(
     operations.execute(_escape_colons(operation.drop))
 
 
-@alembic_operations.Operations.register_operation("check_rls_session_lookup_owners")
-class CheckSessionLookupOwnersOp(alembic_operations.MigrateOperation):
-    """Check that the owners of session lookup views bypass the row level
-    security of the tables they read (see ``lookup.check_view_owner``).
+@alembic_operations.Operations.register_operation("check_rls_access_set_owners")
+class CheckAccessSetOwnersOp(alembic_operations.MigrateOperation):
+    """Check that the owners of access set views bypass the row level
+    security of the tables they read (see ``access_set.check_view_owner``).
 
     Autogenerate puts it at the end of a migration that creates views or
     changes how row level security applies to tables, so that it checks
@@ -317,23 +317,23 @@ class CheckSessionLookupOwnersOp(alembic_operations.MigrateOperation):
         self.views = tuple(views)
 
     @classmethod
-    def check_rls_session_lookup_owners(
+    def check_rls_access_set_owners(
         cls, operations: alembic_operations.Operations, views: typing.Sequence[str]
     ) -> None:
-        operations.invoke(CheckSessionLookupOwnersOp(views))
+        operations.invoke(CheckAccessSetOwnersOp(views))
 
-    def reverse(self) -> CheckSessionLookupOwnersOp:
+    def reverse(self) -> CheckAccessSetOwnersOp:
         # The views a downgrade leaves are not known; it checks none.
-        return CheckSessionLookupOwnersOp(())
+        return CheckAccessSetOwnersOp(())
 
 
-@alembic_operations.Operations.implementation_for(CheckSessionLookupOwnersOp)
-def check_rls_session_lookup_owners(
+@alembic_operations.Operations.implementation_for(CheckAccessSetOwnersOp)
+def check_rls_access_set_owners(
     operations: alembic_operations.Operations,
-    operation: CheckSessionLookupOwnersOp,
+    operation: CheckAccessSetOwnersOp,
 ) -> None:
     if operation.views and not operations.migration_context.as_sql:
-        lookup.check_view_owners(operations.get_bind(), operation.views)
+        access_set.check_view_owners(operations.get_bind(), operation.views)
 
 
 def _qualified_name(tablename: str, schemaname: str | None) -> str:
@@ -418,9 +418,9 @@ class RLSOp(typing.Protocol):
         schemaname: str | None = None,
     ) -> None: ...
 
-    def check_rls_session_lookup_owners(self, views: typing.Sequence[str]) -> None: ...
+    def check_rls_access_set_owners(self, views: typing.Sequence[str]) -> None: ...
 
-    def drop_rls_session_lookup(
+    def drop_rls_access_set(
         self,
         kind: str,
         name: str,
@@ -527,20 +527,20 @@ def _render_access_set_op(
     )
 
 
-@autogenerate.renderers.dispatch_for(CheckSessionLookupOwnersOp)
-def render_check_rls_session_lookup_owners(
-    autogen_context: autogenerate_api.AutogenContext, op: CheckSessionLookupOwnersOp
+@autogenerate.renderers.dispatch_for(CheckAccessSetOwnersOp)
+def render_check_rls_access_set_owners(
+    autogen_context: autogenerate_api.AutogenContext, op: CheckAccessSetOwnersOp
 ) -> str:
     _add_rls_imports(autogen_context)
     return (
-        "typing.cast(alembic_ops.RLSOp, op).check_rls_session_lookup_owners("
+        "typing.cast(alembic_ops.RLSOp, op).check_rls_access_set_owners("
         f"{list(op.views)!r})"
     )
 
 
-@autogenerate.renderers.dispatch_for(CreateSessionLookupOp)
-def render_create_rls_session_lookup(
-    autogen_context: autogenerate_api.AutogenContext, op: CreateSessionLookupOp
+@autogenerate.renderers.dispatch_for(CreateAccessSetOp)
+def render_create_rls_access_set(
+    autogen_context: autogenerate_api.AutogenContext, op: CreateAccessSetOp
 ) -> str:
     return _render_access_set_op(autogen_context, "create_rls_access_set", op)
 
@@ -1039,7 +1039,7 @@ def _scheduled_drops(
 def _owner_check_op(
     autogen_context: autogenerate_api.AutogenContext,
     upgrade_ops: migrate_ops.UpgradeOps,
-    lookup_creates: typing.Sequence[CreateSessionLookupOp],
+    set_creates: typing.Sequence[CreateAccessSetOp],
 ) -> list[migrate_ops.MigrateOperation]:
     """The check of the views' owners, if the migration creates views or
     changes whether row level security is enabled or forced on tables."""
@@ -1047,13 +1047,13 @@ def _owner_check_op(
         ddl.qualified_name
         for metadata in _metadatas(autogen_context)
         if "rls_policies" in metadata.info
-        for ddl in lookup.helper_ddls(metadata)
-        if ddl.kind is lookup.HelperKind.view
+        for ddl in access_set.access_set_ddls(metadata)
+        if ddl.kind is access_set.AccessSetKind.view
     ]
     if not views:
         return []
     creates_views = any(
-        op.kind == lookup.HelperKind.view.value for op in lookup_creates
+        op.kind == access_set.AccessSetKind.view.value for op in set_creates
     )
     changes_rls = any(
         isinstance(sub_op, EnableRlsOp | DisableRlsOp)
@@ -1063,7 +1063,7 @@ def _owner_check_op(
     )
     if not (creates_views or changes_rls):
         return []
-    return [CheckSessionLookupOwnersOp(views)]
+    return [CheckAccessSetOwnersOp(views)]
 
 
 @_register_late_schema_comparator
@@ -1105,10 +1105,10 @@ def reorder_policy_operations(
     set_creates, set_drops, late_set_drops = _access_set_ops(
         autogen_context, upgrade_ops
     )
-    owner_check = _owner_check_op(autogen_context, upgrade_ops, lookup_creates)
+    owner_check = _owner_check_op(autogen_context, upgrade_ops, set_creates)
     if not changes_schema:
-        top_level[:0] = [*lookup_creates, *function_creates]
-        top_level.extend([*lookup_drops, *late_lookup_drops, *function_drops])
+        top_level[:0] = [*set_creates, *function_creates]
+        top_level.extend([*set_drops, *late_set_drops, *function_drops])
         top_level.extend(owner_check)
         return
     drops: list[migrate_ops.MigrateOperation] = []

@@ -139,34 +139,34 @@ class EquivalenceTests(unittest.TestCase):
         """A view owned by a role subject to the policies of the tables it
         reads gives no benefit and evaluates them as that role: creating one
         fails, unless the role bypasses row level security."""
-        used = lookup.SessionLookup.from_sqla(
+        used = access_set.AccessSet.from_sqla(
             "owned",
             lambda p: sa.select(scenario.T_PROVIDER_PRACTICE.c.practice_id).where(
                 scenario.T_PROVIDER_PRACTICE.c.provider_id == p
             ),
             [scenario.PROVIDER_ID],
-            lookup.Strategy.view,
-            owner=scenario.LOOKUP_RLS_OWNER,
+            access_set.Strategy.view,
+            owner=scenario.ACCESS_SET_RLS_OWNER,
         )
-        ddl = typing.cast(lookup.HelperDDL, used.ddl)
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
         self._apply("baseline")
         with (
-            self.assertRaisesRegex(lookup.LookupOwnerError, "provider_practice"),
+            self.assertRaisesRegex(access_set.AccessSetOwnerError, "provider_practice"),
             self.engine.begin() as connection,
         ):
-            create_policies.create_lookup_helper(connection, ddl)
+            create_policies.create_access_set(connection, ddl)
         with self.engine.begin() as connection:
             connection.execute(
-                sa.text(f"ALTER ROLE {scenario.LOOKUP_RLS_OWNER} BYPASSRLS")
+                sa.text(f"ALTER ROLE {scenario.ACCESS_SET_RLS_OWNER} BYPASSRLS")
             )
         try:
             with self.engine.begin() as connection:
-                create_policies.create_lookup_helper(connection, ddl)
+                create_policies.create_access_set(connection, ddl)
                 connection.execute(sa.text(ddl.drop))
         finally:
             with self.engine.begin() as connection:
                 connection.execute(
-                    sa.text(f"ALTER ROLE {scenario.LOOKUP_RLS_OWNER} NOBYPASSRLS")
+                    sa.text(f"ALTER ROLE {scenario.ACCESS_SET_RLS_OWNER} NOBYPASSRLS")
                 )
 
     def test_create_policies_can_run_again(self) -> None:
@@ -425,13 +425,13 @@ class PolicyShapeTests(unittest.TestCase):
     def _owned_view_base(self, owner: str) -> type[orm.DeclarativeBase]:
         """provider_practice with its own policy, and note with a policy
         using a view of it owned by ``owner``."""
-        used = lookup.SessionLookup.from_sqla(
+        used = access_set.AccessSet.from_sqla(
             "owned_practices",
             lambda p: sa.select(scenario.T_PROVIDER_PRACTICE.c.practice_id).where(
                 scenario.T_PROVIDER_PRACTICE.c.provider_id == p
             ),
             [scenario.PROVIDER_ID],
-            lookup.Strategy.view,
+            access_set.Strategy.view,
             owner=owner,
         )
 
@@ -473,11 +473,11 @@ class PolicyShapeTests(unittest.TestCase):
                 )
             )
         with (
-            self.assertRaisesRegex(lookup.LookupOwnerError, "provider_practice"),
+            self.assertRaisesRegex(access_set.AccessSetOwnerError, "provider_practice"),
             self.engine.begin() as connection,
         ):
             create_policies.create_policies_no_commit(
-                self._owned_view_base(scenario.LOOKUP_RLS_OWNER), connection
+                self._owned_view_base(scenario.ACCESS_SET_RLS_OWNER), connection
             )
 
     def test_owning_the_tables_through_a_role_counts(self) -> None:
@@ -485,18 +485,18 @@ class PolicyShapeTests(unittest.TestCase):
         bypasses their RLS when it is not forced."""
         with self.engine.begin() as connection:
             scenario.drop_policies(connection)
-            connection.execute(sa.text("CREATE ROLE lookup_table_owner"))
+            connection.execute(sa.text("CREATE ROLE access_set_table_owner"))
             connection.execute(
-                sa.text("CREATE ROLE lookup_member IN ROLE lookup_table_owner")
+                sa.text("CREATE ROLE access_set_member IN ROLE access_set_table_owner")
             )
             connection.execute(
-                sa.text("GRANT CREATE ON SCHEMA public TO lookup_member")
+                sa.text("GRANT CREATE ON SCHEMA public TO access_set_member")
             )
             connection.execute(
-                sa.text("ALTER TABLE provider_practice OWNER TO lookup_table_owner")
+                sa.text("ALTER TABLE provider_practice OWNER TO access_set_table_owner")
             )
         try:
-            base = self._owned_view_base("lookup_member")
+            base = self._owned_view_base("access_set_member")
             base.metadata.info["rls_modes"]["provider_practice"] = policy.RlsMode.enable
             with self.engine.begin() as connection:
                 create_policies.create_policies_no_commit(base, connection)
@@ -504,9 +504,9 @@ class PolicyShapeTests(unittest.TestCase):
                 connection.execute(
                     sa.text("ALTER TABLE provider_practice FORCE ROW LEVEL SECURITY")
                 )
-                with self.assertRaises(lookup.LookupOwnerError):
+                with self.assertRaises(access_set.AccessSetOwnerError):
                     create_policies.create_policies_no_commit(
-                        self._owned_view_base("lookup_member"), connection
+                        self._owned_view_base("access_set_member"), connection
                     )
         finally:
             with self.engine.begin() as connection:
@@ -514,9 +514,9 @@ class PolicyShapeTests(unittest.TestCase):
                 connection.execute(
                     sa.text("ALTER TABLE provider_practice OWNER TO CURRENT_USER")
                 )
-                connection.execute(sa.text("DROP OWNED BY lookup_member"))
-                connection.execute(sa.text("DROP ROLE lookup_member"))
-                connection.execute(sa.text("DROP ROLE lookup_table_owner"))
+                connection.execute(sa.text("DROP OWNED BY access_set_member"))
+                connection.execute(sa.text("DROP ROLE access_set_member"))
+                connection.execute(sa.text("DROP ROLE access_set_table_owner"))
 
     def test_helpers_are_created_in_the_current_schema(self) -> None:
         """A helper of the same name elsewhere on the search_path (which
@@ -761,7 +761,7 @@ class AlembicTests(unittest.TestCase):
             [("CreateAccessSetOp", "VIEW"), ("DropAccessSetOp", "FUNCTION")],
         )
         # The view owners are checked last, once RLS is set.
-        self.assertIsInstance(ops[-1], alembic_ops.CheckSessionLookupOwnersOp)
+        self.assertIsInstance(ops[-1], alembic_ops.CheckAccessSetOwnersOp)
         drop_index = next(
             i for i, op in enumerate(ops) if isinstance(op, alembic_ops.DropAccessSetOp)
         )

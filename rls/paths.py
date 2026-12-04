@@ -22,7 +22,7 @@ side guarantees exists) are left out. Then:
 
 Views read the tables with their owner's privileges, which this package
 assumes bypass row level security (migrations run as an administrator;
-creating a view whose owner does not raises ``rls.lookup.LookupOwnerError``).
+creating a view whose owner does not raises ``rls.access_set.AccessSetOwnerError``).
 """
 
 import dataclasses
@@ -34,10 +34,10 @@ import warnings
 import sqlalchemy
 from sqlalchemy import orm
 
-from rls import lookup
+from rls import access_set
 from rls import policy
 
-LOOKUP_OWNER_KEY = "rls_lookup_owner"
+ACCESS_SET_OWNER_KEY = "rls_access_set_owner"
 # ``MetaData.info`` key: the policies declared on mapped tables, as declared.
 DECLARED_POLICIES_KEY = "rls_declared_policies"
 
@@ -127,7 +127,7 @@ class PathPolicy(policy.RelationshipPolicy):
     ``Policy.from_relationship``, once the mappers are configured."""
 
     path: tuple[str, ...] = ()
-    strategy: lookup.Strategy | None = None
+    strategy: access_set.Strategy | None = None
     column: str | None = None
 
     def _error(self, mapper: orm.Mapper, message: str) -> ValueError:
@@ -173,7 +173,7 @@ class PathPolicy(policy.RelationshipPolicy):
                     mapper, f"{target.class_.__name__} uses inheritance; use from_sqla"
                 )
             target_table = typing.cast(sqlalchemy.Table, target.local_table)
-            # The lookup reads the tables themselves: an aliased target or
+            # The access set reads the tables themselves: an aliased target or
             # association table would mix the alias's columns with them.
             if prop.target is not target_table or (
                 prop.secondary is not None
@@ -295,11 +295,11 @@ class PathPolicy(policy.RelationshipPolicy):
             )
         strategy = self.strategy
         owner = typing.cast(sqlalchemy.Table, mapper.local_table).metadata.info.get(
-            LOOKUP_OWNER_KEY
+            ACCESS_SET_OWNER_KEY
         )
         if strategy is None:
             strategy = self._auto_strategy(mapper, chain)
-        lookup_name = re.sub(
+        set_name = re.sub(
             r"[^a-z0-9_]",
             "_",
             "_".join(
@@ -319,12 +319,12 @@ class PathPolicy(policy.RelationshipPolicy):
                 .where(steps[-1].out_col == value)
             )
 
-        used = lookup.SessionLookup.from_sqla(
-            lookup_name,
+        used = access_set.AccessSet.from_sqla(
+            set_name,
             query,
             [arg],
             strategy,
-            owner=owner if strategy is lookup.Strategy.view else None,
+            owner=owner if strategy is access_set.Strategy.view else None,
             # Only the roles the policy applies to need the helper (a view
             # is only proven exact for them).
             grant_to=self.roles if self.roles is not None else ("PUBLIC",),
@@ -334,12 +334,12 @@ class PathPolicy(policy.RelationshipPolicy):
             expr=lambda: used.contains(start), condition_args=[], **common
         )
 
-    def _auto_strategy(self, mapper: orm.Mapper, chain: _Chain) -> lookup.Strategy:
+    def _auto_strategy(self, mapper: orm.Mapper, chain: _Chain) -> access_set.Strategy:
         if all(_is_unique(step.out_col) for step in chain.steps):
-            return lookup.Strategy.function
+            return access_set.Strategy.function
         reason = self._unprovable(mapper, chain)
         if reason is None:
-            return lookup.Strategy.view
+            return access_set.Strategy.view
         warnings.warn(
             f"RLS path policy {list(self.path)} on "
             f"{mapper.local_table.description!r} is written inline (no planning "
@@ -349,7 +349,7 @@ class PathPolicy(policy.RelationshipPolicy):
             PathPolicyWarning,
             stacklevel=2,
         )
-        return lookup.Strategy.inline
+        return access_set.Strategy.inline
 
     def _unprovable(self, mapper: orm.Mapper, chain: _Chain) -> str | None:
         """Why a view, which ignores the policies of the tables it reads,

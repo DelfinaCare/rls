@@ -50,12 +50,12 @@ cross-table policies:
     The relationship rules declared with ``Policy.from_path`` /
     ``Policy.from_primary_key``, which choose the strategy themselves; the
     rules that are not paths (linked account write permissions, account
-    chains) are function lookups, as in ``mixed``.
+    chains) are function access sets, as in ``mixed``.
 ``auto_inline``
     The same declarations with ``strategy=Strategy.inline`` for the paths.
 
 (A view owned by a role that is subject to the policies of the tables it
-reads, ``LOOKUP_RLS_OWNER`` here, raises ``rls.lookup.LookupOwnerError``.)
+reads, ``ACCESS_SET_RLS_OWNER`` here, raises ``rls.access_set.AccessSetOwnerError``.)
 """
 
 import dataclasses
@@ -224,7 +224,7 @@ def _access_set_rules(variant: str) -> Rules:
                     "security_definer": True,
                 }
             case "view":
-                return {"strategy": lookup.Strategy.view}
+                return {"strategy": access_set.Strategy.view}
             case "mixed":
                 large = name == "provider_patients"
                 return {
@@ -352,8 +352,8 @@ def _path_policies(
     table: sa.TableClause,
     account_col: str,
     resource: str,
-    rules: Lookups,
-    strategy: lookup.Strategy | None,
+    rules: Rules,
+    strategy: access_set.Strategy | None,
 ) -> list[typing.Any]:
     """The policies of _patient_data_policies, with the relationship rules
     declared as paths (``to_account`` leads from the table to its account)."""
@@ -391,11 +391,11 @@ def _path_policies(
 def build(variant: str) -> type[orm.DeclarativeBase]:
     """Declare the scenario's models with the given variant's policies."""
     auto = variant in ("auto", "auto_inline")
-    strategy = lookup.Strategy.inline if variant == "auto_inline" else None
+    strategy = access_set.Strategy.inline if variant == "auto_inline" else None
     if variant == "baseline":
-        rules = _baseline_lookups()
+        rules = _baseline_rules()
     else:
-        rules = _session_lookups("function" if auto else variant)
+        rules = _access_set_rules("function" if auto else variant)
     path = functools.partial(policy.Policy.from_path, strategy=strategy)
 
     class Base(orm.DeclarativeBase):
@@ -753,7 +753,7 @@ def create_schema(admin: sa.Connection, sizes: Sizes) -> None:
     )
     # Tests make this role own views, which the superuser can only do while
     # it may create objects in the schema.
-    admin.execute(sa.text(f"GRANT CREATE ON SCHEMA public TO {LOOKUP_RLS_OWNER}"))
+    admin.execute(sa.text(f"GRANT CREATE ON SCHEMA public TO {ACCESS_SET_RLS_OWNER}"))
     admin.execute(sa.text("ANALYZE"))
 
 

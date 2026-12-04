@@ -618,7 +618,7 @@ class Policy(pydantic.BaseModel):
         rows on the path, not what the session may see of the tables in
         between.
 
-        ``strategy`` (an ``rls.lookup.Strategy``) defaults to choosing one
+        ``strategy`` (an ``rls.access_set.Strategy``) defaults to choosing one
         from the path (see ``rls.paths``): a comparison on the row itself
         when the path needs no other table, a function when it yields at
         most one key per session, a view when it can be larger and the

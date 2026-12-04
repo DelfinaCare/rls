@@ -53,7 +53,7 @@ _NAME_PATTERN = re.compile(r"[a-z_][a-z0-9_]*")
 VIEW_KEY_COLUMN = "set_key"
 
 
-class LookupOwnerError(RuntimeError):
+class AccessSetOwnerError(RuntimeError):
     """A view helper's owner is subject to the row level security of a table
     the view reads."""
 
@@ -76,8 +76,8 @@ _VIEW_OWNER_CHECK = (
 )
 
 
-def check_view_owner(connection: sqlalchemy.Connection, ddl: HelperDDL) -> None:
-    """Raise ``LookupOwnerError`` if the view ``ddl`` created is owned by a
+def check_view_owner(connection: sqlalchemy.Connection, ddl: AccessSetDDL) -> None:
+    """Raise ``AccessSetOwnerError`` if the view ``ddl`` created is owned by a
     role subject to the policies of the tables it reads.
 
     Run it once the tables have their final row level security settings.
@@ -87,7 +87,7 @@ def check_view_owner(connection: sqlalchemy.Connection, ddl: HelperDDL) -> None:
     role.  This package assumes migrations run as an administrator, or that
     ``owner`` names a role with BYPASSRLS.
     """
-    if ddl.kind is HelperKind.view:
+    if ddl.kind is AccessSetKind.view:
         check_view_owners(connection, [ddl.qualified_name])
 
 
@@ -103,8 +103,8 @@ def check_view_owners(
         )
         if not tables:
             continue
-        raise LookupOwnerError(
-            f"The owner of session lookup view {view} is subject "
+        raise AccessSetOwnerError(
+            f"The owner of access set view {view} is subject "
             f"to the row level security of {tables}. Create it as an "
             "administrator (a superuser or a role with BYPASSRLS), or pass an "
             "owner that bypasses row level security."
@@ -265,7 +265,7 @@ class AccessSet:
         session can access, e.g. the ids of the patients of the current
         provider's practices.  It must filter on the context values, and
         should return only what the policies of the tables it reads would
-        let the session see (see the README).  A lookup returns no keys
+        let the session see (see the README).  An access set returns no keys
         while any of its context values is unset (``contains`` is then false).
 
         ``name`` is a lowercase identifier.  The database object is named
@@ -330,7 +330,7 @@ class AccessSet:
         select = select.with_only_columns(
             key.label(VIEW_KEY_COLUMN), maintain_column_froms=True
         )
-        if lookups_in(select):
+        if access_sets_in(select):
             raise ValueError(
                 f"The query of access set {name!r} uses another session "
                 "access set; nested access sets are not supported. Write the inner "
@@ -445,12 +445,12 @@ class AccessSet:
                 "to the policy's table, e.g. sqlalchemy.table('notes', "
                 "sqlalchemy.column('account_id')).c.account_id"
             )
-        # The lookup matches nothing while a context value is unset.  The
-        # check comes first in an AND, so Postgres skips the lookup when it
+        # The access set matches nothing while a context value is unset.  The
+        # check comes first in an AND, so Postgres skips the access set when it
         # fails, and index scans in it never see the NULL (GIN rejects some
         # array searches containing NULLs); it also covers queries that
         # return rows from no input rows (an aggregate without GROUP BY).
-        # It is part of the policy rather than of the lookup's query: a
+        # It is part of the policy rather than of the access set's query: a
         # condition without column references in a query that joins several
         # tables makes Postgres plan the joins far longer (20x for 8 tables).
         guards = [

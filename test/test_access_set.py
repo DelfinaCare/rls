@@ -93,12 +93,12 @@ class RenderTests(unittest.TestCase):
 
     def test_the_unset_check_is_part_of_the_policy(self) -> None:
         """contains() is false while a context value is unset; the check is
-        outside the lookup's query (in a query joining several tables it
+        outside the access set's query (in a query joining several tables it
         would make Postgres plan the joins far longer), and first, so the
-        lookup does not run."""
-        for strategy in lookup.Strategy:
+        access set does not run."""
+        for strategy in access_set.Strategy:
             with self.subTest(strategy):
-                used = _lookup(strategy)
+                used = _access_set(strategy)
                 self.assertNotIn("IS NOT NULL", used.query_sql)
                 expr = _policy(used).expr
                 self.assertIn(f"OR ({SETTING} IS NOT NULL AND ", expr)
@@ -174,7 +174,7 @@ class RenderTests(unittest.TestCase):
         self.assertTrue(
             _policy(used).expr.endswith(
                 f"IS NOT NULL AND coalesce(notes.account_id IN "
-                f"(SELECT {used.helper_name}()), false))"
+                f"(SELECT {used.object_name}()), false))"
             )
         )
 
@@ -243,7 +243,7 @@ class PolicyIntegrationTests(unittest.TestCase):
             condition_args=[],
             cmd=policy.Command.select,
         )
-        self.assertEqual(p.lookups, (used, other))
+        self.assertEqual(p.access_sets, (used, other))
         self.assertIn(" AND NOT (", p.expr)
         self.assertIn("IS NOT NULL AND (EXISTS (SELECT 1", p.expr)
 
