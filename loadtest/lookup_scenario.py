@@ -51,12 +51,15 @@ cross-table policies:
     ``Policy.from_primary_key``, which choose the strategy themselves; the
     rules that are not paths (linked account write permissions, account
     chains) are function lookups, as in ``mixed``.
+``auto_inline``
+    The same declarations with ``strategy=Strategy.inline`` for the paths.
 
 (A view owned by a role that is subject to the policies of the tables it
 reads, ``LOOKUP_RLS_OWNER`` here, raises ``rls.lookup.LookupOwnerError``.)
 """
 
 import dataclasses
+import functools
 import hashlib
 import typing
 
@@ -78,6 +81,7 @@ VARIANTS = (
     "view",
     "mixed",
     "auto",
+    "auto_inline",
 )
 APP_ROLE = "lookup_app"
 LOOKUP_RLS_OWNER = "lookup_rls_owner"
@@ -346,11 +350,12 @@ def _path_policies(
     account_col: str,
     resource: str,
     rules: Lookups,
+    strategy: lookup.Strategy | None,
 ) -> list[typing.Any]:
     """The policies of _patient_data_policies, with the relationship rules
     declared as paths (``to_account`` leads from the table to its account)."""
     col = table.c[account_col]
-    path = policy.Policy.from_path
+    path = functools.partial(policy.Policy.from_path, strategy=strategy)
     return [
         path(*to_account, condition_arg=ACCOUNT_ID, name="owner")
         if to_account
@@ -382,12 +387,13 @@ def _path_policies(
 
 def build(variant: str) -> type[orm.DeclarativeBase]:
     """Declare the scenario's models with the given variant's policies."""
-    auto = variant == "auto"
+    auto = variant in ("auto", "auto_inline")
+    strategy = lookup.Strategy.inline if variant == "auto_inline" else None
     if variant == "baseline":
         rules = _baseline_lookups()
     else:
         rules = _session_lookups("function" if auto else variant)
-    path = policy.Policy.from_path
+    path = functools.partial(policy.Policy.from_path, strategy=strategy)
 
     class Base(orm.DeclarativeBase):
         pass
@@ -484,7 +490,7 @@ def build(variant: str) -> type[orm.DeclarativeBase]:
         )
         linkages: orm.Mapped[list[AccountLinkage]] = orm.relationship(viewonly=True)
         __rls_policies__: typing.ClassVar = (
-            _path_policies((), T_ACCOUNT, "id", "account", rules)
+            _path_policies((), T_ACCOUNT, "id", "account", rules, strategy)
             if auto
             else _patient_data_policies(T_ACCOUNT, "id", "account", rules)
         )
@@ -585,7 +591,7 @@ def build(variant: str) -> type[orm.DeclarativeBase]:
         body: orm.Mapped[str]
         account: orm.Mapped[Account] = orm.relationship(viewonly=True)
         __rls_policies__: typing.ClassVar = (
-            _path_policies(("account",), T_NOTE, "account_id", "note", rules)
+            _path_policies(("account",), T_NOTE, "account_id", "note", rules, strategy)
             if auto
             else _patient_data_policies(T_NOTE, "account_id", "note", rules)
         )

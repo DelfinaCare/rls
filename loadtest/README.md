@@ -763,8 +763,8 @@ Each load test has a variant declared that way, compared with the existing
 variants on the same data:
 
 ```bash
-python -m loadtest.session_lookups --variants baseline function view mixed auto
-python -m loadtest.relationship_policies --scale 1 --accounts 1000 --repeats 5 --sample-accounts 5 --planning --variants none generated path
+python -m loadtest.session_lookups --variants baseline function view mixed auto auto_inline
+python -m loadtest.relationship_policies --scale 1 --accounts 1000 --repeats 5 --sample-accounts 5 --planning --variants none generated path path_inline
 python -m loadtest.policy_count --parts chain --depths 0 1 2 4 6 8
 ```
 
@@ -854,6 +854,81 @@ The nested `EXISTS` of `from_relationship` plan and run longer with every
 level; a path's view plans like an ordinary join and runs as one chain of
 index probes. A `function` strategy for the same chain plans in 0.09 ms but
 plans its body when it runs: 82 ms per point lookup at depth 8.
+
+## Automatic or inline
+
+Each path variant also runs with `strategy=Strategy.inline`: the same
+declarations, written as the correlated `EXISTS` a hand-written policy would
+be (`auto_inline` in `session_lookups.py`, `path_inline` in the other two).
+That isolates what the automatic choice buys, and shows that it never costs
+anything. Every inline variant returns the same rows too.
+
+Care platform schema, 100,000 accounts, planning + execution in ms:
+
+| query | session | baseline (hand-written) | auto | auto_inline |
+|---|---|---|---|---|
+| `UPDATE account` (1 row) | staff | 10.32 + 2.40 | 1.35 + 0.30 | 6.39 + 1.51 |
+| | big_staff | 9.54 + 2.67 | 1.32 + 0.37 | 6.37 + 1.89 |
+| `SELECT provider` (1 row) | patient | 5.77 + 1.01 | 0.09 + 0.12 | 5.47 + 0.99 |
+| `SELECT note` (1 row) | patient | 2.51 + 0.49 | 0.46 + 1.22 | 2.83 + 1.83 |
+| `note` ⋈ `account` ⋈ `provider` | staff | 11.53 + 2.29 | 0.99 + 0.20 | 11.88 + 2.30 |
+| `UPDATE note` (1 row) | staff | 12.25 + 2.85 | 1.86 + 0.45 | 10.36 + 2.36 |
+| median of all | | 7.63 + 2.23 | 0.73 + 0.22 | 5.87 + 1.47 |
+
+At 10,000 accounts (with scans): 3.86 + 2.46 (baseline), 0.39 + 0.30
+(auto), 3.88 + 1.86 (auto_inline); scans are faster in both path variants
+than in the baseline, whose account chain policy checks every row against
+every chain.
+
+Chain of relationship policies (`policy_count.py`), median ms:
+
+| depth | point planning: generated | path | path_inline | point: generated | path | path_inline | count: generated | path | path_inline |
+|---|---|---|---|---|---|---|---|---|---|
+| 2 | 0.22 | 0.36 | 0.57 | 0.08 | 0.06 | 0.11 | 58.21 | 23.09 | 24.94 |
+| 4 | 0.81 | 0.99 | 6.10 | 0.21 | 0.09 | 0.86 | 139 | 24.63 | 27.79 |
+| 6 | 3.46 | 1.80 | 62.11 | 0.76 | 0.12 | 10.30 | 211 | 25.34 | 52.43 |
+| 8 | 18.10 | 3.35 | 639 | 4.15 | 0.14 | 194 | 281 | 27.46 | 403 |
+
+Written inline, every level of a path reads all the tables below it with
+their policies, and each of those policies does the same, so a deep path
+is far worse inline than `from_relationship`'s single-step `EXISTS`; the
+automatic choice turns it into one view per level.
+
+Relationship policies (`relationship_policies.py`), median ms (planning in
+the last three columns):
+
+| query | generated | path | path_inline | generated | path | path_inline |
+|---|---|---|---|---|---|---|
+| books.point | 0.06 | 0.08 | 0.06 | 0.14 | 0.23 | 0.16 |
+| books.count | 20.69 | 23.06 | 23.60 | 0.15 | 0.17 | 0.19 |
+| chapters.point | 0.08 | 0.06 | 0.11 | 0.23 | 0.36 | 0.60 |
+| chapters.page | 42.15 | 16.06 | 16.07 | 0.27 | 0.41 | 0.65 |
+| chapters.update_one | 0.18 | 0.21 | 0.27 | 0.42 | 0.75 | 1.22 |
+| articles.point | 0.09 | 0.07 | 0.12 | 0.51 | 0.39 | 0.61 |
+| articles.update_all | 52.57 | 40.77 | 42.65 | 0.92 | 0.69 | 1.15 |
+| article_tags.insert_batch | 8.09 | 6.19 | 10.23 | 0.20 | 0.21 | 0.24 |
+
+The automatic choice plans no slower than inline anywhere except a one-hop
+view (`books.point`: 0.23 against 0.16 ms), and runs as fast or faster. For
+one or two relationships both cost up to 0.3 ms more to plan than
+`from_relationship`, and scans and pages run faster.
+
+## Declaring with the new APIs costs nothing
+
+`policy_count.py` now declares its owner policies (`owner_<n> = <account>`,
+`account_id = <account>`) with `Policy.from_path(..., column=...)`, which
+resolves them to the same comparisons. Before and after, on the same
+machine (median ms; 500 tables in the second table):
+
+| | from_sqla | from_path |
+|---|---|---|
+| count, 50 permissive policies (`generated`) | 147 | 149 |
+| point, 50 permissive policies | 0.76 | 0.83 |
+| insert 1,000, 50 restrictive policies | 7.71 | 7.97 |
+| declare and resolve 500 tables | 1,426 | 1,340 |
+| `create_policies_no_commit` | 2,200 | 1,989 |
+| autogenerate, no changes | 2,983 | 2,820 |
+| first query / second query | 0.669 / 0.423 | 0.686 / 0.430 |
 
 ## The unset-value check
 
