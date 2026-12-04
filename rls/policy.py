@@ -604,12 +604,14 @@ class Policy(pydantic.BaseModel):
         whose id is the context value ``staff_id``.
         Each name is a relationship of the model the previous one leads to.
         The last model's primary key is compared with the context value, or
-        its ``column`` if given (``Policy.from_path("author",
-        condition_arg=account_id, column="account_id")``: a book is accessible
-        when its author's ``account_id`` is the session's; with no path, the
-        table's own column).  Like ``from_relationship(..., condition_arg=...)``,
-        the policy follows
-        the rows on the path, not what the session may see of the tables in
+        its ``column`` if given: on ``Book``, whose ``author`` relationship
+        leads to ``Author``, which has an ``owner_id`` column,
+        ``Policy.from_path("author", condition_arg=owner_id,
+        column="owner_id")`` makes a book accessible when
+        ``Author.owner_id`` equals the context value ``owner_id``.  With no
+        path, the table's own ``column`` is compared.  Like
+        ``from_relationship(..., condition_arg=...)``, the policy follows the
+        rows on the path, not what the session may see of the tables in
         between.
 
         ``strategy`` (an ``rls.lookup.Strategy``) defaults to choosing one

@@ -317,7 +317,7 @@ class Account(Base):
     ]  # id = <account_id>
 ```
 
-Each name is a relationship of the model the previous one leads to (many-to-one, one-to-many or many-to-many through an association table, each joining on one column). The last model's primary key is compared with the context value, or its `column` (`Policy.from_path("author", condition_arg=account_id, column="account_id")`: a book is accessible when its author's `account_id` is the session's). With no path, the table's own primary key (`from_primary_key`) or `column` is compared.
+Each name is a relationship of the model the previous one leads to (many-to-one, one-to-many or many-to-many through an association table, each joining on one column). The last model's primary key is compared with the context value, or its `column`: on `Book`, whose `author` relationship leads to `Author`, which has an `owner_id` column, `Policy.from_path("author", condition_arg=owner_id, column="owner_id")` makes a book accessible when `Author.owner_id` equals the context value `owner_id`. With no path, the table's own primary key (`from_primary_key`) or `column` is compared.
 
 Like `from_relationship(..., condition_arg=...)`, a path policy follows the rows on the path, not what the session may see of the tables in between. The library turns the path into equalities and leaves out tables that only pass a key through (entered and left by their primary key, whose row a foreign key guarantees): `notes → accounts → practices → staff` reads only `user_practice ⋈ provider_practice`, and `Policy.from_path("account", ...)` is just `notes.account_id = <account_id>`. Then, unless `strategy=` is given:
 
