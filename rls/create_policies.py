@@ -1,3 +1,6 @@
+import re
+import typing
+
 import sqlalchemy
 from sqlalchemy import engine
 from sqlalchemy import orm
@@ -18,6 +21,36 @@ def _split_table_name(
     return tablename, schemaname or None
 
 
+def _drop_earlier_versions(
+    connection: engine.Connection,
+    tablename: str,
+    schemaname: str | None,
+    policies: typing.Sequence[typing.Any],
+) -> None:
+    hash_pattern = (
+        f"[{policy_module._POLICY_HASH_ALPHABET}]"
+        f"{{{policy_module._POLICY_HASH_LENGTH}}}"
+    )
+    current = {p.name for p in policies}
+    versions = [
+        re.compile(re.escape(p.name.rsplit("_", 1)[0]) + "_" + hash_pattern)
+        for p in policies
+        if not isinstance(p, policy_module.ExternalPolicy)
+    ]
+    existing = connection.execute(
+        sqlalchemy.text(
+            "SELECT polname FROM pg_policy WHERE polrelid = to_regclass(:table)"
+        ),
+        {"table": policy_module.quote_table(tablename, schemaname)},
+    ).scalars()
+    quoted_table = policy_module.quote_table(tablename, schemaname).replace(":", "\\:")
+    for name in existing:
+        if name in current or not any(v.fullmatch(name) for v in versions):
+            continue
+        quoted = policy_module.quote_identifier(name).replace(":", "\\:")
+        connection.execute(sqlalchemy.text(f"DROP POLICY {quoted} ON {quoted_table}"))
+
+
 def create_policies_no_commit(
     Base: type[orm.DeclarativeMeta | orm.DeclarativeBase],
     connection: engine.Connection,
@@ -26,8 +59,10 @@ def create_policies_no_commit(
 
     ``Base`` must have been registered with ``rls.register.base_wrapper``.
     This is idempotent: each policy is dropped (if it exists) before it is
-    created, so it can be called again to re-apply the policies.  Policies
-    that are no longer declared are not dropped.  Transaction control is
+    created, so it can be called again to re-apply the policies.  Earlier
+    versions of the declared policies (the same name with another hash of
+    the definition) are dropped; other policies that are no longer declared
+    are not.  Transaction control is
     left to the caller, e.g. wrap the call in ``connection.begin()``.
     """
     if "rls_policies" not in Base.metadata.info:
@@ -64,6 +99,10 @@ def create_policies_no_commit(
         )
         stmt = sqlalchemy.text(f"ALTER TABLE {quoted_table} {force} ROW LEVEL SECURITY")
         connection.execute(stmt)
+        # Earlier versions of the declared policies: the same base name with
+        # another hash of the definition.  Left in place, an older, wider
+        # version would keep granting what the new one no longer does.
+        _drop_earlier_versions(connection, tablename, schemaname, rls_settings)
         # policies (external policies are managed elsewhere)
         for policy in rls_settings:
             if isinstance(policy, policy_module.ExternalPolicy):
@@ -126,5 +165,9 @@ def create_access_set(
     if not exists:
         for statement in ddl.statements:
             connection.execute(sqlalchemy.text(statement.replace(":", "\\:")))
+    else:
+        # The name is predictable: an object another role created under it
+        # would be trusted to return the right keys.
+        access_set_module.check_object_owner(connection, ddl)
     if check_owner:
         access_set_module.check_view_owner(connection, ddl)

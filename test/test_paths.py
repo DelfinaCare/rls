@@ -527,6 +527,14 @@ class StrategyTests(unittest.TestCase):
         self.assertTrue(paths._references(source.c.plain, target.c.id))
         # NOT VALID leaves the rows already in the table unchecked.
         self.assertFalse(paths._references(source.c.unchecked, target.c.id))
+        # INITIALLY DEFERRED makes it deferrable in Postgres.
+        later = sa.Table(
+            "later",
+            metadata,
+            sa.Column("t", sa.Integer),
+            sa.ForeignKeyConstraint(["t"], ["target.id"], initially="DEFERRED"),
+        )
+        self.assertFalse(paths._references(later.c.t, target.c.id))
         self.assertFalse(paths._references(source.c.deferred, target.c.id))
         self.assertFalse(paths._references(source.c.a, target.c.id))
 
@@ -574,6 +582,41 @@ class StrategyTests(unittest.TestCase):
             ]
 
         with self.assertRaisesRegex(ValueError, "alias"):
+            policy.resolved_policies(Base.metadata)
+
+    def test_joins_on_other_tables_columns_are_rejected(self) -> None:
+        """A relationship whose join uses a column of a third table would
+        read that table without checking its policies."""
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class Secret(Base):
+            __tablename__ = "secret"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+
+        class Owner(Base):
+            __tablename__ = "owner"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+
+        class Item(Base):
+            __tablename__ = "item"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            secret_id: orm.Mapped[int] = orm.mapped_column()
+            owner: orm.Mapped[Owner] = orm.relationship(
+                Owner,
+                primaryjoin=lambda: (
+                    sa.orm.foreign(Item.secret_id) == sa.orm.remote(Secret.id)
+                ),
+                viewonly=True,
+            )
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path("owner", condition_arg=STAFF_ID)
+            ]
+
+        with self.assertRaisesRegex(ValueError, "must join on a column of 'owner'"):
             policy.resolved_policies(Base.metadata)
 
     def test_unprotected_association_tables_are_rejected(self) -> None:

@@ -76,6 +76,55 @@ _VIEW_OWNER_CHECK = (
 )
 
 
+def check_object_owner(connection: sqlalchemy.Connection, ddl: AccessSetDDL) -> None:
+    """Raise ``AccessSetOwnerError`` unless the existing object ``ddl``
+    creates is owned by its ``owner``, or, without one, by an administrator
+    (a superuser or a role with BYPASSRLS), as the objects this package
+    creates are.
+
+    Object names are predictable, so a role allowed to create objects in the
+    schema could otherwise create one first, returning any keys.
+    """
+    if ddl.kind is AccessSetKind.function:
+        found = (
+            "SELECT r.rolname, r.rolsuper OR r.rolbypassrls FROM pg_proc o "
+            "JOIN pg_roles r ON r.oid = o.proowner "
+            "WHERE o.oid = CAST(:name AS regprocedure)"
+        )
+        name = f"{ddl.qualified_name}()"
+    else:
+        found = (
+            "SELECT r.rolname, r.rolsuper OR r.rolbypassrls FROM pg_class o "
+            "JOIN pg_roles r ON r.oid = o.relowner "
+            "WHERE o.oid = CAST(:name AS regclass)"
+        )
+        name = ddl.qualified_name
+    owner, administrator = connection.execute(
+        sqlalchemy.text(found), {"name": name}
+    ).one()
+    expected = _owner_name(ddl.create)
+    if (owner == expected) if expected is not None else administrator:
+        return
+    raise AccessSetOwnerError(
+        f"The existing access set object {name} is owned by {owner!r}, "
+        + (
+            f"not {expected!r}"
+            if expected is not None
+            else "which is not an administrator"
+        )
+        + ", so this package did not create it. Drop it as an administrator."
+    )
+
+
+def _owner_name(create: abc.Sequence[str]) -> str | None:
+    """The role an ``ALTER ... OWNER TO`` statement of ``create`` names."""
+    for statement in create:
+        if statement.startswith("ALTER ") and " OWNER TO " in statement:
+            role = statement.rsplit(" OWNER TO ", 1)[1]
+            return role[1:-1].replace('""', '"') if role.startswith('"') else role
+    return None
+
+
 def check_view_owner(connection: sqlalchemy.Connection, ddl: AccessSetDDL) -> None:
     """Raise ``AccessSetOwnerError`` if the view ``ddl`` created is owned by a
     role subject to the policies of the tables it reads.
@@ -345,14 +394,38 @@ class AccessSet:
         # one costs nothing, and Postgres still flattens the derived table.
         # A NULL key never matches a membership test, so dropping NULL keys
         # changes nothing else.
+        #
+        # A view reads its tables with its owner's privileges, so it also
+        # returns nothing to a role that may not select from all of them (as
+        # the inline subquery would fail).  The tables are cast to regclass
+        # when the view is created, so the caller's search_path cannot
+        # substitute others.  (A SECURITY DEFINER function cannot check: in
+        # it, the current role is its owner; only grant_to limits callers.)
+        conditions: list[typing.Any] = [value.is_not(None) for value in values]
+        if strategy is Strategy.view:
+            # In a scalar subquery, evaluated once per statement.
+            conditions.append(
+                sqlalchemy.select(
+                    sql.and_(
+                        *(
+                            sql.func.pg_catalog.has_table_privilege(
+                                sql.cast(
+                                    sql.literal(
+                                        policy.quote_table(table.name, table.schema),
+                                        sqlalchemy.Text(),
+                                    ),
+                                    _REGCLASS,
+                                ),
+                                "SELECT",
+                            )
+                            for table in _tables_read(select)
+                        )
+                    )
+                ).scalar_subquery()
+            )
         keys = select.subquery(f"{_OBJECT_PREFIX}keys")
         guarded = sqlalchemy.select(keys.c[VIEW_KEY_COLUMN]).where(
-            sql.case(
-                (
-                    sql.and_(*(value.is_not(None) for value in values)),
-                    keys.c[VIEW_KEY_COLUMN],
-                )
-            ).is_not(None)
+            sql.case((sql.and_(*conditions), keys.c[VIEW_KEY_COLUMN])).is_not(None)
         )
         query_sql = str(
             guarded.compile(
@@ -559,6 +632,27 @@ class AccessSet:
                     .exists()
                 )
         raise AssertionError(self.strategy)
+
+
+class _RegClass(sqlalchemy.types.UserDefinedType):
+    cache_ok = True
+
+    def get_col_spec(self, **kw: typing.Any) -> str:
+        return "regclass"
+
+
+_REGCLASS = _RegClass()
+
+
+def _tables_read(query: selectable.Select) -> list[sqlalchemy.TableClause]:
+    """The tables ``query`` reads, at any depth, in a stable order."""
+    tables: dict[tuple[str | None, str], sqlalchemy.TableClause] = {}
+    for element in visitors.iterate(query):
+        if isinstance(element, sqlalchemy.TableClause) and not isinstance(
+            element, selectable.Alias
+        ):
+            tables.setdefault((element.schema, element.name), element)
+    return [tables[key] for key in sorted(tables, key=lambda k: (k[0] or "", k[1]))]
 
 
 def _from_names(query: selectable.Select) -> set[str]:

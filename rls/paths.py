@@ -47,6 +47,9 @@ DECLARED_POLICIES_KEY = "rls_declared_policies"
 # over, so whose row level security the database must not apply beyond what
 # the models declare (see ``check_relied_tables``).
 RELIED_TABLES_KEY = "rls_path_relied_tables"
+# ``MetaData.info`` key: the foreign keys path policies left tables out by,
+# as (table, column, referenced table, referenced column).
+RELIED_KEYS_KEY = "rls_path_relied_keys"
 
 
 class PathAssumptionError(ValueError):
@@ -63,6 +66,17 @@ _RELIED_TABLE_STATE = (
 )
 
 
+_RELIED_KEY = (
+    "SELECT EXISTS (SELECT 1 FROM pg_constraint k "
+    "JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = k.conkey[1] "
+    "JOIN pg_attribute t ON t.attrelid = k.confrelid AND t.attnum = k.confkey[1] "
+    "WHERE k.contype = 'f' AND k.conrelid = to_regclass(:table) "
+    "AND k.confrelid = to_regclass(:target) AND cardinality(k.conkey) = 1 "
+    "AND a.attname = :column AND t.attname = :target_column "
+    "AND k.convalidated AND NOT k.condeferrable)"
+)
+
+
 def check_relied_tables(
     connection: sqlalchemy.Connection,
     metadata: sqlalchemy.MetaData,
@@ -73,11 +87,38 @@ def check_relied_tables(
     does not.
 
     Those tables declare no restrictive ``SELECT`` or ``ALL`` policy, or no
-    policy at all.  Alembic autogenerate drops policies that are no longer
+    policy at all, and the foreign keys tables were left out by are
+    validated and not deferrable.  Alembic autogenerate drops policies that are no longer
     declared and disables row level security on tables without policies;
     ``create_policies_no_commit`` does not, so it calls this.  ``policies``
     are the resolved policies by table.
     """
+
+    def quoted(fullname: str) -> str | None:
+        table = metadata.tables.get(fullname)
+        return None if table is None else policy.quote_table(table.name, table.schema)
+
+    for table_name, column, target_name, target_column in sorted(
+        metadata.info.get(RELIED_KEYS_KEY, ())
+    ):
+        source, target = quoted(table_name), quoted(target_name)
+        if source is None or target is None:
+            continue
+        if not connection.execute(
+            sqlalchemy.text(_RELIED_KEY),
+            {
+                "table": source,
+                "target": target,
+                "column": column,
+                "target_column": target_column,
+            },
+        ).scalar_one():
+            raise PathAssumptionError(
+                f"Path policies leave {target} out because {source}.{column} "
+                f"references it, but the database has no validated, "
+                "non-deferrable foreign key on that column, so a row could "
+                "reference a missing one. Add or VALIDATE the constraint."
+            )
     for fullname in sorted(metadata.info.get(RELIED_TABLES_KEY, ())):
         table = metadata.tables.get(fullname)
         if table is None:
@@ -155,7 +196,10 @@ def _references(column: sqlalchemy.Column, target: sqlalchemy.Column) -> bool:
     return any(
         fk.column is target
         and fk.constraint is not None
+        # INITIALLY DEFERRED makes the constraint deferrable in Postgres,
+        # with or without DEFERRABLE.
         and not fk.constraint.deferrable
+        and (fk.constraint.initially or "").upper() != "DEFERRED"
         and len(fk.constraint.elements) == 1
         and not fk.constraint.dialect_options["postgresql"]["not_valid"]
         for fk in column.foreign_keys
@@ -334,6 +378,11 @@ class PathPolicy(policy.RelationshipPolicy):
                         mapper, f"{name!r} must join on one column equality"
                     )
                 local, remote = pairs[0]
+                if remote.table is not target_table:
+                    raise self._error(
+                        mapper,
+                        f"{name!r} must join on a column of {target_table.fullname!r}",
+                    )
                 leave(typing.cast(sqlalchemy.Column, local))
                 steps.append([target_table, remote, None])
             else:
@@ -364,6 +413,16 @@ class PathPolicy(policy.RelationshipPolicy):
                 ):
                     raise self._error(
                         mapper, f"{name!r} must join on one column equality per side"
+                    )
+                if (
+                    pairs[0][1].table is not secondary
+                    or secondary_pairs[0][1].table is not secondary
+                    or secondary_pairs[0][0].table is not target_table
+                ):
+                    raise self._error(
+                        mapper,
+                        f"{name!r} must join {secondary.fullname!r} to "
+                        f"{target_table.fullname!r} on their own columns",
                     )
                 leave(typing.cast(sqlalchemy.Column, pairs[0][0]))
                 steps.append([secondary, pairs[0][1], secondary_pairs[0][1]])
@@ -401,13 +460,24 @@ class PathPolicy(policy.RelationshipPolicy):
                     if position + 1 < len(kept)
                     else None
                 )
-                if not (
-                    _references(previous, pk)
-                    or (following is not None and _references(following, pk))
-                ):
+                if _references(previous, pk):
+                    key = previous
+                elif following is not None and _references(following, pk):
+                    key = following
+                else:
                     continue
                 if self._hidden(mapper, raw, index) is not None:
                     continue
+                # The database must have that key too (check_relied_tables).
+                metadata = typing.cast(sqlalchemy.Table, mapper.local_table).metadata
+                metadata.info.setdefault(RELIED_KEYS_KEY, set()).add(
+                    (
+                        typing.cast(sqlalchemy.Table, key.table).fullname,
+                        key.name,
+                        step.table.fullname,
+                        pk.name,
+                    )
+                )
                 skipped.add(index)
                 changed = True
                 break

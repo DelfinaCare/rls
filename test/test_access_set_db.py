@@ -227,6 +227,63 @@ class EquivalenceTests(unittest.TestCase):
             # Declared policies explain it.
             paths.check_relied_tables(connection, metadata, {"practice": [object()]})
 
+    def test_earlier_versions_of_declared_policies_are_dropped(self) -> None:
+        """An earlier version of a policy (another hash of its definition)
+        could grant what the new one no longer does."""
+        base = scenario.build("auto")
+        declared = typing.cast(
+            policy.Policy, policy.resolved_policies(base.metadata)["note"][0]
+        )
+        earlier = declared.name.rsplit("_", 1)[0] + "_zzzzzzzz"
+        self._apply("auto")
+        with self.engine.begin() as connection:
+            for name in (earlier, "kept_by_hand"):
+                connection.execute(
+                    sa.text(f"CREATE POLICY {name} ON note FOR SELECT USING (true)")
+                )
+            create_policies.create_policies_no_commit(base, connection)
+            names = set(
+                connection.execute(
+                    sa.text(
+                        "SELECT polname FROM pg_policy WHERE polrelid = 'note'::regclass"
+                    )
+                ).scalars()
+            )
+            connection.execute(sa.text("DROP POLICY kept_by_hand ON note"))
+        self.assertNotIn(earlier, names)
+        self.assertIn("kept_by_hand", names)
+        self.assertIn(declared.name, names)
+
+    def test_left_out_tables_need_their_foreign_keys_in_the_database(self) -> None:
+        """A path leaves account out of note's policies because of a foreign
+        key; one added NOT VALID in the database could reference a missing
+        account."""
+        self._apply("auto")
+        with self.engine.connect() as connection:
+            constraint = connection.execute(
+                sa.text(
+                    "SELECT conname FROM pg_constraint WHERE contype = 'f' "
+                    "AND conrelid = 'note'::regclass "
+                    "AND confrelid = 'account'::regclass"
+                )
+            ).scalar_one()
+        with (
+            self.assertRaisesRegex(paths.PathAssumptionError, "note.account_id"),
+            self.engine.begin() as connection,
+        ):
+            connection.execute(
+                sa.text(f"ALTER TABLE note DROP CONSTRAINT {constraint}")
+            )
+            connection.execute(
+                sa.text(
+                    f"ALTER TABLE note ADD CONSTRAINT {constraint} FOREIGN KEY "
+                    "(account_id) REFERENCES account (id) NOT VALID"
+                )
+            )
+            create_policies.create_policies_no_commit(
+                scenario.build("auto"), connection
+            )
+
     def _drop_stale(self) -> None:
         with self.engine.begin() as connection:
             connection.execute(
@@ -311,6 +368,76 @@ class GrantTests(unittest.TestCase):
             for grant_to in (["PUBLIC"], [scenario.APP_ROLE]):
                 with self.subTest(strategy=strategy, grant_to=grant_to):
                     self.assertGreater(self._note_count(strategy, grant_to), 0)
+
+    def test_helpers_return_nothing_without_the_tables_privileges(self) -> None:
+        """Views read their tables with the owner's privileges; a role
+        granted the view but not the tables gets nothing, as reading the
+        tables would fail.  (Invoker functions read them as the caller.)"""
+        for strategy, definer, source in ((access_set.Strategy.view, False, "{name}"),):
+            with self.subTest(strategy=strategy):
+                used = access_set.AccessSet.from_sqla(
+                    "privileges",
+                    lambda provider: sa.select(
+                        scenario.T_PROVIDER_PRACTICE.c.practice_id
+                    ).where(scenario.T_PROVIDER_PRACTICE.c.provider_id == provider),
+                    [scenario.PROVIDER_ID],
+                    strategy,
+                    security_definer=definer,
+                )
+                ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+                with self.engine.begin() as connection:
+                    create_policies.create_access_set(connection, ddl)
+                staff = scenario.sessions()["staff"]
+                counts = {}
+                for role in (scenario.APP_ROLE, "access_set_other"):
+                    with self.engine.connect() as connection, connection.begin():
+                        scenario.set_session(connection, staff)
+                        connection.execute(sa.text(f"SET LOCAL ROLE {role}"))
+                        counts[role] = connection.execute(
+                            sa.text(
+                                "SELECT count(*) FROM "
+                                + source.format(name=ddl.qualified_name)
+                            )
+                        ).scalar_one()
+                self.assertGreater(counts[scenario.APP_ROLE], 0)
+                self.assertEqual(counts["access_set_other"], 0)
+
+    def test_objects_other_roles_created_under_the_name_are_rejected(self) -> None:
+        """Helper names are predictable: a role that may create objects could
+        create one first, returning any keys."""
+        used = access_set.AccessSet.from_sqla(
+            "planted",
+            lambda provider: sa.select(
+                scenario.T_PROVIDER_PRACTICE.c.practice_id
+            ).where(scenario.T_PROVIDER_PRACTICE.c.provider_id == provider),
+            [scenario.PROVIDER_ID],
+            access_set.Strategy.view,
+        )
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+        with self.engine.begin() as connection:
+            connection.execute(
+                sa.text("GRANT CREATE ON SCHEMA public TO access_set_other")
+            )
+            connection.execute(sa.text("SET LOCAL ROLE access_set_other"))
+            connection.execute(
+                sa.text(
+                    f"CREATE VIEW {ddl.qualified_name} (set_key) AS "
+                    "SELECT g FROM generate_series(1, 100) g"
+                )
+            )
+        self.addCleanup(self._drop_planted, ddl)
+        with (
+            self.assertRaisesRegex(access_set.AccessSetOwnerError, "access_set_other"),
+            self.engine.begin() as connection,
+        ):
+            create_policies.create_access_set(connection, ddl)
+
+    def _drop_planted(self, ddl: access_set.AccessSetDDL) -> None:
+        with self.engine.begin() as connection:
+            connection.execute(sa.text(ddl.drop))
+            connection.execute(
+                sa.text("REVOKE CREATE ON SCHEMA public FROM access_set_other")
+            )
 
     def test_other_roles_cannot(self) -> None:
         for strategy in (access_set.Strategy.function, access_set.Strategy.view):
