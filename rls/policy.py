@@ -599,8 +599,9 @@ class Policy(pydantic.BaseModel):
         whose primary key is a context value.
 
         ``Policy.from_path("account", "practices", "staff",
-        condition_arg=provider_id)`` on ``Note`` makes a note accessible when
-        its account belongs to a practice the current provider works at.
+        condition_arg=staff_id)`` on ``Note`` makes a note accessible when its
+        account belongs to a practice whose staff includes the staff member
+        whose id is the context value ``staff_id``.
         Each name is a relationship of the model the previous one leads to.
         The last model's primary key is compared with the context value, or
         its ``column`` if given (``Policy.from_path("author",

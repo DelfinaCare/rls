@@ -285,10 +285,12 @@ The join condition is only known once SQLAlchemy has configured the mappers, so 
 
 #### Policy.from_path and Policy.from_primary_key
 
-Most policies that read other tables follow relationships to the row the session's identity points at: a note belongs to an account, which belongs to practices, which have staff, one of whom is the current provider. `Policy.from_path` declares such a policy by its relationships, which lets the library choose how to write it (see [Session lookups](#session-lookups) for why that matters):
+Most policies that read other tables follow relationships to the row the session's identity points at: a note belongs to an account, which belongs to practices, which have staff, one of whom is the current staff member. `Policy.from_path` declares such a policy by its relationships, which lets the library choose how to write it (see [Session lookups](#session-lookups) for why that matters):
 
 ```python
-provider_id = ConditionArg(comparator_name="provider_id", type=Integer)
+staff_id = ConditionArg(
+    comparator_name="staff_id", type=Integer
+)  # the current staff member
 account_id = ConditionArg(comparator_name="account_id", type=Integer)
 
 
@@ -300,9 +302,9 @@ class Note(Base):
     __rls_policies__ = [
         # notes.account_id = <account_id>
         Policy.from_path("account", condition_arg=account_id, name="owner"),
-        # the account is in a practice the current provider works at
+        # the account is in a practice whose staff includes the current staff member
         Policy.from_path(
-            "account", "practices", "staff", condition_arg=provider_id, name="staff"
+            "account", "practices", "staff", condition_arg=staff_id, name="staff"
         ),
     ]
 
@@ -326,7 +328,7 @@ Like `from_relationship(..., condition_arg=...)`, a path policy follows the rows
 | can yield many keys (the patients of a provider's practices) | a `security_barrier` view, if it is provably exact (below) | cost independent of the set's size |
 | otherwise | the inline subquery, with a `rls.paths.PathPolicyWarning` | correct, without the planning benefit |
 
-A view ignores the policies of the tables it reads (its owner bypasses them, see [ownership](#session-lookups)), so the library only uses one when that cannot show the session a row those policies hide: every table the view reads must have a permissive `from_path` policy (for `SELECT` or `ALL`, applying to every role the new policy applies to) that follows the same rest of the path to the same context value (the same setting, cast to the same type), and no restrictive or `ExternalPolicy` policy. The helper is granted to the policy's `roles` (or `PUBLIC` for a policy that applies to everyone). A column counts as unique for the one-key rule if it is the primary key or has a unique constraint or a unique index without a `WHERE`; a path that reads a table twice raises `ValueError`. In the example, `user_practice` needs `Policy.from_path("practice", "staff", condition_arg=provider_id)` and `provider_practice` needs `Policy.from_path("provider", condition_arg=provider_id)`: then they let the provider see exactly the rows the view reads. Declare the tables in between with `from_path` to get views; anything else falls back to inline with a warning saying which table blocked it.
+A view ignores the policies of the tables it reads (its owner bypasses them, see [ownership](#session-lookups)), so the library only uses one when that cannot show the session a row those policies hide: every table the view reads must have a permissive `from_path` policy (for `SELECT` or `ALL`, applying to every role the new policy applies to) that follows the same rest of the path to the same context value (the same setting, cast to the same type), and no restrictive or `ExternalPolicy` policy. The helper is granted to the policy's `roles` (or `PUBLIC` for a policy that applies to everyone). A column counts as unique for the one-key rule if it is the primary key or has a unique constraint or a unique index without a `WHERE`; a path that reads a table twice raises `ValueError`. In the example, `user_practice` needs `Policy.from_path("practice", "staff", condition_arg=staff_id)` and `provider_practice` needs `Policy.from_path("staff_member", condition_arg=staff_id)`: then they let the staff member see exactly the rows the view reads. Declare the tables in between with `from_path` to get views; anything else falls back to inline with a warning saying which table blocked it.
 
 The helpers of policies with the same path are shared, and the policies are resolved (and checked for cycles) with the mappers, like `from_relationship`'s. In the [load tests](loadtest/README.md#path-policies), the care platform schema declared with paths chooses what a hand-tuned version would and plans 7–45x faster than hand-written policies (a one-row `UPDATE`: 1.4 + 0.3 ms against 9.5 + 2.3), whatever the session; on a chain of eight relationships, paths plan in 3.3 ms against 17 ms, read one row in 0.13 ms against 4 ms and count in 29 ms against 298 ms; and one or two relationships cost about the same as `from_relationship`. Policies that follow what the session can see of a related row (`from_relationship` without `condition_arg`) are unchanged.
 
