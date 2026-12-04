@@ -1,11 +1,11 @@
-"""Load test for session lookups: planning cost of nested cross-table policies.
+"""Load test for access sets: planning cost of nested cross-table policies.
 
 Policies whose subqueries read other tables with policies of their own make
 Postgres plan a tree of subqueries for every statement.  This measures, on
-the schema of ``loadtest/lookup_scenario.py`` (see its docstring for the
+the schema of ``loadtest/access_set_scenario.py`` (see its docstring for the
 tables, policies and variants), how long statements take to plan and to run
 with the policies written by hand (``baseline``) and with each session
-lookup strategy.
+access set strategy.
 
 For every scale, variant, session type and query it runs ``EXPLAIN
 (ANALYZE, SUMMARY, TIMING OFF, FORMAT JSON)`` as the non-owner application
@@ -18,9 +18,9 @@ Before measuring a variant it compares what each session type can read,
 update and insert with ``baseline`` (counts and hashes of the rows), and
 marks a variant that differs with ``≠``.
 
-    python -m loadtest.session_lookups
-    python -m loadtest.session_lookups --accounts 100000 --variants baseline function view
-    python -m loadtest.session_lookups --accounts 10000 --explain account.update_point staff function
+    python -m loadtest.access_sets
+    python -m loadtest.access_sets --accounts 100000 --variants baseline function view
+    python -m loadtest.access_sets --accounts 10000 --explain account.update_point staff function
 
 It starts a throwaway Postgres (``testing.postgresql``) unless ``--url`` is
 given (an empty database and a superuser; never a shared database).
@@ -36,7 +36,7 @@ import typing
 
 import sqlalchemy as sa
 
-from loadtest import lookup_scenario as scenario
+from loadtest import access_set_scenario as scenario
 
 SESSIONS = (
     "bypass",

@@ -4,7 +4,7 @@ Three load tests: [relationship policies](#relationship-policies) (what a
 policy of each kind costs, and how it compares with other ways of writing
 the same rule), the [number of policies](#number-of-policies) (how the
 cost grows with the number of policies, chain depth and tables) and
-[session lookups](#session-lookups) (planning cost of nested cross-table
+[access sets](#access-sets) (planning cost of nested cross-table
 policies, and the helpers that avoid it).
 
 # Relationship policies
@@ -325,7 +325,7 @@ takes 0.66 s to count books and 7 s to count chapters, against 11 ms and
 
 ### Reads
 
-- **Point lookups and foreign-key filters** cost 0.02–0.05 ms, against
+- **Point access sets and foreign-key filters** cost 0.02–0.05 ms, against
   0.01–0.02 ms with a denormalized column (0.2–0.4 ms for `articles.by_fk`).
   The `EXISTS` becomes an index probe of the related table for the few rows
   the query reads. Planning costs more than running them: 0.04–0.08 ms for
@@ -333,7 +333,7 @@ takes 0.66 s to count books and 7 s to count chapters, against 11 ms and
   through `article_tags` and `tags`.
 - **Scans** (count, page): Postgres turns the correlated `EXISTS` into a
   hashed subplan (`hashed SubPlan` in the plan). The visible related ids are
-  computed once per query and each row is checked with a hash lookup. A
+  computed once per query and each row is checked with a hash access set. A
   one-level relationship (`books`) costs 1.5–3.5x a denormalized column. Each
   further level adds another hashed subplan: `chapters.count` is 6–8x
   slower than denormalized (113–162 ms against 20 ms for 1M rows).
@@ -362,7 +362,7 @@ takes 0.66 s to count books and 7 s to count chapters, against 11 ms and
 - **`definer_array` is competitive only when an account sees few rows.**
   `= ANY (array)` with a non-constant array is a linear search per row.
 - **`in_subquery`** (the same rule as `generated`, written uncorrelated)
-  costs about the same on scans. It loses on point lookups and single-row writes
+  costs about the same on scans. It loses on point access sets and single-row writes
   (0.8–70 ms against 0.02–0.2 ms), because it always builds the full hash
   of visible parents.
 
@@ -436,10 +436,10 @@ Median ms at 1,000 accounts (10 accounts in parentheses):
   measurable cost.
 - **Hub articles.** Deciding that an article with 3,000 links is visible
   means reading its links until a visible one is found. At 1,000 accounts
-  (a few visible links per hub article) a point lookup costs 0.16 ms
+  (a few visible links per hub article) a point access set costs 0.16 ms
   (p95 0.74 ms) against 0.05 ms for an ordinary article, and each new link
   about 0.2 ms (p95 0.7 ms) against 0.03 ms. At 10 accounts a visible link
-  is found at once and a hub article's lookup costs the same as any other.
+  is found at once and a hub article's access set costs the same as any other.
   The cost grows with the number of hidden links, so rows shared with very
   many groups deserve their own test.
 - **`in_subquery` is unusable for links**: every call of the function
@@ -558,7 +558,7 @@ PostgreSQL 16.16, on another machine with 4 vCPUs. Three policies per table. The
   cheap for a regular session that sees few rows. A `bypass_rls` session
   sees every row: 319 ms at 50 policies with `legacy`, 44 ms with
   `generated`.
-- **Point lookups** do not depend on the number of policies up to about 20
+- **Point access sets** do not depend on the number of policies up to about 20
   (0.01–0.09 ms). At 50 policies `generated` costs 0.14–0.48 ms against
   0.07–0.08 ms: the statement sets up two subqueries per policy before it
   reads its one row. Inserts of 1,000 rows cost 3–6 ms whatever the number
@@ -569,7 +569,7 @@ PostgreSQL 16.16, on another machine with 4 vCPUs. Three policies per table. The
   at depth 8: it built the set of visible rows of every level, from all of
   their rows.
 - **Planning a chain doubles with every level**: 0.1 ms at depth 2, 0.4 ms
-  at depth 4, 2 ms at depth 6 and 7 ms at depth 8, for a point lookup that
+  at depth 4, 2 ms at depth 6 and 7 ms at depth 8, for a point access set that
   runs in 0.04–1.6 ms. Postgres plans each `EXISTS` twice (as a probe and
   as a hash) and each of those plans the next level twice. Execution
   start-up grows the same way (the `point` column), so prepared statements,
@@ -597,25 +597,25 @@ PostgreSQL 16.16, on another machine with 4 vCPUs. Three policies per table. The
   the column themselves (`WHERE account_id = ...`) do use it.
 - The exponential planning of chains comes from Postgres's two plans per
   `EXISTS`. Writing the relationship policies uncorrelated (`in_subquery`)
-  avoids it, at the cost of every point lookup.
+  avoids it, at the cost of every point access set.
 
-# Session lookups
+# Access sets
 
-`session_lookups.py` reproduces a planning bottleneck found in production:
+`access_sets.py` reproduces a planning bottleneck found in production:
 policies whose subqueries read other tables, whose policies read further
 tables, make Postgres plan a tree of subplans for every statement, and that
-takes several times as long as running it. It measures the [session lookup](../README.md#session-lookups)
+takes several times as long as running it. It measures the [access set](../README.md#access-sets)
 strategies against hand-written policies.
 
 ```bash
-python -m loadtest.session_lookups                       # 1k, 10k and 100k accounts
-python -m loadtest.session_lookups --accounts 100000 --no-check --variants function view
-python -m loadtest.session_lookups --accounts 10000 --explain account.update_point staff view
+python -m loadtest.access_sets                       # 1k, 10k and 100k accounts
+python -m loadtest.access_sets --accounts 100000 --no-check --variants function view
+python -m loadtest.access_sets --accounts 10000 --explain account.update_point staff view
 ```
 
 ## Schema, sessions and variants
 
-`lookup_scenario.py` (also used by `test/test_lookup_db.py`) has patients
+`access_set_scenario.py` (also used by `test/test_access_set_db.py`) has patients
 (`account`, with a `guide_id` to a `provider`) in practices
 (`user_practice`), staff in practices (`provider_practice`), linked accounts
 reaching one patient (`account_linkage`) with per-resource write
@@ -641,8 +641,8 @@ Variants: `baseline` (hand-written correlated `EXISTS`), `inline`,
 `function` (`SECURITY INVOKER`), `definer_function`, `view` (owned by the
 superuser that creates it, which is not subject to RLS), `view_rls_owner`
 (owned by a role subject to the policies) and `mixed` (a view for the
-staff's patients, functions for the other lookups). See the docstring of
-`lookup_scenario.py`.
+staff's patients, functions for the other access sets). See the docstring of
+`access_set_scenario.py`.
 
 Times are medians of 6 runs after a first (cold) one, from `EXPLAIN
 (ANALYZE, SUMMARY, TIMING OFF)` as the non-owner application role, with
@@ -686,7 +686,7 @@ Selected queries at 100,000 accounts, planning + execution in ms (subplans):
 | | linked | 11.82 + 2.65 | 0.35 + 0.39 | 0.36 + 0.36 | 2.47 + 0.40 | 15.13 + 3.18 | 1.77 + 0.46 |
 
 `inline` plans 10–15% more than `baseline` (the unset-value checks, and a
-derived table for the chain lookup's `unnest`) and runs the same.
+derived table for the chain access set's `unnest`) and runs the same.
 
 ### Scans
 
@@ -704,7 +704,7 @@ The difference is not the strategy but the shape of one rule. The
 hand-written chain policy (`EXISTS (SELECT 1 FROM account_chain WHERE
 account_ids @> ARRAY[<account>] AND account_ids @> ARRAY[note.account_id])`)
 is checked row by row against every chain of the session; written as a
-lookup (`unnest(account_ids)` of the session's chains), the set is built
+access set (`unnest(account_ids)` of the session's chains), the set is built
 once and every row is a hash probe. For `staff` the baseline scans
 are cheaper (93 ms and 1 s at 10k), and for `big_staff` (who sees every
 row) scans cost 100–225 ms at 100k with every strategy.
@@ -720,10 +720,10 @@ row) scans cost 100–225 ms at 100k with every strategy.
   guides). It **materializes each set once per statement**, so execution
   grows with the set: 1–5 ms for a staff member's ~570 patients, and
   0.2–1 s for the 100k patients of a staff member at every practice.
-- **`view` keeps the lookup a correlated index probe**: planning 0.15–2.5
+- **`view` keeps the access set a correlated index probe**: planning 0.15–2.5
   ms (5–35x less than `baseline`), and execution 0.05–0.5 ms whatever the
   set size, at or below `baseline`'s, with one exception: a patient's note
-  by id runs in 1.1 ms against 0.5 ms, because the chain lookup builds the
+  by id runs in 1.1 ms against 0.5 ms, because the chain access set builds the
   session's chain members (a GIN search) where the correlated check reads
   one row.
 - **`mixed` is the best overall**: views for the large set (staff

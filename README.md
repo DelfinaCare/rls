@@ -178,7 +178,7 @@ The first argument is the name of the relationship attribute. There are two kind
 
 > **Warning: a policy without `condition_arg` costs more the longer its chain is.** Postgres evaluates the related table's policy inside the `EXISTS`, and that table's related table's policy inside that, for every level up to a table whose policy does not follow a relationship. In the [load test](loadtest/README.md#number-of-policies):
 >
-> - **Planning and start-up roughly double with every level.** Postgres plans each `EXISTS` twice (as an index probe and as a hash) and each of those plans contains the next level. Planning a primary key lookup takes about 0.1 ms two levels from the owning table, 0.4 ms at four, 2 ms at six and 7 ms at eight, for every statement that reads the table. Prepared statements skip the planning after a few executions, but not the start-up.
+> - **Planning and start-up roughly double with every level.** Postgres plans each `EXISTS` twice (as an index probe and as a hash) and each of those plans contains the next level. Planning a primary key access set takes about 0.1 ms two levels from the owning table, 0.4 ms at four, 2 ms at six and 7 ms at eight, for every statement that reads the table. Prepared statements skip the planning after a few executions, but not the start-up.
 > - **Scans pay for every level.** Counting the rows at the end of a three-table chain is 6–8x slower than with a policy that compares a column of the table itself.
 >
 > One or two levels are cheap, and convenient. From about four, give tables in the middle of the chain a policy that does not consult another table: `from_relationship(..., condition_arg=...)` on a foreign key that points directly at the row the context value identifies (below), or a `Policy.from_sqla` on a column of the table itself. Either ends the chain there for every table that follows it. Unlike the chained policy, such a policy trusts the column it compares, so the column has to be kept correct (e.g. by a composite foreign key that includes it).
@@ -283,15 +283,18 @@ The new row stays inaccessible to its creator until it is linked, and Postgres a
 
 The join condition is only known once SQLAlchemy has configured the mappers, so `from_relationship` returns a `RelationshipPolicy` declaration rather than a `Policy`. Alembic autogenerate and `create_policies_no_commit` resolve it for you (which configures the mappers, so the related model can be defined later in the file or in another module), and that is when the errors above are raised. Call `rls.policy.resolved_policies(Base.metadata)` to resolve and inspect the policies yourself, for example in a test. The policy has to be declared on the model whose table holds the relationship's columns, which matters for joined-table inheritance.
 
-#### Session lookups
+#### Access sets
 
-A policy whose subquery reads another table, such as "staff can access the rows of their practices' patients", also applies that table's policies inside the subquery, and those tables' policies apply theirs, recursively. Postgres plans the whole tree for every statement on the table, and with several such policies per table that adds up. In the [load test](loadtest/README.md#session-lookups), a one-row `UPDATE` of a table with six permissive policies, three of which read other tables, plans more than 200 subplans: about 8 ms of planning against 2 ms of execution, for every session, including `bypass_rls()` sessions (bypassing is checked when the statement runs, after it is planned). Applications rarely reuse plans (psycopg only prepares a statement after five executions on the same connection), so most statements pay this.
+An **access set** is the set of keys that the session's identity (its context values) gives access to: "the ids of the patients of the current provider's practices", "the account this linked account may act for", "the guide of the current patient". Many policies are membership tests against such a set: a note is accessible when its `account_id` is in the provider's patients. An `AccessSet` declares the set once, and a policy tests membership with `access_set.contains(column)`.
 
-A **session lookup** declares such a subquery once, as the set of keys the session's context values give access to, and a policy tests membership with `contains`:
+Declaring the set, instead of writing its subquery into every policy, does two things:
+
+- **The library chooses how Postgres evaluates it** (the `strategy`, below), and can change that without touching the policies. This matters for performance: a policy whose subquery reads another table also applies that table's policies inside the subquery, recursively, and Postgres plans the whole tree for every statement on the table. In the [load test](loadtest/README.md#access-sets), a one-row `UPDATE` of a table with six permissive policies, three of which read other tables, plans more than 200 subplans: about 8 ms of planning against 2 ms of execution, for every session, including `bypass_rls()` sessions (bypassing is checked when the statement runs, after it is planned). Applications rarely reuse plans (psycopg only prepares a statement after five executions on the same connection), so most statements pay this.
+- **One set serves every policy that uses it**: the provider's patients guard notes, accounts, linkages and permissions alike, and the database object that evaluates the set (a function or a view) is created, granted and changed once. The set is part of the policy declarations; migrations are generated from them, like the policies.
 
 ```python
 import sqlalchemy as sa
-from rls import lookup
+from rls import access_set
 from rls.policy import Command, ConditionArg, Policy
 
 user_practice = sa.table(
@@ -307,7 +310,7 @@ provider_practice = sa.table(
 notes = sa.table("notes", sa.column("account_id", sa.Integer))
 
 # The patients of the current provider's practices.
-provider_patients = lookup.SessionLookup.from_sqla(
+provider_patients = access_set.AccessSet.from_sqla(
     "provider_patients",
     query=lambda provider_id: (
         sa.select(user_practice.c.account_id)
@@ -318,7 +321,7 @@ provider_patients = lookup.SessionLookup.from_sqla(
         .where(provider_practice.c.provider_id == provider_id)
     ),
     condition_args=[ConditionArg(comparator_name="provider_id", type=sa.Integer)],
-    strategy=lookup.Strategy.view,
+    strategy=access_set.Strategy.view,
 )
 
 
@@ -335,51 +338,51 @@ class Note(Base):
     ]
 ```
 
-`query` receives the context values and returns a `SELECT` of one column. `contains` returns an expression that can be combined like any other (`and_`, `or_`, `not_`, built outside the policy's lambda...); it needs a column bound to the policy's table (here through `sa.table`, or `Note.__table__.c.account_id` where the table exists), so it is rendered qualified with the table's name. A policy records the lookups it uses, and `create_policies_no_commit` and Alembic autogenerate create their helper objects before the policies (see the [alembic docs](./alembic.md)). Policies that use no lookup are unchanged.
+`query` receives the context values and returns a `SELECT` of one column. `contains` returns an expression that can be combined like any other (`and_`, `or_`, `not_`, built outside the policy's lambda...); it needs a column bound to the policy's table (here through `sa.table`, or `Note.__table__.c.account_id` where the table exists), so it is rendered qualified with the table's name. A policy records the access sets it uses, and `create_policies_no_commit` and Alembic autogenerate create their database objects before the policies (see the [alembic docs](./alembic.md)). Policies that use no access set are unchanged.
 
-The `strategy` decides how the lookup is written:
+The `strategy` decides how the access set is written:
 
-| `Strategy` | Policy | Helper object |
+| `Strategy` | Policy | Database object |
 |---|---|---|
 | `inline` | `EXISTS (SELECT 1 FROM <query> ... = notes.account_id)` | none: what you would write by hand |
-| `function` | `coalesce(notes.account_id IN (SELECT rls_lookup_<name>_<hash>()), false)` | `STABLE` SQL function returning the set |
-| `view` | `EXISTS (SELECT 1 FROM rls_lookup_<name>_<hash> WHERE lookup_key = notes.account_id)` | `security_barrier` view of the set |
+| `function` | `coalesce(notes.account_id IN (SELECT rls_access_set_<name>_<hash>()), false)` | `STABLE` SQL function returning the set |
+| `view` | `EXISTS (SELECT 1 FROM rls_access_set_<name>_<hash> WHERE set_key = notes.account_id)` | `security_barrier` view of the set |
 
-- **`function`** computes the set once per statement, in a function planned on its own, so the statement's plan holds one subplan instead of the lookup's tree. Planning drops to a fraction of a millisecond. The set is materialized, so its cost grows with its size: it suits sets that are small per session (a linked account's one patient, a patient's guide, a provider's few practices) and loses badly on large ones (a provider who sees 100k patients paid 0.2–1 s on every point lookup in the load test). By default it is `SECURITY INVOKER`: the tables it reads apply their policies inside it, exactly as in the inline subquery. That nested tree is planned when the function runs, once per statement, and cheaply, since it is no longer multiplied by the statement's other policies. `security_definer=True` reads the tables with the function owner's privileges instead (see below).
-- **`view`** is inlined by the planner, so the lookup stays a correlated index probe and costs the same at any set size. It reads the tables with the view owner's privileges, and only shrinks the plan if the owner is not subject to their policies; otherwise the whole tree is planned again. Planning is a few times that of `function` but a fraction of `inline`.
-- **`inline`** is the policy you would write by hand, plus the unset-value check below. It does not reduce planning, and is useful to compare with the others or to switch a lookup back.
+- **`function`** computes the set once per statement, in a function planned on its own, so the statement's plan holds one subplan instead of the access set's tree. Planning drops to a fraction of a millisecond. The set is materialized, so its cost grows with its size: it suits sets that are small per session (a linked account's one patient, a patient's guide, a provider's few practices) and loses badly on large ones (a provider who sees 100k patients paid 0.2–1 s on every point access set in the load test). By default it is `SECURITY INVOKER`: the tables it reads apply their policies inside it, exactly as in the inline subquery. That nested tree is planned when the function runs, once per statement, and cheaply, since it is no longer multiplied by the statement's other policies. `security_definer=True` reads the tables with the function owner's privileges instead (see below).
+- **`view`** is inlined by the planner, so the access set stays a correlated index probe and costs the same at any set size. It reads the tables with the view owner's privileges, and only shrinks the plan if the owner is not subject to their policies; otherwise the whole tree is planned again. Planning is a few times that of `function` but a fraction of `inline`.
+- **`inline`** is the policy you would write by hand, plus the unset-value check below. It does not reduce planning, and is useful to compare with the others or to switch an access set back.
 
-Rules of thumb, which the [load test](loadtest/README.md#session-lookups) bears out:
+Rules of thumb, which the [load test](loadtest/README.md#access-sets) bears out:
 
 1. Use `function` (`SECURITY INVOKER`) when the set is small for every session: up to a few dozen keys (already ~570 keys cost 1–5 ms per statement in the load test). It needs no privileges, and rows are visible exactly as with the inline subquery.
 2. Use `view` when the set can be large for some sessions (staff of many practices), with an owner that is not subject to RLS on the tables it reads (see below).
-3. Mix them: the strategy is per lookup, and a table's policies can use lookups of both kinds.
+3. Mix them: the strategy is per access set, and a table's policies can use access sets of both kinds.
 4. `security_definer=True` saves little over `SECURITY INVOKER` (within 0.1 ms for small sets, about 20% for large ones). Consider it only when the tables the function reads have expensive policies of their own.
 
 **Ownership.** By default this package enables *and forces* RLS on every table ([`RlsMode`](#rls-mode)), so a table's owner is subject to its policies like anyone else. A view, or a `SECURITY DEFINER` function, owned by the role that ran the migration (usually the tables' owner) is then still subject to the policies of the tables it reads: the results are the same (the policies read the same session settings), but a view gives no planning benefit. To skip those policies, the helper's owner must not be subject to them:
 
 - pass `owner="<role>"` with a role that has `BYPASSRLS` (and `SELECT` on the tables it reads; the migration role must be a member of it), or
-- set `__rls_mode__ = RlsMode.enable` on the tables the lookup reads, so that their owner, who also owns the helper, bypasses their policies.
+- set `__rls_mode__ = RlsMode.enable` on the tables the access set reads, so that their owner, who also owns the helper, bypasses their policies.
 
 A view, or a `SECURITY DEFINER` function, also evaluates the policies of the tables it reads (if its owner is subject to them) as its owner, not as the session's role. With policies limited to some `roles` (`TO ...`), that can change the result either way: a permissive policy for the application role does not let the owner see those rows (fewer keys), and a restrictive policy for the application role does not restrict the owner (more keys). Whenever a helper is not `SECURITY INVOKER`, check that it returns the same rows for every kind of session (see below), whoever owns it.
 
-**Security.** A `SECURITY INVOKER` function changes nothing about who sees what: it runs the lookup's query as the session, with the session's settings and policies. Its body is SQL-standard (`BEGIN ATOMIC`), so tables and functions are resolved when it is created, as in views and policies, and its `search_path` is pinned (`pg_catalog, pg_temp`).
+**Security.** A `SECURITY INVOKER` function changes nothing about who sees what: it runs the access set's query as the session, with the session's settings and policies. Its body is SQL-standard (`BEGIN ATOMIC`), so tables and functions are resolved when it is created, as in views and policies, and its `search_path` is pinned (`pg_catalog, pg_temp`).
 
-A view, or a `SECURITY DEFINER` function, whose owner bypasses RLS on the tables it reads replaces their policies with the lookup's own filter. That is only correct if the lookup returns nothing the tables' policies would hide from the session:
+A view, or a `SECURITY DEFINER` function, whose owner bypasses RLS on the tables it reads replaces their policies with the access set's own filter. That is only correct if the access set returns nothing the tables' policies would hide from the session:
 
-- **Filter on the session identity those policies compare.** `provider_patients` filters on `provider_practice.provider_id = <provider_id>`, which is what `provider_practice`'s own policy allows a provider to see; joining `user_practice` on it returns the patients of practices the provider belongs to. A lookup that filters on anything the session controls but the policies do not check would widen access.
-- **Test it.** Compare what every kind of session (unset, bypass, admin, staff, patient, linked account, ...) can read, update and insert with and without the lookup, as `test/test_lookup_db.py` does for every strategy.
+- **Filter on the session identity those policies compare.** `provider_patients` filters on `provider_practice.provider_id = <provider_id>`, which is what `provider_practice`'s own policy allows a provider to see; joining `user_practice` on it returns the patients of practices the provider belongs to. An access set that filters on anything the session controls but the policies do not check would widen access.
+- **Test it.** Compare what every kind of session (unset, bypass, admin, staff, patient, linked account, ...) can read, update and insert with and without the access set, as `test/test_access_set_db.py` does for every strategy.
 - **Settings are not a security boundary** (see [Goals and threat model](#goals-and-threat-model)): anyone who can use the helper can call it with any settings, as they could set them for any policy. `security_barrier` keeps a caller's own (possibly leaky) functions from seeing the view's rows before its filter. Grant the helper only to the roles that need it with `grant_to` if other roles should not read the keys.
 
-**Grants.** Postgres checks a policy's subqueries with the privileges of the role running the statement, so every role that queries a table with a policy using the lookup needs `EXECUTE` on the function or `SELECT` on the view (only for the commands the policy applies to); otherwise the statement fails with "permission denied". `grant_to` (default `["PUBLIC"]`) lists the roles granted that; the function's default `EXECUTE` for `PUBLIC` is revoked first. Because the helper is recreated with its grants whenever it changes, roles created later get access as long as `grant_to` covers them (`PUBLIC` always does).
+**Grants.** Postgres checks a policy's subqueries with the privileges of the role running the statement, so every role that queries a table with a policy using the access set needs `EXECUTE` on the function or `SELECT` on the view (only for the commands the policy applies to); otherwise the statement fails with "permission denied". `grant_to` (default `["PUBLIC"]`) lists the roles granted that; the function's default `EXECUTE` for `PUBLIC` is revoked first. Because the helper is recreated with its grants whenever it changes, roles created later get access as long as `grant_to` covers them (`PUBLIC` always does).
 
 **Details.**
 
-- A lookup returns no keys while any of its context values is unset (`NULL`). The check has no column references, so Postgres evaluates it once, before the query ("One-Time Filter"), skips the query when it fails, and index scans never see the `NULL` (some, like GIN array searches, would reject it). A query whose key is not a plain column, or that has `GROUP BY`, `DISTINCT`, `LIMIT`..., may aggregate (an aggregate returns a row even from no input rows), so its result is checked too.
-- All strategies answer `false`, never `NULL`, for a key that is not in the set (`IN` alone would be `NULL` when the set or the column holds `NULL`s), so a negated lookup (`not_(lookup.contains(...))`) also allows the same rows whatever the strategy.
-- The helper is named `rls_lookup_<name>_<hash>`, where the hash covers its whole definition (query, strategy, owner, grants, schema). Changing a lookup creates a new helper and renames the policies that use it, and autogenerate drops the old one; nothing is altered in place. Pass `schema=` to create it in a schema other than the connection's `current_schema()`.
+- An access set returns no keys while any of its context values is unset (`NULL`). The check has no column references, so Postgres evaluates it once, before the query ("One-Time Filter"), skips the query when it fails, and index scans never see the `NULL` (some, like GIN array searches, would reject it). A query whose key is not a plain column, or that has `GROUP BY`, `DISTINCT`, `LIMIT`..., may aggregate (an aggregate returns a row even from no input rows), so its result is checked too.
+- All strategies answer `false`, never `NULL`, for a key that is not in the set (`IN` alone would be `NULL` when the set or the column holds `NULL`s), so a negated access set (`not_(access_set.contains(...))`) also allows the same rows whatever the strategy.
+- The helper is named `rls_access_set_<name>_<hash>`, where the hash covers its whole definition (query, strategy, owner, grants, schema). Changing an access set creates a new helper and renames the policies that use it, and autogenerate drops the old one; nothing is altered in place. Pass `schema=` to create it in a schema other than the connection's `current_schema()`.
 - Like policies, a helper's query names its tables as declared: unqualified tables are resolved, once, by the `search_path` of the connection that creates the helper (and a downgrade that recreates a dropped helper resolves them again). Run migrations with the same `search_path` they were generated with, or declare the tables' `schema`, when several schemas hold tables of the same name.
-- A lookup's query cannot use another lookup (`contains()`); write that condition into the query.
+- An access set's query cannot use another access set (`contains()`); write that condition into the query.
 - Helpers need PostgreSQL 14 or later (`BEGIN ATOMIC`). Functions are `PARALLEL SAFE`.
 - Postgres ORs a table's permissive policies together in an order of its own (reverse alphabetical by name, in our observation, but not documented). The `bypass_rls` check comes first within each generated policy, but a cheap policy does not stop an expensive one placed before it from running, so do not rely on the order to keep a policy's subquery from running.
 

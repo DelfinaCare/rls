@@ -1,7 +1,7 @@
-"""A schema with nested cross-table policies, for session lookups.
+"""A schema with nested cross-table policies, for access sets.
 
-Shared by the session lookup load test (``loadtest/session_lookups.py``) and
-the equivalence tests (``test/test_lookup_equivalence.py``).  The shapes
+Shared by the access set load test (``loadtest/access_sets.py``) and
+the equivalence tests (``test/test_access_set_db.py``).  The shapes
 follow a care platform: patients (``account``) belong to practices, staff
 (``provider``) work at practices, a linked account (e.g. a partner) reaches
 one patient through ``account_linkage`` with per-resource permissions, and
@@ -34,17 +34,17 @@ for every statement.
 cross-table policies:
 
 ``baseline``
-    Hand-written correlated ``EXISTS`` subqueries, without the lookup API.
+    Hand-written correlated ``EXISTS`` subqueries, without the access set API.
 ``inline``
-    Session lookups with ``Strategy.inline`` (no helper objects).
+    Access sets with ``Strategy.inline`` (no database objects).
 ``function`` / ``definer_function``
-    Session lookups with ``Strategy.function``, ``SECURITY INVOKER`` /
+    Access sets with ``Strategy.function``, ``SECURITY INVOKER`` /
     ``SECURITY DEFINER``.
 ``view``
-    Session lookups with ``Strategy.view``, owned by the role that creates
+    Access sets with ``Strategy.view``, owned by the role that creates
     them (here a superuser, which is not subject to RLS).
 ``view_rls_owner``
-    The same views owned by ``LOOKUP_RLS_OWNER``, a role that is subject to
+    The same views owned by ``ACCESS_SET_RLS_OWNER``, a role that is subject to
     the policies of the tables the views read.
 ``mixed``
     ``Strategy.view`` for the large set (``provider_patients``),
@@ -60,8 +60,8 @@ import sqlalchemy as sa
 from sqlalchemy import orm
 from sqlalchemy.dialects import postgresql
 
+from rls import access_set
 from rls import create_policies
-from rls import lookup
 from rls import policy
 from rls import register
 
@@ -74,8 +74,8 @@ VARIANTS = (
     "view_rls_owner",
     "mixed",
 )
-APP_ROLE = "lookup_app"
-LOOKUP_RLS_OWNER = "lookup_rls_owner"
+APP_ROLE = "access_set_app"
+ACCESS_SET_RLS_OWNER = "access_set_rls_owner"
 
 ACCOUNT_ID = policy.ConditionArg(comparator_name="account_id", type=sa.Integer)
 PROVIDER_ID = policy.ConditionArg(comparator_name="provider_id", type=sa.Integer)
@@ -91,7 +91,7 @@ class Context(pydantic.BaseModel):
 
 
 # Lightweight tables for the policy expressions: a policy's subquery must
-# name the tables it reads, and the lookups must be built before the models.
+# name the tables it reads, and the access sets must be built before the models.
 def _t(name: str, *columns: str, array: str | None = None) -> sa.TableClause:
     cols: list[sa.ColumnClause[typing.Any]] = [
         sa.column(c, sa.Integer) for c in columns
@@ -118,8 +118,8 @@ T_NOTE = _t("note", "id", "account_id")
 
 
 @dataclasses.dataclass
-class Lookups:
-    """The cross-table rules, as lookups or as hand-written expressions.
+class Rules:
+    """The cross-table rules, as access sets or as hand-written expressions.
 
     Each is a function of the policy table's column returning the policy's
     boolean expression.
@@ -143,7 +143,7 @@ def _outer(col: sa.ColumnElement) -> sa.ColumnElement:
     return sa.literal_column(f"{col.table.name}.{col.name}", type_=col.type)
 
 
-def _baseline_lookups() -> Lookups:
+def _baseline_rules() -> Rules:
     """The rules written as gaia wrote them, as correlated EXISTS."""
     up, pp = T_USER_PRACTICE, T_PROVIDER_PRACTICE
 
@@ -192,7 +192,7 @@ def _baseline_lookups() -> Lookups:
             c.contains(postgresql.array([col])),
         )
 
-    return Lookups(
+    return Rules(
         staff_practices,
         provider_patients,
         linked_accounts,
@@ -202,30 +202,36 @@ def _baseline_lookups() -> Lookups:
     )
 
 
-def _session_lookups(variant: str) -> Lookups:
+def _access_set_rules(variant: str) -> Rules:
     def options(name: str) -> dict[str, typing.Any]:
         match variant:
             case "inline":
-                return {"strategy": lookup.Strategy.inline}
+                return {"strategy": access_set.Strategy.inline}
             case "function":
-                return {"strategy": lookup.Strategy.function}
+                return {"strategy": access_set.Strategy.function}
             case "definer_function":
-                return {"strategy": lookup.Strategy.function, "security_definer": True}
+                return {
+                    "strategy": access_set.Strategy.function,
+                    "security_definer": True,
+                }
             case "view":
-                return {"strategy": lookup.Strategy.view}
+                return {"strategy": access_set.Strategy.view}
             case "view_rls_owner":
-                return {"strategy": lookup.Strategy.view, "owner": LOOKUP_RLS_OWNER}
+                return {
+                    "strategy": access_set.Strategy.view,
+                    "owner": ACCESS_SET_RLS_OWNER,
+                }
             case "mixed":
                 large = name == "provider_patients"
                 return {
-                    "strategy": lookup.Strategy.view
+                    "strategy": access_set.Strategy.view
                     if large
-                    else lookup.Strategy.function
+                    else access_set.Strategy.function
                 }
         raise ValueError(f"Unknown variant {variant!r}")
 
     up, pp = T_USER_PRACTICE, T_PROVIDER_PRACTICE
-    staff_practices = lookup.SessionLookup.from_sqla(
+    staff_practices = access_set.AccessSet.from_sqla(
         "staff_practices",
         lambda provider: sa.select(pp.c.practice_id).where(
             pp.c.provider_id == provider
@@ -233,7 +239,7 @@ def _session_lookups(variant: str) -> Lookups:
         [PROVIDER_ID],
         **options("staff_practices"),
     )
-    provider_patients = lookup.SessionLookup.from_sqla(
+    provider_patients = access_set.AccessSet.from_sqla(
         "provider_patients",
         lambda provider: (
             sa.select(up.c.account_id)
@@ -243,7 +249,7 @@ def _session_lookups(variant: str) -> Lookups:
         [PROVIDER_ID],
         **options("provider_patients"),
     )
-    linked_accounts = lookup.SessionLookup.from_sqla(
+    linked_accounts = access_set.AccessSet.from_sqla(
         "linked_accounts",
         lambda linkage: sa.select(T_LINKAGE.c.account_id).where(
             T_LINKAGE.c.id == linkage
@@ -252,7 +258,7 @@ def _session_lookups(variant: str) -> Lookups:
         **options("linked_accounts"),
     )
     writable = {
-        resource: lookup.SessionLookup.from_sqla(
+        resource: access_set.AccessSet.from_sqla(
             f"linked_writable_{resource}",
             lambda linkage, resource=resource: sa.select(
                 T_PERMISSIONS.c.account_id
@@ -266,7 +272,7 @@ def _session_lookups(variant: str) -> Lookups:
         )
         for resource in ("account", "note")
     }
-    assigned_guides = lookup.SessionLookup.from_sqla(
+    assigned_guides = access_set.AccessSet.from_sqla(
         "assigned_guides",
         lambda account: sa.select(T_ACCOUNT.c.guide_id).where(
             T_ACCOUNT.c.id == account
@@ -274,7 +280,7 @@ def _session_lookups(variant: str) -> Lookups:
         [ACCOUNT_ID],
         **options("assigned_guides"),
     )
-    chain_accounts = lookup.SessionLookup.from_sqla(
+    chain_accounts = access_set.AccessSet.from_sqla(
         "chain_accounts",
         lambda account: sa.select(
             sa.func.unnest(T_CHAIN.c.account_ids, type_=sa.Integer)
@@ -282,7 +288,7 @@ def _session_lookups(variant: str) -> Lookups:
         [ACCOUNT_ID],
         **options("chain_accounts"),
     )
-    return Lookups(
+    return Rules(
         staff_practices.contains,
         provider_patients.contains,
         linked_accounts.contains,
@@ -308,7 +314,7 @@ def _admin_read() -> policy.Policy:
 
 
 def _patient_data_policies(
-    table: sa.TableClause, account_col: str, resource: str, rules: Lookups
+    table: sa.TableClause, account_col: str, resource: str, rules: Rules
 ) -> list[policy.Policy]:
     """Owner, admin, staff, linked account and account chain policies."""
     col = table.c[account_col]
@@ -339,7 +345,7 @@ def _patient_data_policies(
 
 def build(variant: str) -> type[orm.DeclarativeBase]:
     """Declare the scenario's models with the given variant's policies."""
-    rules = _baseline_lookups() if variant == "baseline" else _session_lookups(variant)
+    rules = _baseline_rules() if variant == "baseline" else _access_set_rules(variant)
 
     class Base(orm.DeclarativeBase):
         pass
@@ -596,7 +602,7 @@ def create_schema(admin: sa.Connection, sizes: Sizes) -> None:
     """Create the tables, roles and data (as a superuser), without policies."""
     build("baseline").metadata.create_all(admin)
     seed(admin, sizes)
-    for role in (APP_ROLE, LOOKUP_RLS_OWNER):
+    for role in (APP_ROLE, ACCESS_SET_RLS_OWNER):
         admin.execute(
             sa.text(
                 f"DO $$ BEGIN CREATE ROLE {role}; "
@@ -611,16 +617,18 @@ def create_schema(admin: sa.Connection, sizes: Sizes) -> None:
         )
     )
     admin.execute(
-        sa.text(f"GRANT SELECT ON ALL TABLES IN SCHEMA public TO {LOOKUP_RLS_OWNER}")
+        sa.text(
+            f"GRANT SELECT ON ALL TABLES IN SCHEMA public TO {ACCESS_SET_RLS_OWNER}"
+        )
     )
     # The view_rls_owner variant makes this role own views, which the
     # superuser can only do while it may create objects in the schema.
-    admin.execute(sa.text(f"GRANT CREATE ON SCHEMA public TO {LOOKUP_RLS_OWNER}"))
+    admin.execute(sa.text(f"GRANT CREATE ON SCHEMA public TO {ACCESS_SET_RLS_OWNER}"))
     admin.execute(sa.text("ANALYZE"))
 
 
 def drop_policies(admin: sa.Connection) -> None:
-    """Drop every policy and session lookup helper of the public schema."""
+    """Drop every policy and access set helper of the public schema."""
     for table, name in admin.execute(
         sa.text(
             "SELECT tablename, policyname FROM pg_policies WHERE schemaname = 'public'"
@@ -636,7 +644,7 @@ def drop_policies(admin: sa.Connection) -> None:
         )
     ).scalars()
     for comment in helpers:
-        ddl = lookup.HelperDDL.from_comment(comment)
+        ddl = access_set.AccessSetDDL.from_comment(comment)
         if ddl is not None:
             admin.execute(sa.text(ddl.drop))
 

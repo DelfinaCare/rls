@@ -1,30 +1,30 @@
-"""Session lookups: cross-table policy subqueries scoped to the session.
+"""Access sets: cross-table policy subqueries scoped to the session.
 
 A policy such as "staff can see the rows of their practices' patients" reads
 other tables, and Postgres applies those tables' own policies inside the
 policy's subquery, recursively.  Every statement on the table then plans that
 whole tree, which can take far longer than running the statement.
 
-A ``SessionLookup`` declares such a subquery once, as the set of keys the
+A ``AccessSet`` declares such a subquery once, as the set of keys the
 session identity (its context values) gives access to, and lets the policy
-test membership with ``lookup.contains(column)``.  Its ``strategy`` decides
+test membership with ``access_set.contains(column)``.  Its ``strategy`` decides
 how that is written:
 
 ``Strategy.inline``
     A correlated ``EXISTS`` in the policy itself, as a hand-written policy
-    would be.  No helper object.
+    would be.  No database object.
 ``Strategy.function``
     ``column IN (SELECT <function>())``: the set is computed by a
     ``STABLE`` SQL function, planned separately from the statement and run
     once per statement.  Cheap to plan; it materializes the whole set.
 ``Strategy.view``
-    ``EXISTS (SELECT 1 FROM <view> WHERE <view>.lookup_key = column)``: a
-    ``security_barrier`` view the planner inlines, so the lookup remains an
+    ``EXISTS (SELECT 1 FROM <view> WHERE <view>.set_key = column)``: a
+    ``security_barrier`` view the planner inlines, so the access set remains an
     index probe per row.  The view reads the tables with its owner's
     privileges, so it only avoids the nested policies if its owner is not
     subject to them.
 
-See the README ("Session lookups") for when to use which.
+See the README ("Access sets") for when to use which.
 """
 
 import dataclasses
@@ -44,13 +44,13 @@ from sqlalchemy.sql import visitors
 
 from rls import policy
 
-LOOKUP_MARKER = "rls_session_lookup "
-_HELPER_PREFIX = "rls_lookup_"
+ACCESS_SET_MARKER = "rls_access_set "
+_OBJECT_PREFIX = "rls_access_set_"
 _HASH_LENGTH = 8
 _NAME_PATTERN = re.compile(r"[a-z_][a-z0-9_]*")
 # The name of the view's single column.  It never meets a column of the
 # policy's table: the policy compares it with a table-qualified column.
-VIEW_KEY_COLUMN = "lookup_key"
+VIEW_KEY_COLUMN = "set_key"
 
 
 class Strategy(str, enum.Enum):
@@ -59,7 +59,7 @@ class Strategy(str, enum.Enum):
     view = "VIEW"
 
 
-class HelperKind(str, enum.Enum):
+class AccessSetKind(str, enum.Enum):
     function = "FUNCTION"
     view = "VIEW"
 
@@ -73,8 +73,8 @@ def _sql_string(value: str) -> str:
 
 
 @dataclasses.dataclass(frozen=True)
-class HelperDDL:
-    """The statements that create and drop a lookup's helper object.
+class AccessSetDDL:
+    """The statements that create and drop an access set's database object.
 
     ``create`` does not include the ``COMMENT`` that marks the object as
     managed by this package; ``statements`` does.  The comment stores
@@ -82,7 +82,7 @@ class HelperDDL:
     and recreated (e.g. by a migration's downgrade) without its declaration.
     """
 
-    kind: HelperKind
+    kind: AccessSetKind
     name: str
     schema: str | None
     create: tuple[str, ...]
@@ -97,13 +97,13 @@ class HelperDDL:
 
     @property
     def comment_target(self) -> str:
-        if self.kind is HelperKind.function:
+        if self.kind is AccessSetKind.function:
             return f"FUNCTION {self.qualified_name}()"
         return f"VIEW {self.qualified_name}"
 
     @property
     def comment(self) -> str:
-        return LOOKUP_MARKER + json.dumps(
+        return ACCESS_SET_MARKER + json.dumps(
             {
                 "kind": self.kind.value,
                 "name": self.name,
@@ -119,7 +119,7 @@ class HelperDDL:
         comment = f"COMMENT ON {self.comment_target} IS {_sql_string(self.comment)}"
         return (self.create[0], comment, *self.create[1:])
 
-    def in_schema(self, schema: str) -> HelperDDL:
+    def in_schema(self, schema: str) -> AccessSetDDL:
         """The same helper, qualified with the schema it was found in.
 
         A helper declared without a schema is created in, and named in its
@@ -129,12 +129,12 @@ class HelperDDL:
         if self.schema is not None:
             return self
         unqualified = policy.quote_identifier(self.name)
-        qualified = HelperDDL(self.kind, self.name, schema, ("",), "").qualified_name
+        qualified = AccessSetDDL(self.kind, self.name, schema, ("",), "").qualified_name
 
         def qualify(statement: str) -> str:
             return statement.replace(unqualified, qualified)
 
-        return HelperDDL(
+        return AccessSetDDL(
             self.kind,
             self.name,
             schema,
@@ -143,14 +143,14 @@ class HelperDDL:
         )
 
     @classmethod
-    def from_comment(cls, comment: str | None) -> HelperDDL | None:
+    def from_comment(cls, comment: str | None) -> AccessSetDDL | None:
         """Read the helper described by a comment written by ``comment``."""
-        if comment is None or not comment.startswith(LOOKUP_MARKER):
+        if comment is None or not comment.startswith(ACCESS_SET_MARKER):
             return None
         try:
-            data = json.loads(comment[len(LOOKUP_MARKER) :])
+            data = json.loads(comment[len(ACCESS_SET_MARKER) :])
             return cls(
-                kind=HelperKind(data["kind"]),
+                kind=AccessSetKind(data["kind"]),
                 name=data["name"],
                 schema=data["schema"],
                 create=tuple(data["create"]),
@@ -161,10 +161,10 @@ class HelperDDL:
 
 
 @dataclasses.dataclass(frozen=True)
-class SessionLookup:
+class AccessSet:
     """A set of keys that the session's context values give access to.
 
-    Build it with ``SessionLookup.from_sqla`` and use it in a policy
+    Build it with ``AccessSet.from_sqla`` and use it in a policy
     expression with ``contains``.
     """
 
@@ -196,20 +196,20 @@ class SessionLookup:
         owner: str | None = None,
         grant_to: abc.Sequence[str] = ("PUBLIC",),
         schema: str | None = None,
-    ) -> SessionLookup:
-        """Declare a session lookup.
+    ) -> AccessSet:
+        """Declare an access set.
 
         ``query`` receives the context values of ``condition_args`` (in
         order) and returns a ``SELECT`` of exactly one column: the keys the
         session can access, e.g. the ids of the patients of the current
         provider's practices.  It must filter on the context values, and
         should return only what the policies of the tables it reads would
-        let the session see (see the README).  A lookup returns no keys
+        let the session see (see the README).  An access set returns no keys
         while any of its context values is unset.
 
-        ``name`` is a lowercase identifier.  The helper object is named
-        ``rls_lookup_<name>_<hash>``, where the hash covers its whole
-        definition, so changing the lookup renames it and the policies that
+        ``name`` is a lowercase identifier.  The database object is named
+        ``rls_access_set_<name>_<hash>``, where the hash covers its whole
+        definition, so changing the access set renames it and the policies that
         use it.
 
         ``security_definer`` (function strategy only) runs the function with
@@ -217,7 +217,7 @@ class SessionLookup:
         makes the given role the helper's owner; the role running the DDL
         must be a member of it.  ``grant_to`` lists the roles that may
         execute the function or select from the view: every role that
-        queries a table whose policies use the lookup needs it.  ``schema``
+        queries a table whose policies use the access set needs it.  ``schema``
         is the schema of the helper; by default it is created in, and its
         tables resolved from, the connection's ``search_path``, like the
         policies.
@@ -225,20 +225,20 @@ class SessionLookup:
         strategy = Strategy(strategy)
         if not _NAME_PATTERN.fullmatch(name):
             raise ValueError(
-                f"Session lookup name {name!r} must be a lowercase identifier "
+                f"Access set name {name!r} must be a lowercase identifier "
                 "(letters, digits and underscores)"
             )
         if not condition_args:
             raise ValueError(
-                f"Session lookup {name!r} has no condition_args: a session "
-                "lookup must be scoped to the session's context values"
+                f"Access set {name!r} has no condition_args: a session "
+                "access set must be scoped to the session's context values"
             )
         if isinstance(grant_to, str):
             raise TypeError("grant_to must be a sequence of role names, not a string")
         if not grant_to:
             raise ValueError(
                 "grant_to must not be empty: every role that queries a table "
-                "whose policies use the lookup needs access to it"
+                "whose policies use the access set needs access to it"
             )
         if security_definer and strategy is not Strategy.function:
             raise ValueError("security_definer is only supported by Strategy.function")
@@ -251,22 +251,22 @@ class SessionLookup:
         select = query(*values)
         if not isinstance(select, selectable.Select):
             raise TypeError(
-                f"The query of session lookup {name!r} must return a "
+                f"The query of access set {name!r} must return a "
                 f"sqlalchemy Select, not {type(select).__name__}"
             )
         if len(select.selected_columns) != 1:
             raise ValueError(
-                f"The query of session lookup {name!r} must select exactly one "
+                f"The query of access set {name!r} must select exactly one "
                 f"column (the key), not {len(select.selected_columns)}"
             )
         key = select.selected_columns[0]
         key_type = key.type
         if isinstance(key_type, sqlalchemy.types.NullType):
             raise TypeError(
-                f"The key column of session lookup {name!r} has no type; "
+                f"The key column of access set {name!r} has no type; "
                 "select a typed column or cast it"
             )
-        # The lookup matches nothing while a context value is unset.  The
+        # The access set matches nothing while a context value is unset.  The
         # check has no column references, so Postgres evaluates it once,
         # before the rest of the query (a "One-Time Filter"), and skips the
         # query when it fails.  This also keeps index scans from seeing the
@@ -285,12 +285,12 @@ class SessionLookup:
             # The query may aggregate (an aggregate without GROUP BY returns
             # a row even when WHERE removes every input row), so its result
             # is checked too.
-            inner = select.subquery("rls_lookup_query")
+            inner = select.subquery("rls_access_set_query")
             select = sqlalchemy.select(inner.c[VIEW_KEY_COLUMN]).where(*guards)
-        if lookups_in(select):
+        if access_sets_in(select):
             raise ValueError(
-                f"The query of session lookup {name!r} uses another session "
-                "lookup; nested lookups are not supported. Write the inner "
+                f"The query of access set {name!r} uses another session "
+                "access set; nested access sets are not supported. Write the inner "
                 "condition into the query instead."
             )
         query_sql = str(
@@ -316,8 +316,8 @@ class SessionLookup:
         )
 
     @property
-    def helper_name(self) -> str | None:
-        """The name of the helper object, or None for ``Strategy.inline``."""
+    def object_name(self) -> str | None:
+        """The name of the database object, or None for ``Strategy.inline``."""
         if self.strategy is Strategy.inline:
             return None
         definition = json.dumps(
@@ -333,24 +333,24 @@ class SessionLookup:
         )
         digest = hashlib.sha256(definition.encode()).hexdigest()[:_HASH_LENGTH]
         keep = policy._MAX_IDENTIFIER_BYTES - _HASH_LENGTH - 1
-        base = f"{_HELPER_PREFIX}{self.name}".encode()[:keep].decode(errors="ignore")
+        base = f"{_OBJECT_PREFIX}{self.name}".encode()[:keep].decode(errors="ignore")
         return f"{base}_{digest}"
 
     @property
-    def ddl(self) -> HelperDDL | None:
-        """The statements that create and drop the helper object."""
-        name = self.helper_name
+    def ddl(self) -> AccessSetDDL | None:
+        """The statements that create and drop the database object."""
+        name = self.object_name
         if name is None:
             return None
         kind = (
-            HelperKind.function
+            AccessSetKind.function
             if self.strategy is Strategy.function
-            else HelperKind.view
+            else AccessSetKind.view
         )
-        skeleton = HelperDDL(kind, name, self.schema, ("",), "")
+        skeleton = AccessSetDDL(kind, name, self.schema, ("",), "")
         target = skeleton.comment_target
         roles = ", ".join(policy.render_role(role) for role in self.grant_to)
-        if kind is HelperKind.function:
+        if kind is AccessSetKind.function:
             # A SQL-standard body (BEGIN ATOMIC) is parsed when the function
             # is created, so its tables and functions are resolved then, as
             # in views and policies, and not on the caller's search_path.
@@ -381,7 +381,7 @@ class SessionLookup:
             drop = f"DROP VIEW IF EXISTS {skeleton.qualified_name}"
         if self.owner is not None:
             create.append(f"ALTER {target} OWNER TO {policy.render_role(self.owner)}")
-        return HelperDDL(kind, name, self.schema, tuple(create), drop)
+        return AccessSetDDL(kind, name, self.schema, tuple(create), drop)
 
     def contains(self, column: elements.ColumnElement) -> elements.ColumnElement:
         """Whether ``column`` (of the policy's table) is one of the keys.
@@ -397,7 +397,7 @@ class SessionLookup:
         column_name = getattr(column, "name", None)
         if not isinstance(table, sqlalchemy.TableClause) or column_name is None:
             raise ValueError(
-                f"Session lookup {self.name!r}: contains() needs a column bound "
+                f"Access set {self.name!r}: contains() needs a column bound "
                 "to the policy's table, e.g. sqlalchemy.table('notes', "
                 "sqlalchemy.column('account_id')).c.account_id"
             )
@@ -441,9 +441,9 @@ class SessionLookup:
                 # a set-returning key (e.g. unnest()) stays out of WHERE, and
                 # the comparison applies after LIMIT, GROUP BY, DISTINCT...
                 # The alias must not be the policy table's name either.
-                alias = f"{_HELPER_PREFIX}{self.name}"
+                alias = f"{_OBJECT_PREFIX}{self.name}"
                 if alias == table.name:
-                    alias = f"{_HELPER_PREFIX}q_{self.name}"
+                    alias = f"{_OBJECT_PREFIX}q_{self.name}"
                 alias = alias.encode()[: policy._MAX_IDENTIFIER_BYTES].decode(
                     errors="ignore"
                 )
@@ -455,10 +455,10 @@ class SessionLookup:
                     .exists()
                 )
             case Strategy.function:
-                ddl = typing.cast(HelperDDL, self.ddl)
+                ddl = typing.cast(AccessSetDDL, self.ddl)
                 # IN is NULL rather than false when the set or the column
                 # holds NULLs; EXISTS (the other strategies) is false.  The
-                # same answer keeps a negated lookup equivalent.
+                # same answer keeps a negated access set equivalent.
                 return sql.func.coalesce(
                     outer.in_(
                         sqlalchemy.select(
@@ -471,7 +471,7 @@ class SessionLookup:
                     type_=sqlalchemy.Boolean,
                 )
             case Strategy.view:
-                ddl = typing.cast(HelperDDL, self.ddl)
+                ddl = typing.cast(AccessSetDDL, self.ddl)
                 view = sqlalchemy.table(
                     ddl.name,
                     sqlalchemy.column(VIEW_KEY_COLUMN, column_type),
@@ -510,10 +510,10 @@ def _is_plain(query: selectable.Select) -> bool:
     )
 
 
-def _revoke_inherited(kind: HelperKind, qualified_name: str) -> str:
+def _revoke_inherited(kind: AccessSetKind, qualified_name: str) -> str:
     """Revoke what the helper got from default privileges (ALTER DEFAULT
     PRIVILEGES), so that only ``grant_to`` can use it."""
-    if kind is HelperKind.function:
+    if kind is AccessSetKind.function:
         catalog, acl, owner, cast, object_kind = (
             "pg_proc",
             "proacl",
@@ -543,19 +543,19 @@ def _revoke_inherited(kind: HelperKind, qualified_name: str) -> str:
 
 
 class _Membership(elements.ColumnElement[bool]):
-    """The expression ``SessionLookup.contains`` returns: it renders as the
-    lookup's membership test and records the lookup, so that a policy using
+    """The expression ``AccessSet.contains`` returns: it renders as the
+    access set's membership test and records the access set, so that a policy using
     it (even when built outside the policy's lambda) creates its helper."""
 
-    __visit_name__ = "rls_session_lookup_membership"
+    __visit_name__ = "rls_access_set_membership"
     inherit_cache = False
     _traverse_internals: visitors._TraverseInternalsType = [  # noqa: RUF012
         ("element", visitors.InternalTraversal.dp_clauseelement)
     ]
 
-    def __init__(self, element: elements.ColumnElement, lookup: SessionLookup) -> None:
+    def __init__(self, element: elements.ColumnElement, access_set: AccessSet) -> None:
         self.element = element.self_group()
-        self.lookup = lookup
+        self.access_set = access_set
         self.type = sqlalchemy.Boolean()
 
 
@@ -566,28 +566,28 @@ def _compile_membership(
     return compiler.process(element.element, **kw)
 
 
-def lookups_in(clause: elements.ClauseElement) -> tuple[SessionLookup, ...]:
-    """The session lookups an expression uses, in order, once each."""
+def access_sets_in(clause: elements.ClauseElement) -> tuple[AccessSet, ...]:
+    """The access sets an expression uses, in order, once each."""
     return tuple(
         dict.fromkeys(
-            element.lookup
+            element.access_set
             for element in visitors.iterate(clause)
             if isinstance(element, _Membership)
         )
     )
 
 
-def session_lookups(metadata: sqlalchemy.MetaData) -> list[SessionLookup]:
-    """The lookups with a helper object used by the policies of ``metadata``."""
-    found: dict[str, SessionLookup] = {}
+def used_access_sets(metadata: sqlalchemy.MetaData) -> list[AccessSet]:
+    """The access sets with a database object used by the policies of ``metadata``."""
+    found: dict[str, AccessSet] = {}
     for policies in policy.resolved_policies(metadata).values():
         for p in policies:
-            for used in getattr(p, "lookups", ()):
+            for used in getattr(p, "access_sets", ()):
                 ddl = used.ddl
                 if ddl is not None:
                     found.setdefault(ddl.qualified_name, used)
     return list(found.values())
 
 
-def helper_ddls(metadata: sqlalchemy.MetaData) -> list[HelperDDL]:
-    return [typing.cast(HelperDDL, used.ddl) for used in session_lookups(metadata)]
+def access_set_ddls(metadata: sqlalchemy.MetaData) -> list[AccessSetDDL]:
+    return [typing.cast(AccessSetDDL, used.ddl) for used in used_access_sets(metadata)]

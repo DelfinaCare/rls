@@ -2,7 +2,7 @@ import sqlalchemy
 from sqlalchemy import engine
 from sqlalchemy import orm
 
-from rls import lookup as lookup_module
+from rls import access_set as access_set_module
 from rls import policy as policy_module
 
 
@@ -38,8 +38,8 @@ def create_policies_no_commit(
     # Policies may call these helper functions, so they are created first.
     for function in policy_module.row_visible_functions(Base.metadata):
         connection.execute(sqlalchemy.text(function.create_sql.replace(":", "\\:")))
-    for ddl in lookup_module.helper_ddls(Base.metadata):
-        create_lookup_helper(connection, ddl)
+    for ddl in access_set_module.access_set_ddls(Base.metadata):
+        create_access_set(connection, ddl)
     for table, rls_settings in all_policies.items():
         if not rls_settings:
             continue
@@ -79,10 +79,10 @@ def create_policies_no_commit(
             )
 
 
-def create_lookup_helper(
-    connection: engine.Connection, ddl: lookup_module.HelperDDL
+def create_access_set(
+    connection: engine.Connection, ddl: access_set_module.AccessSetDDL
 ) -> None:
-    """Create a session lookup's helper object unless it already exists.
+    """Create an access set's database object unless it already exists.
 
     Its name covers its whole definition, so an existing object of that name
     is already up to date.  Helpers that are no longer used are not dropped.
@@ -91,7 +91,7 @@ def create_lookup_helper(
     # the same name elsewhere on the search_path reads other tables.
     catalog, namespace, extra = (
         ("pg_proc", "pronamespace", "proname = :name AND pronargs = 0")
-        if ddl.kind is lookup_module.HelperKind.function
+        if ddl.kind is access_set_module.AccessSetKind.function
         else ("pg_class", "relnamespace", "relname = :name AND relkind = 'v'")
     )
     schema = "current_schema()" if ddl.schema is None else ":schema"
