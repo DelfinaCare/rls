@@ -286,9 +286,113 @@ class StrategyTests(unittest.TestCase):
         )
         sa.Index("t_a", table.c.a, unique=True)
         sa.Index("t_b", table.c.b, unique=True, postgresql_where=table.c.active)
+        sa.Index("t_active", sa.func.nullif(table.c.active, False), unique=True)
         self.assertTrue(paths._is_unique(table.c.id))
         self.assertTrue(paths._is_unique(table.c.a))
         self.assertFalse(paths._is_unique(table.c.b))
+        # An expression index that uses the column does not make it unique.
+        self.assertFalse(paths._is_unique(table.c.active))
+
+    def test_aliased_targets_are_rejected(self) -> None:
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class Owner(Base):
+            __tablename__ = "owner"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+
+        owner_alias = orm.aliased(Owner)
+
+        class Item(Base):
+            __tablename__ = "item"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            owner_id: orm.Mapped[int] = orm.mapped_column()
+            owner: orm.Mapped[Owner] = orm.relationship(
+                owner_alias,
+                primaryjoin=lambda: sa.orm.foreign(Item.owner_id) == owner_alias.id,
+                viewonly=True,
+            )
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path("owner", condition_arg=STAFF_ID, column="id")
+            ]
+
+        with self.assertRaisesRegex(ValueError, "alias"):
+            policy.resolved_policies(Base.metadata)
+
+    def test_unprotected_association_tables_are_rejected(self) -> None:
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+        links = sa.Table(
+            "links",
+            Base.metadata,
+            sa.Column("item_id", sa.ForeignKey("item.id"), primary_key=True),
+            sa.Column("owner_id", sa.ForeignKey("owner.id"), primary_key=True),
+        )
+
+        class Owner(Base):
+            __tablename__ = "owner"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+
+        class Item(Base):
+            __tablename__ = "item"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            owners: orm.Mapped[list[Owner]] = orm.relationship(
+                secondary=links, viewonly=True
+            )
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path("owners", condition_arg=STAFF_ID)
+            ]
+
+        with self.assertRaisesRegex(ValueError, "association table 'links'"):
+            policy.resolved_policies(Base.metadata)
+
+    def test_tables_of_another_metadata_are_unprovable(self) -> None:
+        class Other(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Other)
+
+        class TeamStaff(Other):
+            __tablename__ = "team_staff"
+            team_id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            staff_id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_sqla(
+                    expr=lambda: sa.false(),
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                    policy_type=policy.PolicyType.restrictive,
+                )
+            ]
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class Member(Base):
+            __tablename__ = "member"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            team_id: orm.Mapped[int] = orm.mapped_column()
+            staff: orm.Mapped[list[TeamStaff]] = orm.relationship(
+                TeamStaff,
+                primaryjoin=lambda: sa.orm.foreign(TeamStaff.team_id) == Member.team_id,
+                viewonly=True,
+            )
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path(
+                    "staff", condition_arg=STAFF_ID, column="staff_id"
+                )
+            ]
+
+        with self.assertWarnsRegex(paths.PathPolicyWarning, "another metadata"):
+            (p,) = policy.resolved_policies(Base.metadata)["member"]
+        assert isinstance(p, policy.Policy)
+        self.assertEqual(_strategies(p), [lookup.Strategy.inline])
 
     def test_strategy_can_be_chosen(self) -> None:
         def doc_policies() -> list[typing.Any]:

@@ -96,7 +96,10 @@ def _is_unique(column: sqlalchemy.Column) -> bool:
     # A partial unique index (WHERE ...) does not make the column unique.
     return any(
         index.unique
-        and list(index.columns) == [column]
+        # The indexed expression must be the column itself, not an
+        # expression that uses it (nullif(column, 0)).
+        and len(index.expressions) == 1
+        and index.expressions[0] is column
         and not any(
             value is not None
             for key, value in index.dialect_kwargs.items()
@@ -157,6 +160,17 @@ class PathPolicy(policy.RelationshipPolicy):
                     mapper, f"{target.class_.__name__} uses inheritance; use from_sqla"
                 )
             target_table = typing.cast(sqlalchemy.Table, target.local_table)
+            # The lookup reads the tables themselves: an aliased target or
+            # association table would mix the alias's columns with them.
+            if prop.target is not target_table or (
+                prop.secondary is not None
+                and not isinstance(prop.secondary, sqlalchemy.Table)
+            ):
+                raise self._error(
+                    mapper,
+                    f"{name!r} targets an alias or a selectable, not a table; "
+                    "use from_sqla",
+                )
             if prop.secondary is None:
                 pairs = prop.local_remote_pairs or []
                 if len(pairs) != 1 or not policy._is_column_equality(
@@ -170,6 +184,17 @@ class PathPolicy(policy.RelationshipPolicy):
                 steps.append([target_table, remote, None])
             else:
                 secondary = typing.cast(sqlalchemy.Table, prop.secondary)
+                # Whoever can write links decides who reaches the rows, so the
+                # links must be protected, as for from_relationship.
+                links = secondary.metadata.info.get("rls_policies", {})
+                if not links.get(secondary.fullname):
+                    raise self._error(
+                        mapper,
+                        f"the association table {secondary.fullname!r} of {name!r} "
+                        "has no RLS policies, so anyone who can write to it could "
+                        "link rows to gain access to them. Declare its policies "
+                        "(e.g. with rls.register.table_policies).",
+                    )
                 pairs = prop.synchronize_pairs or []
                 secondary_pairs = prop.secondary_synchronize_pairs or []
                 if (
@@ -333,6 +358,9 @@ class PathPolicy(policy.RelationshipPolicy):
         }
         arg = typing.cast(policy.ConditionArg, self.condition_arg)
         for index, step in enumerate(chain.steps):
+            if step.table.metadata is not metadata:
+                # Its policies are declared on another base, out of sight.
+                return f"{step.table.fullname!r} belongs to another metadata"
             table_policies = declared.get(step.table.fullname, [])
             if not table_policies:
                 continue
