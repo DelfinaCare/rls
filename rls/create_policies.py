@@ -107,3 +107,4 @@ def create_lookup_helper(
         return
     for statement in ddl.statements:
         connection.execute(sqlalchemy.text(statement.replace(":", "\\:")))
+    lookup_module.check_view_owner(connection, ddl)

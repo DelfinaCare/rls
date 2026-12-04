@@ -291,8 +291,11 @@ def create_rls_session_lookup(
     operations: alembic_operations.Operations,
     operation: CreateSessionLookupOp,
 ) -> None:
-    for statement in operation.to_ddl().statements:
+    ddl = operation.to_ddl()
+    for statement in ddl.statements:
         operations.execute(_escape_colons(statement))
+    if not operations.migration_context.as_sql:
+        lookup.check_view_owner(operations.get_bind(), ddl)
 
 
 @alembic_operations.Operations.implementation_for(DropSessionLookupOp)

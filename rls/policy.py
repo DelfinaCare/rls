@@ -582,6 +582,84 @@ class Policy(pydantic.BaseModel):
             link_policies=link_policies,
         )
 
+    @classmethod
+    def from_path(
+        cls,
+        *path: str,
+        condition_arg: ConditionArg,
+        column: str | None = None,
+        cmd: Command = Command.all,
+        name: str | None = None,
+        strategy: typing.Any = None,
+        allow_bypass_rls: bool = True,
+        policy_type: PolicyType = PolicyType.permissive,
+        roles: abc.Sequence[str] | None = None,
+    ) -> RelationshipPolicy:
+        """Declare a policy that follows a path of relationships to the row
+        whose primary key is a context value.
+
+        ``Policy.from_path("account", "practices", "staff",
+        condition_arg=provider_id)`` on ``Note`` makes a note accessible when
+        its account belongs to a practice the current provider works at.
+        Each name is a relationship of the model the previous one leads to.
+        The last model's primary key is compared with the context value, or
+        its ``column`` if given (``Policy.from_path("author",
+        condition_arg=account_id, column="account_id")``: a book is accessible
+        when its author's ``account_id`` is the session's; with no path, the
+        table's own column).  Like ``from_relationship(..., condition_arg=...)``,
+        the policy follows
+        the rows on the path, not what the session may see of the tables in
+        between.
+
+        ``strategy`` (an ``rls.lookup.Strategy``) defaults to choosing one
+        from the path (see ``rls.paths``): a comparison on the row itself
+        when the path needs no other table, a function when it yields at
+        most one key per session, a view when it can be larger and the
+        tables it reads are provably no more permissive than their own
+        policies, and otherwise the inline subquery, with a
+        ``rls.paths.PathPolicyWarning``.  The other arguments behave as in
+        ``from_relationship``; ``name`` defaults to
+        ``<policy_type>_<path>_<comparator name>_<cmd>``.
+        """
+        from rls import paths
+
+        if isinstance(roles, str):
+            raise TypeError("roles must be a sequence of role names, not a string")
+        return paths.PathPolicy(
+            relationship=".".join(path) or "<primary key>",
+            path=tuple(path),
+            strategy=strategy,
+            column=column,
+            cmd=cmd,
+            condition_arg=condition_arg,
+            base_name=name,
+            allow_bypass_rls=allow_bypass_rls,
+            policy_type=policy_type,
+            roles=tuple(roles) if roles is not None else None,
+        )
+
+    @classmethod
+    def from_primary_key(
+        cls,
+        condition_arg: ConditionArg,
+        cmd: Command = Command.all,
+        name: str | None = None,
+        allow_bypass_rls: bool = True,
+        policy_type: PolicyType = PolicyType.permissive,
+        roles: abc.Sequence[str] | None = None,
+    ) -> RelationshipPolicy:
+        """Declare a policy that makes the row whose (single-column) primary
+        key is the context value accessible: ``Policy.from_path()`` with an
+        empty path."""
+        return cls.from_path(
+            condition_arg=condition_arg,
+            cmd=cmd,
+            name=name,
+            allow_bypass_rls=allow_bypass_rls,
+            policy_type=policy_type,
+            roles=roles,
+        )
+
     def render_policy(
         self, table_name: str, schemaname: str | None = None
     ) -> sqlalchemy.TextClause:

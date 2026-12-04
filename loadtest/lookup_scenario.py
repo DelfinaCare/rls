@@ -43,12 +43,17 @@ cross-table policies:
 ``view``
     Session lookups with ``Strategy.view``, owned by the role that creates
     them (here a superuser, which is not subject to RLS).
-``view_rls_owner``
-    The same views owned by ``LOOKUP_RLS_OWNER``, a role that is subject to
-    the policies of the tables the views read.
 ``mixed``
     ``Strategy.view`` for the large set (``provider_patients``),
     ``Strategy.function`` for the others.
+``auto``
+    The relationship rules declared with ``Policy.from_path`` /
+    ``Policy.from_primary_key``, which choose the strategy themselves; the
+    rules that are not paths (linked account write permissions, account
+    chains) are function lookups, as in ``mixed``.
+
+(A view owned by a role that is subject to the policies of the tables it
+reads, ``LOOKUP_RLS_OWNER`` here, raises ``rls.lookup.LookupOwnerError``.)
 """
 
 import dataclasses
@@ -71,8 +76,8 @@ VARIANTS = (
     "function",
     "definer_function",
     "view",
-    "view_rls_owner",
     "mixed",
+    "auto",
 )
 APP_ROLE = "lookup_app"
 LOOKUP_RLS_OWNER = "lookup_rls_owner"
@@ -213,8 +218,6 @@ def _session_lookups(variant: str) -> Lookups:
                 return {"strategy": lookup.Strategy.function, "security_definer": True}
             case "view":
                 return {"strategy": lookup.Strategy.view}
-            case "view_rls_owner":
-                return {"strategy": lookup.Strategy.view, "owner": LOOKUP_RLS_OWNER}
             case "mixed":
                 large = name == "provider_patients"
                 return {
@@ -337,9 +340,54 @@ def _patient_data_policies(
     ]
 
 
+def _path_policies(
+    to_account: tuple[str, ...],
+    table: sa.TableClause,
+    account_col: str,
+    resource: str,
+    rules: Lookups,
+) -> list[typing.Any]:
+    """The policies of _patient_data_policies, with the relationship rules
+    declared as paths (``to_account`` leads from the table to its account)."""
+    col = table.c[account_col]
+    path = policy.Policy.from_path
+    return [
+        path(*to_account, condition_arg=ACCOUNT_ID, name="owner")
+        if to_account
+        else policy.Policy.from_primary_key(ACCOUNT_ID, name="owner"),
+        _admin_read(),
+        path(
+            *to_account,
+            "practices",
+            "staff",
+            condition_arg=PROVIDER_ID,
+            name="provider",
+        ),
+        path(
+            *to_account,
+            "linkages",
+            condition_arg=LINKAGE_ID,
+            cmd=policy.Command.select,
+            name="linked_read",
+        ),
+        _p(
+            "linked_write",
+            lambda: rules.linked_writable(resource, col),
+            [],
+            policy.Command.update,
+        ),
+        _p("chain_read", lambda: rules.chain_accounts(col), [], policy.Command.select),
+    ]
+
+
 def build(variant: str) -> type[orm.DeclarativeBase]:
     """Declare the scenario's models with the given variant's policies."""
-    rules = _baseline_lookups() if variant == "baseline" else _session_lookups(variant)
+    auto = variant == "auto"
+    if variant == "baseline":
+        rules = _baseline_lookups()
+    else:
+        rules = _session_lookups("function" if auto else variant)
+    path = policy.Policy.from_path
 
     class Base(orm.DeclarativeBase):
         pass
@@ -347,9 +395,15 @@ def build(variant: str) -> type[orm.DeclarativeBase]:
     register.base_wrapper(Base, Context)
     integer = sa.Integer
 
+    def fk(target: str, **kw: typing.Any) -> typing.Any:
+        return orm.mapped_column(sa.ForeignKey(target), **kw)
+
     class Practice(Base):
         __tablename__ = "practice"
         id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+        staff: orm.Mapped[list[Provider]] = orm.relationship(
+            secondary="provider_practice", viewonly=True
+        )
         __rls_policies__: typing.ClassVar = [
             _p("everyone", sa.true, [], policy.Command.select)
         ]
@@ -358,81 +412,151 @@ def build(variant: str) -> type[orm.DeclarativeBase]:
         __tablename__ = "provider"
         id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
         name: orm.Mapped[str]
-        __rls_policies__: typing.ClassVar = [
-            _p("own", lambda p: T_PROVIDER.c.id == p, [PROVIDER_ID]),
-            _admin_read(),
-            _p(
-                "assigned_guide",
-                lambda: rules.assigned_guides(T_PROVIDER.c.id),
-                [],
-                policy.Command.select,
-            ),
-        ]
+        guided_accounts: orm.Mapped[list[Account]] = orm.relationship(viewonly=True)
+        __rls_policies__: typing.ClassVar = (
+            [
+                policy.Policy.from_primary_key(PROVIDER_ID, name="own"),
+                _admin_read(),
+                path(
+                    "guided_accounts",
+                    condition_arg=ACCOUNT_ID,
+                    cmd=policy.Command.select,
+                    name="assigned_guide",
+                ),
+            ]
+            if auto
+            else [
+                _p("own", lambda p: T_PROVIDER.c.id == p, [PROVIDER_ID]),
+                _admin_read(),
+                _p(
+                    "assigned_guide",
+                    lambda: rules.assigned_guides(T_PROVIDER.c.id),
+                    [],
+                    policy.Command.select,
+                ),
+            ]
+        )
 
     class ProviderPractice(Base):
         __tablename__ = "provider_practice"
-        provider_id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
-        practice_id: orm.Mapped[int] = orm.mapped_column(primary_key=True, index=True)
+        provider_id: orm.Mapped[int] = fk("provider.id", primary_key=True)
+        practice_id: orm.Mapped[int] = fk("practice.id", primary_key=True, index=True)
+        provider: orm.Mapped[Provider] = orm.relationship(viewonly=True)
         __rls_policies__: typing.ClassVar = [
-            _p("own", lambda p: T_PROVIDER_PRACTICE.c.provider_id == p, [PROVIDER_ID]),
+            path("provider", condition_arg=PROVIDER_ID, name="own")
+            if auto
+            else _p(
+                "own", lambda p: T_PROVIDER_PRACTICE.c.provider_id == p, [PROVIDER_ID]
+            ),
             _admin_read(),
         ]
 
     class UserPractice(Base):
         __tablename__ = "user_practice"
-        account_id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
-        practice_id: orm.Mapped[int] = orm.mapped_column(primary_key=True, index=True)
-        __rls_policies__: typing.ClassVar = [
-            _p("owner", lambda a: T_USER_PRACTICE.c.account_id == a, [ACCOUNT_ID]),
-            _admin_read(),
-            _p(
-                "provider",
-                lambda: rules.staff_practices(T_USER_PRACTICE.c.practice_id),
-                [],
-            ),
-        ]
+        account_id: orm.Mapped[int] = fk("account.id", primary_key=True)
+        practice_id: orm.Mapped[int] = fk("practice.id", primary_key=True, index=True)
+        account: orm.Mapped[Account] = orm.relationship(viewonly=True)
+        practice: orm.Mapped[Practice] = orm.relationship(viewonly=True)
+        __rls_policies__: typing.ClassVar = (
+            [
+                path("account", condition_arg=ACCOUNT_ID, name="owner"),
+                _admin_read(),
+                path("practice", "staff", condition_arg=PROVIDER_ID, name="provider"),
+            ]
+            if auto
+            else [
+                _p("owner", lambda a: T_USER_PRACTICE.c.account_id == a, [ACCOUNT_ID]),
+                _admin_read(),
+                _p(
+                    "provider",
+                    lambda: rules.staff_practices(T_USER_PRACTICE.c.practice_id),
+                    [],
+                ),
+            ]
+        )
 
     class Account(Base):
         __tablename__ = "account"
         id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
-        guide_id: orm.Mapped[int | None] = orm.mapped_column(
-            sa.ForeignKey("provider.id"), index=True
+        guide_id: orm.Mapped[int | None] = fk("provider.id", index=True)
+        practices: orm.Mapped[list[Practice]] = orm.relationship(
+            secondary="user_practice", viewonly=True
         )
-        __rls_policies__: typing.ClassVar = _patient_data_policies(
-            T_ACCOUNT, "id", "account", rules
+        linkages: orm.Mapped[list[AccountLinkage]] = orm.relationship(viewonly=True)
+        __rls_policies__: typing.ClassVar = (
+            _path_policies((), T_ACCOUNT, "id", "account", rules)
+            if auto
+            else _patient_data_policies(T_ACCOUNT, "id", "account", rules)
         )
 
     class AccountLinkage(Base):
         __tablename__ = "account_linkage"
         id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
-        account_id: orm.Mapped[int] = orm.mapped_column(index=True)
-        __rls_policies__: typing.ClassVar = [
-            _p("owner", lambda a: T_LINKAGE.c.account_id == a, [ACCOUNT_ID]),
-            _p("self", lambda link: T_LINKAGE.c.id == link, [LINKAGE_ID]),
-            _admin_read(),
-            _p("provider", lambda: rules.provider_patients(T_LINKAGE.c.account_id), []),
-        ]
+        account_id: orm.Mapped[int] = fk("account.id", index=True)
+        account: orm.Mapped[Account] = orm.relationship(viewonly=True)
+        __rls_policies__: typing.ClassVar = (
+            [
+                path("account", condition_arg=ACCOUNT_ID, name="owner"),
+                policy.Policy.from_primary_key(LINKAGE_ID, name="self"),
+                _admin_read(),
+                path(
+                    "account",
+                    "practices",
+                    "staff",
+                    condition_arg=PROVIDER_ID,
+                    name="provider",
+                ),
+            ]
+            if auto
+            else [
+                _p("owner", lambda a: T_LINKAGE.c.account_id == a, [ACCOUNT_ID]),
+                _p("self", lambda link: T_LINKAGE.c.id == link, [LINKAGE_ID]),
+                _admin_read(),
+                _p(
+                    "provider",
+                    lambda: rules.provider_patients(T_LINKAGE.c.account_id),
+                    [],
+                ),
+            ]
+        )
 
     class LinkedAccountPermission(Base):
         __tablename__ = "linked_account_permissions"
-        account_linkage_id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
-        account_id: orm.Mapped[int] = orm.mapped_column(primary_key=True, index=True)
+        account_linkage_id: orm.Mapped[int] = fk("account_linkage.id", primary_key=True)
+        account_id: orm.Mapped[int] = fk("account.id", primary_key=True, index=True)
         resource: orm.Mapped[str] = orm.mapped_column(primary_key=True)
         can_write: orm.Mapped[bool]
-        __rls_policies__: typing.ClassVar = [
-            _p("owner", lambda a: T_PERMISSIONS.c.account_id == a, [ACCOUNT_ID]),
-            _p(
-                "self",
-                lambda link: T_PERMISSIONS.c.account_linkage_id == link,
-                [LINKAGE_ID],
-            ),
-            _admin_read(),
-            _p(
-                "provider",
-                lambda: rules.provider_patients(T_PERMISSIONS.c.account_id),
-                [],
-            ),
-        ]
+        account: orm.Mapped[Account] = orm.relationship(viewonly=True)
+        linkage: orm.Mapped[AccountLinkage] = orm.relationship(viewonly=True)
+        __rls_policies__: typing.ClassVar = (
+            [
+                path("account", condition_arg=ACCOUNT_ID, name="owner"),
+                path("linkage", condition_arg=LINKAGE_ID, name="self"),
+                _admin_read(),
+                path(
+                    "account",
+                    "practices",
+                    "staff",
+                    condition_arg=PROVIDER_ID,
+                    name="provider",
+                ),
+            ]
+            if auto
+            else [
+                _p("owner", lambda a: T_PERMISSIONS.c.account_id == a, [ACCOUNT_ID]),
+                _p(
+                    "self",
+                    lambda link: T_PERMISSIONS.c.account_linkage_id == link,
+                    [LINKAGE_ID],
+                ),
+                _admin_read(),
+                _p(
+                    "provider",
+                    lambda: rules.provider_patients(T_PERMISSIONS.c.account_id),
+                    [],
+                ),
+            ]
+        )
 
     class AccountChain(Base):
         __tablename__ = "account_chain"
@@ -457,10 +581,13 @@ def build(variant: str) -> type[orm.DeclarativeBase]:
     class Note(Base):
         __tablename__ = "note"
         id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
-        account_id: orm.Mapped[int] = orm.mapped_column(index=True)
+        account_id: orm.Mapped[int] = fk("account.id", index=True)
         body: orm.Mapped[str]
-        __rls_policies__: typing.ClassVar = _patient_data_policies(
-            T_NOTE, "account_id", "note", rules
+        account: orm.Mapped[Account] = orm.relationship(viewonly=True)
+        __rls_policies__: typing.ClassVar = (
+            _path_policies(("account",), T_NOTE, "account_id", "note", rules)
+            if auto
+            else _patient_data_policies(T_NOTE, "account_id", "note", rules)
         )
 
     models = (
@@ -613,8 +740,8 @@ def create_schema(admin: sa.Connection, sizes: Sizes) -> None:
     admin.execute(
         sa.text(f"GRANT SELECT ON ALL TABLES IN SCHEMA public TO {LOOKUP_RLS_OWNER}")
     )
-    # The view_rls_owner variant makes this role own views, which the
-    # superuser can only do while it may create objects in the schema.
+    # Tests make this role own views, which the superuser can only do while
+    # it may create objects in the schema.
     admin.execute(sa.text(f"GRANT CREATE ON SCHEMA public TO {LOOKUP_RLS_OWNER}"))
     admin.execute(sa.text("ANALYZE"))
 

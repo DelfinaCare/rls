@@ -53,6 +53,54 @@ _NAME_PATTERN = re.compile(r"[a-z_][a-z0-9_]*")
 VIEW_KEY_COLUMN = "lookup_key"
 
 
+class LookupOwnerError(RuntimeError):
+    """A view helper's owner is subject to the row level security of a table
+    the view reads."""
+
+
+# The tables a view reads whose policies its owner is subject to: the owner
+# is not a superuser, has no BYPASSRLS, and does not own the table (or owns
+# it with FORCE ROW LEVEL SECURITY).
+_VIEW_OWNER_CHECK = (
+    "SELECT DISTINCT c.oid::regclass::text FROM pg_class v "
+    "JOIN pg_rewrite r ON r.ev_class = v.oid "
+    "JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid "
+    "AND d.refclassid = 'pg_class'::regclass "
+    "JOIN pg_class c ON c.oid = d.refobjid AND c.oid <> v.oid "
+    "JOIN pg_roles o ON o.oid = v.relowner "
+    "WHERE v.oid = CAST(:view AS regclass) AND c.relrowsecurity "
+    "AND NOT (o.rolsuper OR o.rolbypassrls "
+    "OR (c.relowner = o.oid AND NOT c.relforcerowsecurity)) ORDER BY 1"
+)
+
+
+def check_view_owner(connection: sqlalchemy.Connection, ddl: HelperDDL) -> None:
+    """Raise ``LookupOwnerError`` if the view ``ddl`` created is owned by a
+    role subject to the policies of the tables it reads.
+
+    Such a view gives no planning benefit (Postgres plans those policies
+    again) and evaluates them as its owner rather than as the session's
+    role.  This package assumes migrations run as an administrator, or that
+    ``owner`` names a role with BYPASSRLS.
+    """
+    if ddl.kind is not HelperKind.view:
+        return
+    tables = (
+        connection.execute(
+            sqlalchemy.text(_VIEW_OWNER_CHECK), {"view": ddl.qualified_name}
+        )
+        .scalars()
+        .all()
+    )
+    if tables:
+        raise LookupOwnerError(
+            f"The owner of session lookup view {ddl.qualified_name} is subject "
+            f"to the row level security of {tables}. Create it as an "
+            "administrator (a superuser or a role with BYPASSRLS), or pass an "
+            "owner that bypasses row level security."
+        )
+
+
 class Strategy(str, enum.Enum):
     inline = "INLINE"
     function = "FUNCTION"
@@ -183,6 +231,9 @@ class SessionLookup:
     query: selectable.Select = dataclasses.field(
         compare=False, repr=False, kw_only=True
     )
+    condition_args: tuple[policy.ConditionArg, ...] = dataclasses.field(
+        default=(), compare=False, repr=False, kw_only=True
+    )
 
     @classmethod
     def from_sqla(
@@ -205,7 +256,7 @@ class SessionLookup:
         provider's practices.  It must filter on the context values, and
         should return only what the policies of the tables it reads would
         let the session see (see the README).  A lookup returns no keys
-        while any of its context values is unset.
+        while any of its context values is unset (``contains`` is then false).
 
         ``name`` is a lowercase identifier.  The helper object is named
         ``rls_lookup_<name>_<hash>``, where the hash covers its whole
@@ -266,27 +317,9 @@ class SessionLookup:
                 f"The key column of session lookup {name!r} has no type; "
                 "select a typed column or cast it"
             )
-        # The lookup matches nothing while a context value is unset.  The
-        # check has no column references, so Postgres evaluates it once,
-        # before the rest of the query (a "One-Time Filter"), and skips the
-        # query when it fails.  This also keeps index scans from seeing the
-        # NULL (e.g. GIN rejects some array searches containing NULLs).
-        guards = [value.is_not(None) for value in values]
-        plain = (
-            isinstance(key, sqlalchemy.ColumnClause)
-            and isinstance(key.table, sqlalchemy.TableClause)
-            and _is_plain(select)
-        )
-        select = select.where(*guards)
         select = select.with_only_columns(
             key.label(VIEW_KEY_COLUMN), maintain_column_froms=True
         )
-        if not plain:
-            # The query may aggregate (an aggregate without GROUP BY returns
-            # a row even when WHERE removes every input row), so its result
-            # is checked too.
-            inner = select.subquery("rls_lookup_query")
-            select = sqlalchemy.select(inner.c[VIEW_KEY_COLUMN]).where(*guards)
         if lookups_in(select):
             raise ValueError(
                 f"The query of session lookup {name!r} uses another session "
@@ -313,6 +346,7 @@ class SessionLookup:
             grant_to=tuple(grant_to),
             schema=schema,
             query=select,
+            condition_args=tuple(condition_args),
         )
 
     @property
@@ -401,7 +435,20 @@ class SessionLookup:
                 "to the policy's table, e.g. sqlalchemy.table('notes', "
                 "sqlalchemy.column('account_id')).c.account_id"
             )
-        return _Membership(self._membership(table, column_name, column.type), self)
+        # The lookup matches nothing while a context value is unset.  The
+        # check comes first in an AND, so Postgres skips the lookup when it
+        # fails, and index scans in it never see the NULL (GIN rejects some
+        # array searches containing NULLs); it also covers queries that
+        # return rows from no input rows (an aggregate without GROUP BY).
+        # It is part of the policy rather than of the lookup's query: a
+        # condition without column references in a query that joins several
+        # tables makes Postgres plan the joins far longer (20x for 8 tables).
+        guards = [
+            policy._wrap_rls_value_setting(arg.comparator_name, arg.type).is_not(None)
+            for arg in self.condition_args
+        ]
+        membership = self._membership(table, column_name, column.type)
+        return _Membership(sql.and_(*guards, membership), self)
 
     def _membership(
         self,

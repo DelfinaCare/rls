@@ -1,0 +1,333 @@
+"""Unit tests of policies declared with Policy.from_path (no database)."""
+
+import typing
+import unittest
+import warnings
+
+import sqlalchemy as sa
+from sqlalchemy import orm
+
+from rls import lookup
+from rls import paths
+from rls import policy
+from rls import register
+
+STAFF_ID = policy.ConditionArg(comparator_name="staff_id", type=sa.Integer)
+MEMBER_ID = policy.ConditionArg(comparator_name="member_id", type=sa.Integer)
+SETTING = "(SELECT CAST(nullif(current_setting('rls.{}', true), '') AS INTEGER))"
+
+
+def _models(
+    team_staff_policies: typing.Callable[[], list[typing.Any]] | None = None,
+    doc_policies: typing.Callable[[], list[typing.Any]] | None = None,
+) -> type[orm.DeclarativeBase]:
+    """Staff work on teams (team_staff), members belong to a team, documents
+    belong to a member; a member has one mentor (a staff member)."""
+
+    class Base(orm.DeclarativeBase):
+        pass
+
+    register.base_wrapper(Base)
+
+    class Staff(Base):
+        __tablename__ = "staff"
+        id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+        mentees: orm.Mapped[list[Member]] = orm.relationship(viewonly=True)
+        __rls_policies__: typing.ClassVar = [
+            policy.Policy.from_primary_key(STAFF_ID, name="own")
+        ]
+
+    class Team(Base):
+        __tablename__ = "team"
+        id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+        staff: orm.Mapped[list[Staff]] = orm.relationship(
+            secondary="team_staff", viewonly=True
+        )
+
+    class TeamStaff(Base):
+        __tablename__ = "team_staff"
+        team_id: orm.Mapped[int] = orm.mapped_column(
+            sa.ForeignKey("team.id"), primary_key=True
+        )
+        staff_id: orm.Mapped[int] = orm.mapped_column(
+            sa.ForeignKey("staff.id"), primary_key=True
+        )
+        staff: orm.Mapped[Staff] = orm.relationship(viewonly=True)
+        __rls_policies__: typing.ClassVar = (
+            team_staff_policies()
+            if team_staff_policies
+            else [policy.Policy.from_path("staff", condition_arg=STAFF_ID, name="own")]
+        )
+
+    class Member(Base):
+        __tablename__ = "member"
+        id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+        team_id: orm.Mapped[int] = orm.mapped_column(sa.ForeignKey("team.id"))
+        mentor_id: orm.Mapped[int] = orm.mapped_column(sa.ForeignKey("staff.id"))
+        team: orm.Mapped[Team] = orm.relationship(viewonly=True)
+        mentor: orm.Mapped[Staff] = orm.relationship(viewonly=True)
+        __rls_policies__: typing.ClassVar = [
+            policy.Policy.from_primary_key(MEMBER_ID, name="own"),
+            policy.Policy.from_path(
+                "team", "staff", condition_arg=STAFF_ID, name="team_staff"
+            ),
+        ]
+
+    class Doc(Base):
+        __tablename__ = "doc"
+        id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+        member_id: orm.Mapped[int] = orm.mapped_column(sa.ForeignKey("member.id"))
+        member: orm.Mapped[Member] = orm.relationship(viewonly=True)
+        __rls_policies__: typing.ClassVar = (
+            doc_policies()
+            if doc_policies
+            else [
+                policy.Policy.from_path("member", condition_arg=MEMBER_ID, name="m"),
+                policy.Policy.from_path(
+                    "member", "team", "staff", condition_arg=STAFF_ID, name="staff"
+                ),
+            ]
+        )
+
+    return Base
+
+
+def _resolved(base: type[orm.DeclarativeBase], table: str) -> dict[str, policy.Policy]:
+    return {
+        p.name.rsplit("_", 1)[0]: typing.cast(policy.Policy, p)
+        for p in policy.resolved_policies(base.metadata)[table]
+    }
+
+
+def _strategies(p: policy.Policy) -> list[lookup.Strategy]:
+    return [used.strategy for used in p.lookups]
+
+
+class StrategyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        catcher = warnings.catch_warnings()
+        catcher.__enter__()
+        self.addCleanup(catcher.__exit__, None, None, None)
+        warnings.simplefilter("error", paths.PathPolicyWarning)
+
+    def test_primary_key_and_foreign_key_paths_compare_the_row(self) -> None:
+        base = _models()
+        member = _resolved(base, "member")["own"]
+        self.assertTrue(
+            member.expr.endswith(f"OR member.id = {SETTING.format('member_id')}")
+        )
+        self.assertEqual(member.lookups, ())
+        # doc -> member: the member table only passes its key through.
+        doc = _resolved(base, "doc")["m"]
+        self.assertTrue(
+            doc.expr.endswith(f"OR doc.member_id = {SETTING.format('member_id')}")
+        )
+        self.assertEqual(doc.comparator_names, ("member_id",))
+
+    def test_a_path_with_at_most_one_key_uses_a_function(self) -> None:
+        """staff -> mentees: a member has one mentor, so a member session
+        has one key."""
+
+        def staff_policies() -> list[typing.Any]:
+            return [policy.Policy.from_path("mentees", condition_arg=MEMBER_ID)]
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class Staff(Base):
+            __tablename__ = "staff"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            mentees: orm.Mapped[list[Member]] = orm.relationship(viewonly=True)
+            __rls_policies__: typing.ClassVar = staff_policies()
+
+        class Member(Base):
+            __tablename__ = "member"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            mentor_id: orm.Mapped[int] = orm.mapped_column(sa.ForeignKey("staff.id"))
+
+        (p,) = policy.resolved_policies(Base.metadata)["staff"]
+        assert isinstance(p, policy.Policy)
+        self.assertEqual(_strategies(p), [lookup.Strategy.function])
+        self.assertIn("SELECT member.mentor_id AS lookup_key", p.lookups[0].query_sql)
+        self.assertIn("WHERE member.id = ", p.lookups[0].query_sql)
+
+    def test_a_path_with_many_keys_uses_a_view_when_provably_exact(self) -> None:
+        base = _models()
+        staff = _resolved(base, "doc")["staff"]
+        self.assertEqual(_strategies(staff), [lookup.Strategy.view])
+        query = staff.lookups[0].query_sql
+        # member and staff only pass keys through and are not read.
+        self.assertIn(
+            "SELECT member.id AS lookup_key \nFROM member JOIN team_staff ON "
+            "member.team_id = team_staff.team_id \nWHERE team_staff.staff_id = ",
+            query,
+        )
+        # member's own team_staff policy has the same lookup.
+        member = _resolved(base, "member")["team_staff"]
+        self.assertEqual(_strategies(member), [lookup.Strategy.view])
+
+    def test_unprovable_paths_fall_back_to_inline_with_a_warning(self) -> None:
+        cases: dict[str, typing.Callable[[], list[typing.Any]]] = {
+            "no path policy": lambda: [
+                policy.Policy.from_sqla(
+                    expr=lambda s: sa.column("staff_id") == s,
+                    condition_args=[STAFF_ID],
+                    cmd=policy.Command.all,
+                )
+            ],
+            "restrictive": lambda: [
+                policy.Policy.from_path("staff", condition_arg=STAFF_ID),
+                policy.Policy.from_sqla(
+                    expr=lambda: sa.false(),
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                    policy_type=policy.PolicyType.restrictive,
+                ),
+            ],
+            "role scoped": lambda: [
+                policy.Policy.from_path(
+                    "staff", condition_arg=STAFF_ID, roles=["app_user"]
+                )
+            ],
+        }
+        for name, team_staff_policies in cases.items():
+            with self.subTest(name):
+                base = _models(team_staff_policies)
+                with self.assertWarns(paths.PathPolicyWarning):
+                    p = _resolved(base, "member")["team_staff"]
+                self.assertEqual(_strategies(p), [lookup.Strategy.inline])
+                self.assertIn("EXISTS (SELECT 1 \nFROM team_staff", p.expr)
+
+    def test_role_scoped_policies_prove_policies_for_the_same_roles(self) -> None:
+        def team_staff_policies() -> list[typing.Any]:
+            return [
+                policy.Policy.from_path(
+                    "staff", condition_arg=STAFF_ID, roles=["app_user", "other"]
+                )
+            ]
+
+        def doc_policies() -> list[typing.Any]:
+            return [
+                policy.Policy.from_path(
+                    "member",
+                    "team",
+                    "staff",
+                    condition_arg=STAFF_ID,
+                    roles=["app_user"],
+                )
+            ]
+
+        warnings.simplefilter("ignore", paths.PathPolicyWarning)
+        base = _models(team_staff_policies, doc_policies)
+        (doc,) = _resolved(base, "doc").values()
+        self.assertEqual(_strategies(doc), [lookup.Strategy.view])
+
+    def test_strategy_can_be_chosen(self) -> None:
+        def doc_policies() -> list[typing.Any]:
+            return [
+                policy.Policy.from_path(
+                    "member",
+                    "team",
+                    "staff",
+                    condition_arg=STAFF_ID,
+                    strategy=lookup.Strategy.function,
+                )
+            ]
+
+        (doc,) = _resolved(_models(doc_policies=doc_policies), "doc").values()
+        self.assertEqual(_strategies(doc), [lookup.Strategy.function])
+
+    def test_the_lookup_owner_is_used_for_views(self) -> None:
+        base = _models()
+        base.metadata.info[paths.LOOKUP_OWNER_KEY] = "lookup_owner"
+        staff = _resolved(base, "doc")["staff"]
+        self.assertEqual(staff.lookups[0].owner, "lookup_owner")
+
+    def test_lookup_owner_is_registered(self) -> None:
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base, lookup_owner="lookup_owner")
+        self.assertEqual(Base.metadata.info[paths.LOOKUP_OWNER_KEY], "lookup_owner")
+
+    def test_unknown_relationships_are_rejected(self) -> None:
+        def doc_policies() -> list[typing.Any]:
+            return [policy.Policy.from_path("nope", condition_arg=STAFF_ID)]
+
+        base = _models(doc_policies=doc_policies)
+        with self.assertRaisesRegex(ValueError, "has no relationship 'nope'"):
+            policy.resolved_policies(base.metadata)
+
+    def test_composite_primary_keys_cannot_end_a_path(self) -> None:
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class Pair(Base):
+            __tablename__ = "pair"
+            a: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            b: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_primary_key(STAFF_ID)
+            ]
+
+        with self.assertRaisesRegex(ValueError, "single-column primary key"):
+            policy.resolved_policies(Base.metadata)
+
+    def test_paths_back_to_the_policy_table_are_rejected(self) -> None:
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class Node(Base):
+            __tablename__ = "node"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            owner_id: orm.Mapped[int] = orm.mapped_column()
+            children: orm.Mapped[list[Node]] = orm.relationship(
+                primaryjoin="Node.id == foreign(Node.owner_id)", viewonly=True
+            )
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path("children", condition_arg=STAFF_ID)
+            ]
+
+        with self.assertRaisesRegex(ValueError, "policy's own table"):
+            policy.resolved_policies(Base.metadata)
+
+    def test_paths_are_part_of_the_recursion_check(self) -> None:
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class A(Base):
+            __tablename__ = "a"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            b_id: orm.Mapped[int] = orm.mapped_column()
+            bs: orm.Mapped[list[B]] = orm.relationship(
+                primaryjoin="A.id == foreign(B.a_id)", viewonly=True
+            )
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path("bs", condition_arg=STAFF_ID)
+            ]
+
+        class B(Base):
+            __tablename__ = "b"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            a_id: orm.Mapped[int] = orm.mapped_column()
+            as_: orm.Mapped[list[A]] = orm.relationship(
+                primaryjoin="B.id == foreign(A.b_id)", viewonly=True
+            )
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path("as_", condition_arg=STAFF_ID)
+            ]
+
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            policy.resolved_policies(Base.metadata)
+
+
+if __name__ == "__main__":
+    unittest.main()

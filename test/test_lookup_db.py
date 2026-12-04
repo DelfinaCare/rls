@@ -128,13 +128,46 @@ class EquivalenceTests(unittest.TestCase):
         self._apply("definer_function")
         self.assertTrue(all(h[2] for h in self._helpers().values()))
 
-        self._apply("view_rls_owner")
+        self._apply("view")
         helpers = self._helpers()
         self.assertEqual(len(helpers), HELPERS)
-        for kind, owner, _, options in helpers.values():
+        for kind, _, _, options in helpers.values():
             self.assertEqual(kind, "view")
-            self.assertEqual(owner, scenario.LOOKUP_RLS_OWNER)
             self.assertEqual(options, ["security_barrier=true"])
+
+    def test_views_must_be_owned_by_a_role_that_bypasses_rls(self) -> None:
+        """A view owned by a role subject to the policies of the tables it
+        reads gives no benefit and evaluates them as that role: creating one
+        fails, unless the role bypasses row level security."""
+        used = lookup.SessionLookup.from_sqla(
+            "owned",
+            lambda p: sa.select(scenario.T_PROVIDER_PRACTICE.c.practice_id).where(
+                scenario.T_PROVIDER_PRACTICE.c.provider_id == p
+            ),
+            [scenario.PROVIDER_ID],
+            lookup.Strategy.view,
+            owner=scenario.LOOKUP_RLS_OWNER,
+        )
+        ddl = typing.cast(lookup.HelperDDL, used.ddl)
+        self._apply("baseline")
+        with (
+            self.assertRaisesRegex(lookup.LookupOwnerError, "provider_practice"),
+            self.engine.begin() as connection,
+        ):
+            create_policies.create_lookup_helper(connection, ddl)
+        with self.engine.begin() as connection:
+            connection.execute(
+                sa.text(f"ALTER ROLE {scenario.LOOKUP_RLS_OWNER} BYPASSRLS")
+            )
+        try:
+            with self.engine.begin() as connection:
+                create_policies.create_lookup_helper(connection, ddl)
+                connection.execute(sa.text(ddl.drop))
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text(f"ALTER ROLE {scenario.LOOKUP_RLS_OWNER} NOBYPASSRLS")
+                )
 
     def test_create_policies_can_run_again(self) -> None:
         self._apply("mixed")
@@ -152,12 +185,11 @@ class EquivalenceTests(unittest.TestCase):
         return sum(bool(re.search(r"SubPlan|InitPlan", line)) for line in plan)
 
     def test_helpers_shrink_the_plan(self) -> None:
-        """The plan, and the planning work, shrinks with a helper whose
-        owner is not subject to RLS; a view owned by a role that is gets
-        the whole tree back."""
+        """The plan, and the planning work, shrinks with helpers, including
+        the ones Policy.from_path chooses."""
         statement = "UPDATE account SET guide_id = guide_id WHERE id = 70"
         counts = {}
-        for variant in ("baseline", "inline", "function", "view", "view_rls_owner"):
+        for variant in ("baseline", "inline", "function", "view", "auto"):
             self._apply(variant)
             counts[variant] = self._subplans(statement)
         self.assertGreater(counts["baseline"], 50)
@@ -165,7 +197,7 @@ class EquivalenceTests(unittest.TestCase):
         self.assertGreaterEqual(counts["inline"], counts["baseline"])
         self.assertLess(counts["function"] * 3, counts["baseline"])
         self.assertLess(counts["view"] * 2, counts["baseline"])
-        self.assertGreater(counts["view_rls_owner"], counts["view"] * 2)
+        self.assertLess(counts["auto"] * 2, counts["baseline"])
 
 
 class GrantTests(unittest.TestCase):

@@ -62,11 +62,7 @@ class RenderTests(unittest.TestCase):
             "members.team_id \nWHERE staff.provider_id = ",
             expr,
         )
-        self.assertTrue(
-            expr.endswith(
-                f"{SETTING} IS NOT NULL AND members.account_id = notes.account_id))"
-            )
-        )
+        self.assertTrue(expr.endswith("AND members.account_id = notes.account_id)))"))
 
     def test_inline_uses_a_derived_table_when_needed(self) -> None:
         """When the key is not a column, or the lookup reads a table with the
@@ -95,23 +91,17 @@ class RenderTests(unittest.TestCase):
                 sql_text = str(used.contains(column).compile())
                 self.assertIn(f") AS {alias} \nWHERE {alias}.lookup_key = ", sql_text)
 
-    def test_queries_that_may_aggregate_check_their_result(self) -> None:
-        """An aggregate without GROUP BY returns a row even when the unset
-        check removes every input row, so such queries check the result
-        too; plain queries are left as they are."""
-        aggregate = lookup.SessionLookup.from_sqla(
-            "aggregate",
-            lambda p: sa.select(
-                sa.func.coalesce(sa.func.max(members.c.account_id), 1)
-            ).where(members.c.team_id == p),
-            [PROVIDER_ID],
-        )
-        self.assertIn(
-            "FROM (SELECT coalesce(max(members.account_id), 1)", aggregate.query_sql
-        )
-        self.assertIn(") AS rls_lookup_query", aggregate.query_sql)
-        self.assertEqual(aggregate.query_sql.count(f"{SETTING} IS NOT NULL"), 2)
-        self.assertNotIn("rls_lookup_query", _lookup().query_sql)
+    def test_the_unset_check_is_part_of_the_policy(self) -> None:
+        """contains() is false while a context value is unset; the check is
+        outside the lookup's query (in a query joining several tables it
+        would make Postgres plan the joins far longer), and first, so the
+        lookup does not run."""
+        for strategy in lookup.Strategy:
+            with self.subTest(strategy):
+                used = _lookup(strategy)
+                self.assertNotIn("IS NOT NULL", used.query_sql)
+                expr = _policy(used).expr
+                self.assertIn(f"OR ({SETTING} IS NOT NULL AND ", expr)
 
     def test_inline_keeps_limits_groups_and_distinct_outside(self) -> None:
         """A condition pushed into a query with LIMIT, OFFSET, GROUP BY,
@@ -183,7 +173,8 @@ class RenderTests(unittest.TestCase):
         used = _lookup()
         self.assertTrue(
             _policy(used).expr.endswith(
-                f"OR coalesce(notes.account_id IN (SELECT {used.helper_name}()), false)"
+                f"IS NOT NULL AND coalesce(notes.account_id IN "
+                f"(SELECT {used.helper_name}()), false))"
             )
         )
 
@@ -253,7 +244,8 @@ class PolicyIntegrationTests(unittest.TestCase):
             cmd=policy.Command.select,
         )
         self.assertEqual(p.lookups, (used, other))
-        self.assertIn("AND NOT (EXISTS (SELECT 1", p.expr)
+        self.assertIn(" AND NOT (", p.expr)
+        self.assertIn("IS NOT NULL AND (EXISTS (SELECT 1", p.expr)
 
     def test_changing_the_lookup_renames_the_helper_and_policy(self) -> None:
         base = _lookup()

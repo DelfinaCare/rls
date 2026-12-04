@@ -103,6 +103,7 @@ def table_policies(
 def base_wrapper(
     Base: type[orm.DeclarativeMeta | orm.DeclarativeBase],
     context_model: type[pydantic.BaseModel] | None = None,
+    lookup_owner: str | None = None,
 ) -> type[orm.DeclarativeMeta | orm.DeclarativeBase]:
     """Register ``Base`` with the RLS alembic integration.
 
@@ -117,9 +118,18 @@ def base_wrapper(
     If ``context_model`` (the pydantic model used as the session context) is
     given, the policies of every model, including ones mapped later, are
     checked to only read fields of it; see ``validate_context``.
+
+    ``lookup_owner`` names the role that owns the views ``Policy.from_path``
+    chooses; by default they belong to the role that creates them, which
+    must then bypass row level security (an administrator).
     """
     # Register the alembic operations
     from rls import alembic_ops as _  # noqa: F401
+    from rls import paths
+
+    if lookup_owner is not None:
+        # The owner of the views that Policy.from_path chooses.
+        Base.metadata.info[paths.LOOKUP_OWNER_KEY] = lookup_owner
 
     Base.metadata.info.setdefault("rls_policies", {})
     Base.metadata.info.setdefault("rls_modes", {})
