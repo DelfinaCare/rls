@@ -830,8 +830,11 @@ def compare_table_level(
         # are still dropped explicitly first, since they may read other
         # tables this migration drops (see reorder_policy_operations).
         if conn_table is not None:
+            comments = _path_policy_comments(connection, schemaname, tablename)
             modify_ops.ops.extend(
-                _drop_policy_op(tablename, schemaname, policy_db)
+                _drop_policy_op(
+                    tablename, schemaname, policy_db, comments.get(policy_db.name)
+                )
                 for policy_db in check_rls_policies(connection, schemaname, tablename)
             )
         return
@@ -911,14 +914,43 @@ def compare_table_level(
 
     # Step 6. Drop policies in the database that are not in the metadata
     # (including outdated versions of changed policies) before creating new ones.
+    comments = (
+        _path_policy_comments(connection, schemaname, tablename) if table_exists else {}
+    )
     for policy_db in rls_policies_db:
         if policy_db.name not in all_metadata_policy_names:
-            modify_ops.ops.append(_drop_policy_op(tablename, schemaname, policy_db))
+            modify_ops.ops.append(
+                _drop_policy_op(
+                    tablename, schemaname, policy_db, comments.get(policy_db.name)
+                )
+            )
     modify_ops.ops.extend(create_ops)
 
 
+def _path_policy_comments(
+    conn: sa.Connection, schemaname: str | None, tablename: str
+) -> dict[str, str]:
+    """The path policy comments (see ``paths.assumptions_comment``) of the
+    policies of a table, by name."""
+    rows = conn.execute(
+        sa.text(
+            "SELECT p.polname, obj_description(p.oid, 'pg_policy') "
+            "FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = coalesce(:schema, current_schema()) "
+            "AND c.relname = :table "
+            "AND starts_with(obj_description(p.oid, 'pg_policy'), :marker)"
+        ),
+        {"schema": schemaname, "table": tablename, "marker": paths.PATH_POLICY_COMMENT},
+    ).all()
+    return {name: comment for name, comment in rows}
+
+
 def _drop_policy_op(
-    tablename: str, schemaname: str | None, policy_db: policy.Policy
+    tablename: str,
+    schemaname: str | None,
+    policy_db: policy.Policy,
+    comment: str | None = None,
 ) -> DropPolicyOp:
     return DropPolicyOp(
         table_name=tablename,
@@ -929,6 +961,7 @@ def _drop_policy_op(
         schemaname=schemaname,
         check_expr=policy_db.check_expr,
         roles=policy_db.roles,
+        comment=comment,
     )
 
 
@@ -1362,6 +1395,7 @@ class _PolicyOp(alembic_operations.MigrateOperation):
         schemaname: str | None = None,
         check_expr: str | None = None,
         roles: typing.Sequence[str] | None = None,
+        comment: str | None = None,
     ) -> None:
         self.table_name = table_name
         self.policy_type = policy_type
@@ -1371,6 +1405,9 @@ class _PolicyOp(alembic_operations.MigrateOperation):
         self.schemaname = schemaname
         self.check_expr = check_expr
         self.roles = tuple(roles) if roles is not None else None
+        # The path policy comment (what it assumes) of a dropped policy, so
+        # that a downgrade recreating it restores it and keeps it checked.
+        self.comment = comment
 
     def _kwargs(self) -> dict[str, typing.Any]:
         return {
@@ -1382,6 +1419,7 @@ class _PolicyOp(alembic_operations.MigrateOperation):
             "schemaname": self.schemaname,
             "check_expr": self.check_expr,
             "roles": self.roles,
+            "comment": self.comment,
         }
 
     def to_policy(self) -> policy.Policy:
@@ -1462,6 +1500,16 @@ def create_policy(
             operation.table_name, schemaname=operation.schemaname
         )
     )
+    if operation.comment is not None:
+        operations.execute(
+            _escape_colons(
+                _comment_if_exists(
+                    policy.quote_table(operation.table_name, operation.schemaname),
+                    operation.policy_name,
+                    operation.comment,
+                )
+            )
+        )
 
 
 @alembic_operations.Operations.implementation_for(DropPolicyOp)
@@ -1484,6 +1532,8 @@ def _render_policy_op(
         optional += f", check_expr={op.check_expr!r}"
     if op.roles is not None:
         optional += f", roles={list(op.roles)!r}"
+    if op.comment is not None:
+        optional += f", comment={op.comment!r}"
     return (
         f"typing.cast(alembic_ops.RLSOp, op).{method}("
         f"table_name={op.table_name!r}, policy_name={op.policy_name!r}, "

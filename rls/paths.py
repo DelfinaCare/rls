@@ -119,7 +119,12 @@ _RELIED_KEY = (
     # Its RI triggers (on both tables) fire in ordinary sessions: not
     # disabled, nor enabled only for replication.
     "AND NOT EXISTS (SELECT 1 FROM pg_trigger tg WHERE tg.tgconstraint = k.oid "
-    "AND tg.tgenabled NOT IN ('O', 'A')))"
+    "AND tg.tgenabled NOT IN ('O', 'A')) "
+    # Rows of the table's (traditional) inheritance children, which a query
+    # of the table returns, are not checked by its key (a partitioned
+    # table's partitions get the key).
+    "AND NOT (EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhparent = k.conrelid) "
+    "AND (SELECT c.relkind FROM pg_class c WHERE c.oid = k.conrelid) <> 'p'))"
 )
 
 
@@ -311,8 +316,9 @@ def check_path_assumptions(
                 f"Path policies leave {target} out because {source}.{column} "
                 f"references it, but the database has no validated, "
                 "non-deferrable foreign key on that column with its triggers "
-                "enabled, so a row could reference a missing one. Add, "
-                "VALIDATE or ENABLE the constraint."
+                "enabled (and no inheritance children without it), so a row "
+                "could reference a missing one. Add, VALIDATE or ENABLE the "
+                "constraint."
             )
     for name, policy_name, expected in assumptions.policies:
         # Postgres stores expressions rewritten: create the expected policy

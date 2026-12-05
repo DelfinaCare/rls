@@ -1206,7 +1206,7 @@ class PolicyShapeTests(unittest.TestCase):
                         )
                     )
 
-    def test_left_out_tables_need_their_key_triggers_enabled(self) -> None:
+    def test_left_out_tables_need_their_key_enforced_on_every_row(self) -> None:
         """member's paths leave team out by member.team_id; with its RI
         triggers disabled (or only firing for replication), rows can point
         at missing teams although the key reads as validated."""
@@ -1230,6 +1230,11 @@ class PolicyShapeTests(unittest.TestCase):
                     'ALTER TABLE member ENABLE REPLICA TRIGGER "{trigger}"',
                     'ALTER TABLE member ENABLE TRIGGER "{trigger}"',
                 ),
+                # Its rows, which a query of member returns, are not checked.
+                (
+                    "CREATE TABLE member_child () INHERITS (member)",
+                    "DROP TABLE member_child",
+                ),
             ):
                 with self.subTest(change), self.engine.begin() as connection:
                     # An RI trigger checking member.team_id.
@@ -1246,7 +1251,9 @@ class PolicyShapeTests(unittest.TestCase):
                         undo.format(trigger=trigger),
                     )
                     connection.execute(sa.text(change))
-                    with self.assertRaisesRegex(paths.PathAssumptionError, "trigger"):
+                    with self.assertRaisesRegex(
+                        paths.PathAssumptionError, "foreign key"
+                    ):
                         paths.check_path_assumptions(connection, assumptions)
                     connection.execute(sa.text(undo))
                     paths.check_path_assumptions(connection, assumptions)
@@ -1916,6 +1923,46 @@ class AlembicTests(unittest.TestCase):
             alembic_operations.Operations(
                 migration.MigrationContext.configure(connection)
             ).invoke(alembic_ops.CheckAccessSetOwnersOp(()))
+
+    def test_downgrades_restore_path_policies_with_their_comments(self) -> None:
+        """A migration that drops a path policy keeps its comment, so that
+        its downgrade recreates the policy still checked."""
+        with self.engine.begin() as connection:
+            scenario.apply_variant(connection, "baseline")
+            scenario.drop_policies(connection)
+        self._run(self._autogenerate(scenario.build("auto")))
+        later = self._autogenerate(scenario.build("baseline"))
+        drops = [
+            op
+            for op in later
+            if isinstance(op, alembic_ops.DropPolicyOp) and op.comment is not None
+        ]
+        self.assertTrue(drops)
+        self.assertTrue(
+            all(
+                (op.comment or "").startswith(paths.PATH_POLICY_COMMENT) for op in drops
+            )
+        )
+        self._run(later)
+        # One that needs no helper (the downgrade would recreate those too).
+        dropped = next(op for op in drops if "rls_access_set" not in op.expr)
+        restored = dropped.reverse()
+        self.assertEqual(restored.comment, dropped.comment)
+        self._run([restored])
+        with self.engine.connect() as connection:
+            comment = connection.execute(
+                sa.text(
+                    "SELECT obj_description(p.oid, 'pg_policy') FROM pg_policy p "
+                    "WHERE p.polname = :name"
+                ),
+                {"name": restored.policy_name},
+            ).scalar_one()
+        self.assertEqual(comment, dropped.comment)
+        # Rendered into the migration, for the downgrade.
+        rendered = autogenerate.render_python_code(
+            alembic_ops_module.UpgradeOps(ops=[restored])
+        )
+        self.assertIn("comment=", rendered)
 
     def test_round_trip(self) -> None:
         with self.engine.begin() as connection:
