@@ -1326,6 +1326,95 @@ class PolicyShapeTests(unittest.TestCase):
                     )
                 )
 
+    def test_path_policies_kept_in_the_database_are_still_checked(self) -> None:
+        """A path policy left installed (restrictive and renamed, or on
+        tables no longer in the models) still relies on its proof, which its
+        comment stores: a later restriction on its path is refused."""
+
+        def models(
+            doc_name: str, restricted: bool = False
+        ) -> type[orm.DeclarativeBase]:
+            def team_staff_policies() -> list[typing.Any]:
+                declared: list[typing.Any] = [
+                    policy.Policy.from_path(
+                        "staff", condition_arg=test_paths.STAFF_ID, name="own"
+                    )
+                ]
+                if restricted:
+                    declared.append(
+                        policy.Policy.from_sqla(
+                            expr=lambda: sa.false(),
+                            condition_args=[],
+                            cmd=policy.Command.select,
+                            policy_type=policy.PolicyType.restrictive,
+                            name="none",
+                        )
+                    )
+                return declared
+
+            def doc_policies() -> list[typing.Any]:
+                return [
+                    policy.Policy.from_path(
+                        "member", condition_arg=test_paths.MEMBER_ID, name="m"
+                    ),
+                    policy.Policy.from_path(
+                        "member",
+                        "team",
+                        "staff",
+                        condition_arg=test_paths.STAFF_ID,
+                        policy_type=policy.PolicyType.restrictive,
+                        name=doc_name,
+                    ),
+                ]
+
+            return test_paths._models(team_staff_policies, doc_policies)
+
+        class Other(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Other)
+        sa.Table("kept_other", Other.metadata, sa.Column("id", sa.Integer))
+
+        first = models("staff")
+        tables = ", ".join(first.metadata.tables)
+        for scenario_name in ("renamed restrictive", "removed from the models"):
+            with self.subTest(scenario_name):
+                try:
+                    with self.engine.begin() as connection:
+                        first.metadata.create_all(connection)
+                        create_policies.create_policies_no_commit(first, connection)
+                    if scenario_name == "renamed restrictive":
+                        with self.engine.begin() as connection:
+                            create_policies.create_policies_no_commit(
+                                models("by_staff"), connection
+                            )
+                        later, restrict = models("by_staff", restricted=True), None
+                    else:
+                        later = Other
+                        restrict = (
+                            "CREATE POLICY none ON team_staff AS RESTRICTIVE "
+                            "FOR SELECT USING (false)"
+                        )
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", paths.PathPolicyWarning)
+                        with self.engine.begin() as connection:
+                            Other.metadata.create_all(connection)
+                            if restrict:
+                                connection.execute(sa.text(restrict))
+                            with self.assertRaisesRegex(
+                                paths.PathAssumptionError, "staff_"
+                            ):
+                                create_policies.create_policies_no_commit(
+                                    later, connection
+                                )
+                finally:
+                    with self.engine.begin() as connection:
+                        connection.execute(
+                            sa.text(
+                                f"DROP TABLE IF EXISTS {tables}, kept_other CASCADE"
+                            )
+                        )
+
     def test_helpers_check_the_tables_their_path_left_out(self) -> None:
         """doc's staff view leaves team and staff out; a role granted the view
         reads it directly only if it may select their keys, as the subquery

@@ -33,6 +33,7 @@ creating a view whose owner does not raises ``rls.access_set.AccessSetOwnerError
 import dataclasses
 import hashlib
 import itertools
+import json
 import re
 import typing
 import warnings
@@ -147,57 +148,104 @@ class PathAssumptions:
 def path_assumptions(metadata: sqlalchemy.MetaData) -> PathAssumptions:
     """The ``PathAssumptions`` of the path policies currently declared on
     ``metadata`` (resolving them first)."""
+    parts = list(policy_assumptions(metadata).values())
+    return PathAssumptions(
+        tables=tuple(sorted({t for part in parts for t in part.tables})),
+        keys=tuple(sorted({k for part in parts for k in part.keys})),
+        policies=tuple(sorted({p for part in parts for p in part.policies})),
+    )
+
+
+def policy_assumptions(
+    metadata: sqlalchemy.MetaData,
+) -> dict[tuple[str, str], PathAssumptions]:
+    """The ``PathAssumptions`` of each path policy installed for
+    ``metadata``, by (table, policy name), each proven again against the
+    current declarations (raising ``PathAssumptionError`` if one no longer
+    holds)."""
     resolved = policy.resolved_policies(metadata)
     declarations = metadata.info.get(DECLARED_POLICIES_KEY, {})
     snapshots = metadata.info.get(policy.RESOLVED_DECLARATIONS_KEY, {})
-    tables: set[str] = set()
-    keys: set[tuple[str, str, str, str]] = set()
-    proving: dict[tuple[str, str], typing.Any] = {}
-    for (owner, _), assumed in metadata.info.get(ASSUMPTIONS_KEY, {}).items():
-        # Only the policies installed: those the table was last resolved
-        # with (resolving again replaces them), whatever was declared since.
-        installed = snapshots.get(owner, declarations.get(owner, ()))
-        if any(p is assumed.policy for p in installed):
-            for table, proof in assumed.policy._recheck(assumed):
-                installed_policy = _installed(metadata, resolved, table, proof)
-                if installed_policy is None:
-                    raise PathAssumptionError(
-                        f"The policy proving that sessions see the rows of "
-                        f"{table!r} a path relies on is not installed, or was "
-                        "changed after it was resolved."
-                    )
-                proving[(table, installed_policy.name)] = installed_policy
-            tables |= assumed.tables
-            keys |= assumed.keys
 
     def quoted(fullname: str) -> str | None:
         table = metadata.tables.get(fullname)
         return None if table is None else policy.quote_table(table.name, table.schema)
 
-    return PathAssumptions(
-        tables=tuple(
-            sorted(
-                (name, bool(resolved.get(fullname)))
-                for fullname in tables
-                if (name := quoted(fullname)) is not None
-            )
-        ),
-        keys=tuple(
-            sorted(
-                (source, column, target, target_column)
-                for table, column, referenced, target_column in keys
-                if (source := quoted(table)) is not None
-                and (target := quoted(referenced)) is not None
-            )
-        ),
-        policies=tuple(
-            sorted(
-                (name, policy_name, _expected_sql(metadata.tables[fullname], p))
-                for (fullname, policy_name), p in proving.items()
-                if (name := quoted(fullname)) is not None
-            )
-        ),
+    result: dict[tuple[str, str], PathAssumptions] = {}
+    for (owner, _), assumed in metadata.info.get(ASSUMPTIONS_KEY, {}).items():
+        # Only the policies installed: those the table was last resolved
+        # with (resolving again replaces them), whatever was declared since.
+        installed = snapshots.get(owner, declarations.get(owner, ()))
+        index = next((i for i, p in enumerate(installed) if p is assumed.policy), None)
+        owner_policies = resolved.get(owner, [])
+        if index is None or index >= len(owner_policies):
+            continue
+        proving: dict[tuple[str, str], policy.Policy] = {}
+        for table, proof in assumed.policy._recheck(assumed):
+            installed_policy = _installed(metadata, resolved, table, proof)
+            if installed_policy is None:
+                raise PathAssumptionError(
+                    f"The policy proving that sessions see the rows of "
+                    f"{table!r} a path relies on is not installed, or was "
+                    "changed after it was resolved."
+                )
+            proving[(table, installed_policy.name)] = installed_policy
+        result[(owner, owner_policies[index].name)] = PathAssumptions(
+            tables=tuple(
+                sorted(
+                    (name, bool(resolved.get(fullname)))
+                    for fullname in assumed.tables
+                    if (name := quoted(fullname)) is not None
+                )
+            ),
+            keys=tuple(
+                sorted(
+                    (source, column, target, target_column)
+                    for table, column, referenced, target_column in assumed.keys
+                    if (source := quoted(table)) is not None
+                    and (target := quoted(referenced)) is not None
+                )
+            ),
+            policies=tuple(
+                sorted(
+                    (name, policy_name, _expected_sql(metadata.tables[fullname], p))
+                    for (fullname, policy_name), p in proving.items()
+                    if (name := quoted(fullname)) is not None
+                )
+            ),
+        )
+    return result
+
+
+def assumptions_comment(assumptions: PathAssumptions) -> str:
+    """The comment ``create_policies_no_commit`` puts on a path policy: what
+    it assumes of the database, so that it can be checked for as long as
+    the policy is installed, declared or not (see ``installed_assumptions``)."""
+    return f"{PATH_POLICY_COMMENT} " + json.dumps(
+        {
+            "tables": [list(t) for t in assumptions.tables],
+            "keys": [list(k) for k in assumptions.keys],
+            "policies": [list(p) for p in assumptions.policies],
+        },
+        sort_keys=True,
     )
+
+
+def installed_assumptions(comment: str | None) -> PathAssumptions | None:
+    """What a path policy's comment says it assumes; None if it has none."""
+    if comment is None or not comment.startswith(f"{PATH_POLICY_COMMENT} "):
+        return None
+    try:
+        data = json.loads(comment[len(PATH_POLICY_COMMENT) + 1 :])
+        return PathAssumptions(
+            tables=tuple((str(t), bool(d)) for t, d in data["tables"]),
+            keys=tuple((str(a), str(b), str(c), str(d)) for a, b, c, d in data["keys"]),
+            policies=tuple((str(a), str(b), str(c)) for a, b, c in data["policies"]),
+        )
+    except (ValueError, KeyError, TypeError) as error:
+        raise PathAssumptionError(
+            f"A path policy's comment cannot be read: {comment!r}"
+        ) from error
 
 
 def _expected_sql(table: sqlalchemy.Table, installed: policy.Policy) -> str:
@@ -390,21 +438,9 @@ def assumption_violations(
 
 
 # The comment ``create_policies_no_commit`` marks the path policies it creates
-# with, so that those no longer declared can be found and dropped.
+# with, followed by what each assumes of the database (``assumptions_comment``),
+# so that those no longer declared can be found, dropped or checked.
 PATH_POLICY_COMMENT = "rls_path_policy"
-
-
-def path_policy_names(metadata: sqlalchemy.MetaData) -> dict[str, set[str]]:
-    """The names of the policies resolved from ``Policy.from_path``, by
-    table (resolving makes one policy of each declared one)."""
-    resolved = policy.resolved_policies(metadata)
-    snapshots = metadata.info.get(policy.RESOLVED_DECLARATIONS_KEY, {})
-    names: dict[str, set[str]] = {}
-    for table, declared in snapshots.items():
-        for d, p in zip(declared, resolved.get(table, ()), strict=False):
-            if isinstance(d, PathPolicy) and isinstance(p, policy.Policy):
-                names.setdefault(table, set()).add(p.name)
-    return names
 
 
 class PathPolicyWarning(UserWarning):

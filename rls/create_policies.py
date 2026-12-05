@@ -74,7 +74,8 @@ def create_policies_no_commit(
             "rls.register.base_wrapper(Base) before create_policies_no_commit."
         )
     all_policies = policy_module.resolved_policies(Base.metadata)
-    path_names = paths.path_policy_names(Base.metadata)
+    # What each path policy assumes, proven again against the declarations.
+    assumed = paths.policy_assumptions(Base.metadata)
     # Policies may call these helper functions, so they are created first.
     for function in policy_module.row_visible_functions(Base.metadata):
         connection.execute(sqlalchemy.text(function.create_sql.replace(":", "\\:")))
@@ -122,11 +123,13 @@ def create_policies_no_commit(
             connection.execute(
                 policy.render_policy(table_name=tablename, schemaname=schemaname)
             )
-            if policy.name in path_names.get(table, ()):
+            if (table, policy.name) in assumed:
+                comment = paths.assumptions_comment(assumed[table, policy.name])
+                literal = "'" + comment.replace("'", "''") + "'"
                 connection.execute(
                     sqlalchemy.text(
                         f"COMMENT ON POLICY {quoted_policy} ON {quoted_table} "
-                        f"IS '{paths.PATH_POLICY_COMMENT}'"
+                        f"IS {literal.replace(':', chr(92) + ':')}"
                     )
                 )
     _drop_undeclared_path_policies(connection, Base.metadata, all_policies)
@@ -145,6 +148,37 @@ def create_policies_no_commit(
     # security disabled on tables that no longer declare any, so what path
     # policies relied on is checked against the database.
     paths.check_path_assumptions(connection, paths.path_assumptions(Base.metadata))
+    check_installed_path_policies(connection)
+
+
+def check_installed_path_policies(connection: engine.Connection) -> None:
+    """Check what every path policy this package created assumes (stored
+    in its comment), in any schema, declared or not: one kept (restrictive,
+    or on a table no longer in the models, or of another base) still relies
+    on its proof, and its helper stays callable."""
+    rows = connection.execute(
+        sqlalchemy.text(
+            "SELECT c.oid::regclass::text, p.polname, "
+            "obj_description(p.oid, 'pg_policy') "
+            "FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') "
+            "AND starts_with(obj_description(p.oid, 'pg_policy'), :marker)"
+        ),
+        {"marker": paths.PATH_POLICY_COMMENT},
+    ).all()
+    for table, name, comment in rows:
+        assumptions = paths.installed_assumptions(comment)
+        if assumptions is None:
+            continue
+        try:
+            paths.check_path_assumptions(connection, assumptions)
+        except paths.PathAssumptionError as error:
+            raise paths.PathAssumptionError(
+                f"The path policy {name!r} on {table} relies on what no longer "
+                f"holds: {error} Declare it again (with the tables it reads) "
+                "or drop it."
+            ) from error
 
 
 def _drop_undeclared_path_policies(
@@ -156,9 +190,10 @@ def _drop_undeclared_path_policies(
     their comment) that are no longer declared, e.g. after a rename.
 
     Other policies that are no longer declared are kept, but a path policy
-    relied on its proof (tables left out, a view chosen), which nothing
-    checks once it is no longer declared: a later restriction on a table of
-    its path would be bypassed.  Restrictive ones only restrict, and stay.
+    relied on its proof (tables left out, a view chosen), and keeping it
+    would only make ``check_installed_path_policies`` refuse a later
+    restriction on a table of its path.  Restrictive ones only restrict,
+    and stay (and are checked).
     """
     for fullname, table in metadata.tables.items():
         quoted_table = policy_module.quote_table(table.name, table.schema)
@@ -167,7 +202,7 @@ def _drop_undeclared_path_policies(
             sqlalchemy.text(
                 "SELECT p.polname FROM pg_policy p "
                 "WHERE p.polrelid = to_regclass(:table) AND p.polpermissive "
-                "AND obj_description(p.oid, 'pg_policy') = :marker"
+                "AND starts_with(obj_description(p.oid, 'pg_policy'), :marker)"
             ),
             {"table": quoted_table, "marker": paths.PATH_POLICY_COMMENT},
         ).scalars()
