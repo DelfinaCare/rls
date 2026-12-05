@@ -65,6 +65,12 @@ class RenderTests(unittest.TestCase):
             "superscript": lambda provider: sa.select(
                 sa.literal_column("²", sa.Integer)
             ).where(staff.c.provider_id == provider),
+            "order": lambda provider: (
+                sa.select(members.c.account_id)
+                .where(members.c.team_id == provider)
+                .order_by("team_id")
+                .limit(1)
+            ),
             "from": lambda provider: (
                 sa.select(sa.column("id", sa.Integer))
                 .select_from(sa.text("secret"))

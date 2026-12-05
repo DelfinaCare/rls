@@ -81,10 +81,19 @@ _RELIED_TABLE_STATE = (
 )
 
 
+# The name the expected version of a proving policy is created under, to be
+# compared with the installed one as Postgres stores both.
+PROOF_CHECK_NAME = "rls_path_proof_check"
+
+# Whether the installed policy :name is the one created as PROOF_CHECK_NAME:
+# the same type, command, roles and (deparsed) expression.
 _PROVING_POLICY = (
-    "SELECT EXISTS (SELECT 1 FROM pg_policy p "
-    "WHERE p.polrelid = to_regclass(:table) AND p.polname = :name "
-    "AND p.polpermissive AND p.polcmd IN ('r', '*'))"
+    "SELECT EXISTS (SELECT 1 FROM pg_policy a JOIN pg_policy b "
+    "ON b.polrelid = a.polrelid AND b.polname = :check "
+    "WHERE a.polrelid = to_regclass(:table) AND a.polname = :name "
+    "AND a.polpermissive = b.polpermissive AND a.polcmd = b.polcmd "
+    "AND a.polroles = b.polroles AND pg_get_expr(a.polqual, a.polrelid) "
+    "IS NOT DISTINCT FROM pg_get_expr(b.polqual, b.polrelid))"
 )
 
 
@@ -109,15 +118,16 @@ class PathAssumptions:
     level security on those without policies.  ``keys``: (quoted table,
     column, quoted referenced table, referenced column) for the foreign keys
     tables were left out by; the database must have them, validated and not
-    deferrable.  ``policies``: (quoted table, policy name) for the permissive
-    policies that prove the session sees the rows of those tables; the
-    database must have them (their names cover their definitions), for
-    ``SELECT`` or ``ALL``.
+    deferrable.  ``policies``: (quoted table, policy name, statement creating
+    it as ``PROOF_CHECK_NAME``) for the permissive policies that prove the
+    session sees the rows of those tables; the database must have them as
+    declared (type, command, roles and expression, compared as Postgres
+    stores them).
     """
 
     tables: tuple[tuple[str, bool], ...] = ()
     keys: tuple[tuple[str, str, str, str], ...] = ()
-    policies: tuple[tuple[str, str], ...] = ()
+    policies: tuple[tuple[str, str, str], ...] = ()
 
 
 def path_assumptions(metadata: sqlalchemy.MetaData) -> PathAssumptions:
@@ -128,20 +138,20 @@ def path_assumptions(metadata: sqlalchemy.MetaData) -> PathAssumptions:
     snapshots = metadata.info.get(policy.RESOLVED_DECLARATIONS_KEY, {})
     tables: set[str] = set()
     keys: set[tuple[str, str, str, str]] = set()
-    proving: set[tuple[str, str]] = set()
+    proving: dict[tuple[str, str], typing.Any] = {}
     for (owner, _), assumed in metadata.info.get(ASSUMPTIONS_KEY, {}).items():
         # Only the policies installed: those the table was last resolved
         # with (resolving again replaces them), whatever was declared since.
         installed = snapshots.get(owner, declarations.get(owner, ()))
         if any(p is assumed.policy for p in installed):
             for table, proof in assumed.policy._recheck(assumed):
-                name = _installed_name(metadata, resolved, table, proof)
-                if name is None:
+                installed_policy = _installed(metadata, resolved, table, proof)
+                if installed_policy is None:
                     raise PathAssumptionError(
                         f"The policy proving that sessions see the rows of "
                         f"{table!r} a path relies on is not installed."
                     )
-                proving.add((table, name))
+                proving[(table, installed_policy.name)] = installed_policy
             tables |= assumed.tables
             keys |= assumed.keys
 
@@ -167,29 +177,37 @@ def path_assumptions(metadata: sqlalchemy.MetaData) -> PathAssumptions:
         ),
         policies=tuple(
             sorted(
-                (name, policy_name)
-                for fullname, policy_name in proving
+                (name, policy_name, _expected_sql(metadata.tables[fullname], p))
+                for (fullname, policy_name), p in proving.items()
                 if (name := quoted(fullname)) is not None
             )
         ),
     )
 
 
-def _installed_name(
+def _expected_sql(table: sqlalchemy.Table, installed: policy.Policy) -> str:
+    """The statement creating ``installed`` as ``PROOF_CHECK_NAME``."""
+    renamed = installed.model_copy(update={"name": PROOF_CHECK_NAME})
+    clause = renamed.render_policy(table_name=table.name, schemaname=table.schema)
+    return clause.text.replace("\\:", ":")
+
+
+def _installed(
     metadata: sqlalchemy.MetaData,
     resolved: dict[str, list[typing.Any]],
     table: str,
     declared: typing.Any,
-) -> str | None:
-    """The name of the policy installed for ``declared``, a policy declared
-    on ``table`` (resolving makes one policy of each declared one)."""
+) -> policy.Policy | None:
+    """The policy installed for ``declared``, a policy declared on ``table``
+    (resolving makes one policy of each declared one)."""
     snapshot = metadata.info.get(policy.RESOLVED_DECLARATIONS_KEY, {}).get(table)
     if snapshot is None:
         # Not resolved: the declarations are what is installed.
-        return declared.name if isinstance(declared, policy.Policy) else None
+        return declared if isinstance(declared, policy.Policy) else None
     for index, p in enumerate(snapshot):
         if p is declared:
-            return resolved[table][index].name
+            installed = resolved[table][index]
+            return installed if isinstance(installed, policy.Policy) else None
     return None
 
 
@@ -220,15 +238,25 @@ def check_path_assumptions(
                 "non-deferrable foreign key on that column, so a row could "
                 "reference a missing one. Add or VALIDATE the constraint."
             )
-    for name, policy_name in assumptions.policies:
-        if not connection.execute(
-            sqlalchemy.text(_PROVING_POLICY), {"table": name, "name": policy_name}
-        ).scalar_one():
+    for name, policy_name, expected in assumptions.policies:
+        # Postgres stores expressions rewritten: create the expected policy
+        # and compare the two as stored, then undo it.
+        savepoint = connection.begin_nested()
+        try:
+            connection.exec_driver_sql(expected)
+            same = connection.execute(
+                sqlalchemy.text(_PROVING_POLICY),
+                {"table": name, "name": policy_name, "check": PROOF_CHECK_NAME},
+            ).scalar_one()
+        finally:
+            savepoint.rollback()
+        if not same:
             raise PathAssumptionError(
                 f"Path policies rely on the policy {policy_name!r} of {name} "
                 "to show the session the rows they leave out or read through "
-                "a view, but the database does not have it (e.g. a migration "
-                "excluded the table). Create the table's policies."
+                "a view, but the database does not have it as declared (e.g. "
+                "a migration excluded the table, or it was altered). Create "
+                "the table's policies as declared."
             )
     for name, declared in assumptions.tables:
         row = connection.execute(
@@ -255,11 +283,12 @@ def check_path_assumptions(
 
 def assumption_violations(
     assumptions: PathAssumptions,
-) -> list[tuple[str, dict[str, str], str]]:
+) -> list[tuple[typing.Any, ...]]:
     """What ``check_path_assumptions`` checks, as (query returning true if
-    the check fails, its parameters, message), for migrations rendered as
-    SQL, which cannot run it."""
-    checks = []
+    the check fails, its parameters, message[, statement to run before it,
+    statement to run after it]), for migrations rendered as SQL, which
+    cannot run it."""
+    checks: list[tuple[typing.Any, ...]] = []
     for source, column, target, target_column in assumptions.keys:
         checks.append(
             (
@@ -277,15 +306,18 @@ def assumption_violations(
                 ),
             )
         )
-    for name, policy_name in assumptions.policies:
+    for name, policy_name, expected in assumptions.policies:
         checks.append(
             (
                 f"SELECT NOT ({_PROVING_POLICY})",
-                {"table": name, "name": policy_name},
+                {"table": name, "name": policy_name, "check": PROOF_CHECK_NAME},
                 (
                     f"Path policies rely on the policy {policy_name} of {name}, "
-                    "which the database does not have."
+                    "which the database does not have as declared."
                 ),
+                # Created before the check, dropped after it.
+                expected,
+                f"DROP POLICY {PROOF_CHECK_NAME} ON {name}",
             )
         )
     for name, declared in assumptions.tables:

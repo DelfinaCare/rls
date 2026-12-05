@@ -365,7 +365,7 @@ def check_rls_access_set_owners(
         keys=tuple(
             (str(k[0]), str(k[1]), str(k[2]), str(k[3])) for k in operation.keys
         ),
-        policies=tuple((str(p[0]), str(p[1])) for p in operation.policies),
+        policies=tuple((str(p[0]), str(p[1]), str(p[2])) for p in operation.policies),
     )
     if operations.migration_context.as_sql:
         # The script runs later, against a database this cannot see: it
@@ -374,11 +374,11 @@ def check_rls_access_set_owners(
             (str(kind), str(name), owner)
             for kind, name, owner in operation.objects  # type: ignore[misc]
         ]
-        for query, params, message in [
+        for check in [
             *access_set.owner_violations(operation.views, objects),
             *paths.assumption_violations(assumptions),
         ]:
-            operations.execute(_escape_colons(_raise_if(query, params, message)))
+            operations.execute(_escape_colons(_raise_if(*check)))
         return
     connection = operations.get_bind()
     access_set.check_object_owners(
@@ -393,8 +393,15 @@ def check_rls_access_set_owners(
     paths.check_path_assumptions(connection, assumptions)
 
 
-def _raise_if(query: str, params: dict[str, str], message: str) -> str:
-    """A statement that raises ``message`` if ``query`` returns true."""
+def _raise_if(
+    query: str,
+    params: dict[str, str],
+    message: str,
+    before: str = "",
+    after: str = "",
+) -> str:
+    """A statement that raises ``message`` if ``query`` returns true, running
+    ``before`` and ``after`` around the check."""
     sql = str(
         sa.text(query)
         .bindparams(*(sa.bindparam(k, v, type_=sa.Text()) for k, v in params.items()))
@@ -405,8 +412,10 @@ def _raise_if(query: str, params: dict[str, str], message: str) -> str:
     text = "'" + message.replace("'", "''").replace("%", "%%") + "'"
     return (
         "DO $rls_check$ BEGIN "
-        f"IF ({sql}) THEN RAISE EXCEPTION {text}; END IF; "
-        "END $rls_check$"
+        + (f"{before}; " if before else "")
+        + f"IF ({sql}) THEN RAISE EXCEPTION {text}; END IF; "
+        + (f"{after}; " if after else "")
+        + "END $rls_check$"
     )
 
 

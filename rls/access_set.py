@@ -714,7 +714,9 @@ def _opaque(query: selectable.Select) -> bool:
     """Whether ``query`` contains literal SQL other than a context value or
     a number: it could read any table."""
     return any(
-        isinstance(element, elements.TextClause)
+        # Text, and order_by("name") or group_by("name"), resolved by name
+        # when compiled.
+        isinstance(element, elements.TextClause | elements._textual_label_reference)
         or (
             isinstance(element, sqlalchemy.ColumnClause)
             and element.is_literal

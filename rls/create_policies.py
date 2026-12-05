@@ -141,7 +141,7 @@ _UNUSED_ACCESS_SETS = (
     "SELECT 'FUNCTION', o.oid::regprocedure::text, n.nspname, o.proname, "
     "pg_has_role(current_user, o.proowner, 'MEMBER') "
     "FROM pg_proc o JOIN pg_namespace n ON n.oid = o.pronamespace "
-    "WHERE n.nspname = ANY(:schemas) "
+    "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') "
     "AND starts_with(obj_description(o.oid, 'pg_proc'), :marker) "
     "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.refclassid = "
     "'pg_proc'::regclass AND d.refobjid = o.oid AND d.deptype = 'n') "
@@ -149,7 +149,8 @@ _UNUSED_ACCESS_SETS = (
     "SELECT 'VIEW', o.oid::regclass::text, n.nspname, o.relname, "
     "pg_has_role(current_user, o.relowner, 'MEMBER') "
     "FROM pg_class o JOIN pg_namespace n ON n.oid = o.relnamespace "
-    "WHERE o.relkind = 'v' AND n.nspname = ANY(:schemas) "
+    "WHERE o.relkind = 'v' "
+    "AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
     "AND starts_with(obj_description(o.oid, 'pg_class'), :marker) "
     "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.refclassid = "
     "'pg_class'::regclass AND d.refobjid = o.oid AND d.deptype = 'n')"
@@ -161,8 +162,8 @@ def _drop_unused_access_sets(
     metadata: sqlalchemy.MetaData,
     helpers: typing.Sequence[access_set_module.AccessSetDDL],
 ) -> None:
-    """Drop the helpers no policy uses any more, in the schemas of the
-    metadata's tables and helpers.
+    """Drop the helpers no policy uses any more, in every schema (one a
+    retired helper was created in may no longer be declared anywhere).
 
     A helper stays valid after the policy that used it changes (another
     strategy chosen, another path): a view would still be granted, read
@@ -172,9 +173,6 @@ def _drop_unused_access_sets(
     current_schema: str = connection.execute(
         sqlalchemy.text("SELECT current_schema()")
     ).scalar_one()
-    schemas = {current_schema}
-    schemas |= {ddl.schema for ddl in helpers if ddl.schema is not None}
-    schemas |= {t.schema for t in metadata.tables.values() if t.schema is not None}
     wanted = {(ddl.schema or current_schema, ddl.name) for ddl in helpers}
     dropped = True
     while dropped:
@@ -182,10 +180,7 @@ def _drop_unused_access_sets(
         dropped = False
         unused = connection.execute(
             sqlalchemy.text(_UNUSED_ACCESS_SETS),
-            {
-                "schemas": sorted(str(schema) for schema in schemas),
-                "marker": access_set_module.ACCESS_SET_MARKER,
-            },
+            {"marker": access_set_module.ACCESS_SET_MARKER},
         ).all()
         for kind, identity, schema, name, droppable in unused:
             if (schema, name) in wanted:

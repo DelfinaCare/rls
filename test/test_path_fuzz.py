@@ -1102,10 +1102,7 @@ class PathFuzzTests(unittest.TestCase):
                 return None
             unused = connection.execute(
                 sa.text(create_policies._UNUSED_ACCESS_SETS),
-                {
-                    "schemas": ["public", SCHEMA],
-                    "marker": access_set.ACCESS_SET_MARKER,
-                },
+                {"marker": access_set.ACCESS_SET_MARKER},
             ).all()
         problems = [
             f"helper no policy uses left in the database: {row[1]}" for row in unused

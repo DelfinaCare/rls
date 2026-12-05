@@ -1033,7 +1033,39 @@ class PolicyShapeTests(unittest.TestCase):
                 tables = ", ".join(base.metadata.tables)
                 connection.execute(sa.text(f"DROP TABLE {tables} CASCADE"))
 
-    def test_helpers_check_the_tables_their_path_left_out(self) -> None:
+    def test_helpers_in_schemas_no_longer_declared_are_dropped(self) -> None:
+        """A retired helper may live in a schema nothing declares any more."""
+        used = access_set.AccessSet.from_sqla(
+            "retired",
+            lambda provider: sa.select(
+                scenario.T_PROVIDER_PRACTICE.c.practice_id
+            ).where(scenario.T_PROVIDER_PRACTICE.c.provider_id == provider),
+            [scenario.PROVIDER_ID],
+            access_set.Strategy.view,
+            schema="retired_helpers",
+        )
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+        with self.engine.begin() as connection:
+            connection.execute(sa.text("CREATE SCHEMA IF NOT EXISTS retired_helpers"))
+            create_policies.create_access_set(connection, ddl)
+        base = test_paths._models()
+        try:
+            with self.engine.begin() as connection:
+                base.metadata.create_all(connection)
+                create_policies.create_policies_no_commit(base, connection)
+                self.assertIsNone(
+                    connection.execute(
+                        sa.text("SELECT to_regclass(:name)"),
+                        {"name": ddl.qualified_name},
+                    ).scalar_one()
+                )
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text(f"DROP TABLE {', '.join(base.metadata.tables)} CASCADE")
+                )
+                connection.execute(sa.text("DROP SCHEMA retired_helpers CASCADE"))
+
         """doc's staff view leaves team and staff out; a role granted the view
         reads it directly only if it may select their keys, as the subquery
         over every table would require."""
@@ -1086,22 +1118,43 @@ class PolicyShapeTests(unittest.TestCase):
 
     def test_the_policies_proving_a_path_must_be_installed(self) -> None:
         """doc's staff view relies on team_staff's own policy to show the
-        session every team_staff row it reads; without it in the database
-        (a migration that excluded the table), the check refuses."""
+        session every team_staff row it reads; without it in the database as
+        declared (a migration that excluded the table, an ALTER POLICY), the
+        check refuses."""
         base = test_paths._models()
+        with self.engine.begin() as connection:
+            connection.execute(
+                sa.text(
+                    "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE "
+                    "rolname = 'path_nobody') THEN CREATE ROLE path_nobody; "
+                    "END IF; END $$"
+                )
+            )
         assumptions = paths.path_assumptions(base.metadata)
-        proving = dict(assumptions.policies)
+        proving = {table: name for table, name, _ in assumptions.policies}
         self.assertTrue(proving["team_staff"].startswith("own_"))
         try:
             with self.engine.begin() as connection:
                 base.metadata.create_all(connection)
                 create_policies.create_policies_no_commit(base, connection)
-            with self.engine.begin() as connection:
-                connection.execute(
-                    sa.text(f'DROP POLICY "{proving["team_staff"]}" ON team_staff')
-                )
-                with self.assertRaisesRegex(paths.PathAssumptionError, "team_staff"):
-                    paths.check_path_assumptions(connection, assumptions)
+            own = proving["team_staff"]
+            for change in (
+                # Altered: the same name, another expression or roles.
+                f'ALTER POLICY "{own}" ON team_staff USING (false)',
+                f'ALTER POLICY "{own}" ON team_staff TO path_nobody',
+                f'DROP POLICY "{own}" ON team_staff',
+            ):
+                with self.subTest(change), self.engine.connect() as connection:
+                    with connection.begin():
+                        # As installed, it proves the path.
+                        paths.check_path_assumptions(connection, assumptions)
+                    with connection.begin():
+                        connection.execute(sa.text(change))
+                        with self.assertRaisesRegex(
+                            paths.PathAssumptionError, "team_staff"
+                        ):
+                            paths.check_path_assumptions(connection, assumptions)
+                        connection.rollback()
         finally:
             with self.engine.begin() as connection:
                 connection.execute(
@@ -1123,7 +1176,16 @@ class PolicyShapeTests(unittest.TestCase):
             [],
             tables=[("off_parent", False)],
             keys=[("off_child", "parent_id", "off_parent", "id")],
-            policies=[("off_parent", "proof")],
+            policies=[
+                (
+                    "off_parent",
+                    "proof",
+                    (
+                        f"CREATE POLICY {paths.PROOF_CHECK_NAME} ON off_parent AS "
+                        "PERMISSIVE FOR SELECT TO PUBLIC USING (true)"
+                    ),
+                )
+            ],
         )
         statements = [s for s in buffer.getvalue().split(";\n") if s.strip()]
         self.assertEqual(len(statements), 4)
