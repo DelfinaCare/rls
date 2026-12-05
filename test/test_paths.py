@@ -155,6 +155,8 @@ class StrategyTests(unittest.TestCase):
             id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
             mentor_id: orm.Mapped[int] = orm.mapped_column(sa.ForeignKey("staff.id"))
             __rls_policies__: typing.ClassVar = [
+                # Proves the path: a member sees their own row.
+                policy.Policy.from_primary_key(MEMBER_ID, name="own"),
                 policy.Policy.from_sqla(
                     expr=lambda: sa.column("id").in_(
                         sa.select(sa.column("member_id")).select_from(
@@ -163,7 +165,7 @@ class StrategyTests(unittest.TestCase):
                     ),
                     condition_args=[],
                     cmd=policy.Command.select,
-                )
+                ),
             ]
 
         (p,) = policy.resolved_policies(Base.metadata)["staff"]
@@ -194,6 +196,8 @@ class StrategyTests(unittest.TestCase):
 
     def test_one_table_with_external_policies_is_not_read_inline(self) -> None:
         """A policy managed elsewhere could read other tables."""
+        # Unprovable one-key paths are read inline, with a warning.
+        warnings.simplefilter("ignore", paths.PathPolicyWarning)
 
         class Base(orm.DeclarativeBase):
             pass
@@ -216,7 +220,7 @@ class StrategyTests(unittest.TestCase):
 
         (p,) = policy.resolved_policies(Base.metadata)["staff"]
         assert isinstance(p, policy.Policy)
-        self.assertEqual(_strategies(p), [access_set.Strategy.function])
+        self.assertEqual(_strategies(p), [access_set.Strategy.inline])
 
     def test_one_table_with_other_policies_is_not_read_inline(self) -> None:
         def team_staff_policies() -> list[typing.Any]:
@@ -488,6 +492,8 @@ class StrategyTests(unittest.TestCase):
         """note -> account enters and leaves account by its primary key.
         Leaving it out (note.account_id = <value>) would ignore account's
         policies, so it is only left out when they provably show the row."""
+        # Unprovable one-key paths are read inline, with a warning.
+        warnings.simplefilter("ignore", paths.PathPolicyWarning)
         account_arg = policy.ConditionArg(comparator_name="account_id", type=sa.Integer)
 
         def note_policy(account_policies: list[typing.Any]) -> policy.Policy:
@@ -560,6 +566,8 @@ class StrategyTests(unittest.TestCase):
     def test_assumptions_follow_the_current_resolution(self) -> None:
         """What a path assumed when it left a table out no longer counts once
         it resolves again and keeps the table."""
+        # Unprovable one-key paths are read inline, with a warning.
+        warnings.simplefilter("ignore", paths.PathPolicyWarning)
         account_arg = policy.ConditionArg(comparator_name="account_id", type=sa.Integer)
 
         class Base(orm.DeclarativeBase):
@@ -647,6 +655,8 @@ class StrategyTests(unittest.TestCase):
     def test_policies_appended_after_resolving_prove_nothing(self) -> None:
         """A policy appended to a table whose policies were already resolved
         is not installed, so a path resolved later must not rely on it."""
+        # Unprovable one-key paths are read inline, with a warning.
+        warnings.simplefilter("ignore", paths.PathPolicyWarning)
         a = policy.ConditionArg(comparator_name="a", type=sa.Integer)
         b = policy.ConditionArg(comparator_name="b", type=sa.Integer)
 
@@ -677,9 +687,9 @@ class StrategyTests(unittest.TestCase):
             ]
 
         (p,) = policy.resolved_policies(Base.metadata)["note"]
-        # account is read (by a function), not left out.
+        # account is read (inline), not left out.
         self.assertEqual(
-            _strategies(typing.cast(policy.Policy, p)), [access_set.Strategy.function]
+            _strategies(typing.cast(policy.Policy, p)), [access_set.Strategy.inline]
         )
 
     def test_installed_policies_keep_their_assumptions(self) -> None:
@@ -728,6 +738,8 @@ class StrategyTests(unittest.TestCase):
     def test_tables_declared_by_several_registries_are_unprovable(self) -> None:
         """Two bases sharing a MetaData: a table whose policies both declare
         could be proven through the relationships of the wrong one."""
+        # Unprovable one-key paths are read inline, with a warning.
+        warnings.simplefilter("ignore", paths.PathPolicyWarning)
         account_arg = policy.ConditionArg(comparator_name="account_id", type=sa.Integer)
         metadata = sa.MetaData()
 
@@ -768,12 +780,14 @@ class StrategyTests(unittest.TestCase):
         note = policy.resolved_policies(metadata)["note"][0]
         self.assertEqual(
             _strategies(typing.cast(policy.Policy, note)),
-            [access_set.Strategy.function],
+            [access_set.Strategy.inline],
         )
 
     def test_context_values_changed_in_place_prove_nothing(self) -> None:
         """A SQLAlchemy type can be changed in place after the policies it
         casts to were resolved; those still use the old cast."""
+        # Unprovable one-key paths are read inline, with a warning.
+        warnings.simplefilter("ignore", paths.PathPolicyWarning)
         when = policy.ConditionArg(comparator_name="when", type=sa.DateTime())
 
         class Base(orm.DeclarativeBase):
@@ -804,7 +818,7 @@ class StrategyTests(unittest.TestCase):
 
         (p,) = policy.resolved_policies(Base.metadata)["note"]
         self.assertEqual(
-            _strategies(typing.cast(policy.Policy, p)), [access_set.Strategy.function]
+            _strategies(typing.cast(policy.Policy, p)), [access_set.Strategy.inline]
         )
 
     def test_resolved_policies_changed_in_place_prove_nothing(self) -> None:
@@ -863,6 +877,8 @@ class StrategyTests(unittest.TestCase):
     def test_tables_mapped_by_several_classes_are_unprovable(self) -> None:
         """Their relationships could differ from the ones their policies were
         declared with, so they are not left out (nor read by a view)."""
+        # Unprovable one-key paths are read inline, with a warning.
+        warnings.simplefilter("ignore", paths.PathPolicyWarning)
         account_arg = policy.ConditionArg(comparator_name="account_id", type=sa.Integer)
 
         class Base(orm.DeclarativeBase):
@@ -892,7 +908,7 @@ class StrategyTests(unittest.TestCase):
         self.assertIsNotNone(AccountAgain)
         (p,) = policy.resolved_policies(Base.metadata)["note"]
         self.assertEqual(
-            _strategies(typing.cast(policy.Policy, p)), [access_set.Strategy.function]
+            _strategies(typing.cast(policy.Policy, p)), [access_set.Strategy.inline]
         )
         self.assertEqual(paths.path_assumptions(Base.metadata), paths.PathAssumptions())
 

@@ -74,6 +74,7 @@ def create_policies_no_commit(
             "rls.register.base_wrapper(Base) before create_policies_no_commit."
         )
     all_policies = policy_module.resolved_policies(Base.metadata)
+    path_names = paths.path_policy_names(Base.metadata)
     # Policies may call these helper functions, so they are created first.
     for function in policy_module.row_visible_functions(Base.metadata):
         connection.execute(sqlalchemy.text(function.create_sql.replace(":", "\\:")))
@@ -121,6 +122,14 @@ def create_policies_no_commit(
             connection.execute(
                 policy.render_policy(table_name=tablename, schemaname=schemaname)
             )
+            if policy.name in path_names.get(table, ()):
+                connection.execute(
+                    sqlalchemy.text(
+                        f"COMMENT ON POLICY {quoted_policy} ON {quoted_table} "
+                        f"IS '{paths.PATH_POLICY_COMMENT}'"
+                    )
+                )
+    _drop_undeclared_path_policies(connection, Base.metadata, all_policies)
     # Once every table has its final row level security settings, including
     # views that already existed.
     access_set_module.check_view_owners(
@@ -136,6 +145,41 @@ def create_policies_no_commit(
     # security disabled on tables that no longer declare any, so what path
     # policies relied on is checked against the database.
     paths.check_path_assumptions(connection, paths.path_assumptions(Base.metadata))
+
+
+def _drop_undeclared_path_policies(
+    connection: engine.Connection,
+    metadata: sqlalchemy.MetaData,
+    all_policies: dict[str, list[typing.Any]],
+) -> None:
+    """Drop the permissive path policies this package created (marked by
+    their comment) that are no longer declared, e.g. after a rename.
+
+    Other policies that are no longer declared are kept, but a path policy
+    relied on its proof (tables left out, a view chosen), which nothing
+    checks once it is no longer declared: a later restriction on a table of
+    its path would be bypassed.  Restrictive ones only restrict, and stay.
+    """
+    for fullname, table in metadata.tables.items():
+        quoted_table = policy_module.quote_table(table.name, table.schema)
+        current = {p.name for p in all_policies.get(fullname, [])}
+        leftovers = connection.execute(
+            sqlalchemy.text(
+                "SELECT p.polname FROM pg_policy p "
+                "WHERE p.polrelid = to_regclass(:table) AND p.polpermissive "
+                "AND obj_description(p.oid, 'pg_policy') = :marker"
+            ),
+            {"table": quoted_table, "marker": paths.PATH_POLICY_COMMENT},
+        ).scalars()
+        for name in leftovers:
+            if name in current:
+                continue
+            quoted = policy_module.quote_identifier(name)
+            connection.execute(
+                sqlalchemy.text(
+                    f"DROP POLICY {quoted} ON {quoted_table}".replace(":", "\\:")
+                )
+            )
 
 
 # The helpers this package made (marked by their comment) that nothing uses:

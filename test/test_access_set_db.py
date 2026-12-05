@@ -1106,6 +1106,227 @@ class PolicyShapeTests(unittest.TestCase):
                 )
                 connection.execute(sa.text("DROP SCHEMA retired_helpers CASCADE"))
 
+    def test_one_key_paths_match_inline_through_views(self) -> None:
+        """Postgres evaluates the inline subquery as the owner of a view the
+        table is read through, while a function runs as the session: an
+        unprovable one-key path must be written inline."""
+        guide = policy.ConditionArg(comparator_name="guide_id", type=sa.Integer)
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class Patient(Base):
+            __tablename__ = "fv_patient"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            guide_id: orm.Mapped[int] = orm.mapped_column(unique=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_sqla(
+                    expr=lambda: sa.true(),
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                    roles=["fv_clinician"],
+                    name="clinicians",
+                )
+            ]
+
+        class Note(Base):
+            __tablename__ = "fv_note"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            patient_id: orm.Mapped[int] = orm.mapped_column(
+                sa.ForeignKey("fv_patient.id")
+            )
+            patient: orm.Mapped[Patient] = orm.relationship(viewonly=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path(
+                    "patient",
+                    condition_arg=guide,
+                    column="guide_id",
+                    cmd=policy.Command.select,
+                    name="guide",
+                )
+            ]
+
+        try:
+            with self.engine.begin() as connection:
+                for statement in (
+                    "CREATE ROLE fv_clinician",
+                    "CREATE ROLE fv_reporter",
+                ):
+                    connection.execute(sa.text(statement))
+                Base.metadata.create_all(connection)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", paths.PathPolicyWarning)
+                    create_policies.create_policies_no_commit(Base, connection)
+                for statement in (
+                    "INSERT INTO fv_patient VALUES (1, 7)",
+                    "INSERT INTO fv_note VALUES (100, 1)",
+                    "GRANT SELECT ON fv_patient, fv_note TO fv_clinician, fv_reporter",
+                    "CREATE VIEW fv_note_v AS SELECT * FROM fv_note",
+                    "ALTER VIEW fv_note_v OWNER TO fv_reporter",
+                    "GRANT SELECT ON fv_note_v TO fv_clinician",
+                ):
+                    connection.execute(sa.text(statement))
+            seen = {}
+            for source in ("fv_note", "fv_note_v"):
+                with self.engine.connect() as connection, connection.begin():
+                    connection.execute(sa.text("SET LOCAL ROLE fv_clinician"))
+                    connection.execute(sa.text("SET LOCAL rls.guide_id = '7'"))
+                    seen[source] = (
+                        connection.execute(sa.text(f"SELECT id FROM {source}"))
+                        .scalars()
+                        .all()
+                    )
+            # As inline: through the view, patient is read as fv_reporter,
+            # whose policies grant nothing.
+            self.assertEqual(seen, {"fv_note": [100], "fv_note_v": []})
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text("DROP TABLE IF EXISTS fv_note, fv_patient CASCADE")
+                )
+                for role in ("fv_clinician", "fv_reporter"):
+                    connection.execute(
+                        sa.text(
+                            f"DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE "
+                            f"rolname = '{role}') THEN DROP OWNED BY {role}; "
+                            f"DROP ROLE {role}; END IF; END $$"
+                        )
+                    )
+
+    def test_left_out_tables_need_their_key_triggers_enabled(self) -> None:
+        """member's paths leave team out by member.team_id; with its RI
+        triggers disabled (or only firing for replication), rows can point
+        at missing teams although the key reads as validated."""
+        base = test_paths._models()
+        assumptions = paths.path_assumptions(base.metadata)
+        self.assertIn(("member", "team_id", "team", "id"), assumptions.keys)
+        try:
+            with self.engine.begin() as connection:
+                base.metadata.create_all(connection)
+                create_policies.create_policies_no_commit(base, connection)
+            for change, undo in (
+                (
+                    "ALTER TABLE team DISABLE TRIGGER ALL",
+                    "ALTER TABLE team ENABLE TRIGGER ALL",
+                ),
+                (
+                    "ALTER TABLE member DISABLE TRIGGER ALL",
+                    "ALTER TABLE member ENABLE TRIGGER ALL",
+                ),
+                (
+                    'ALTER TABLE member ENABLE REPLICA TRIGGER "{trigger}"',
+                    'ALTER TABLE member ENABLE TRIGGER "{trigger}"',
+                ),
+            ):
+                with self.subTest(change), self.engine.begin() as connection:
+                    # An RI trigger checking member.team_id.
+                    trigger = connection.execute(
+                        sa.text(
+                            "SELECT tg.tgname FROM pg_trigger tg JOIN pg_constraint k "
+                            "ON k.oid = tg.tgconstraint WHERE tg.tgrelid = "
+                            "'member'::regclass AND k.confrelid = 'team'::regclass "
+                            "ORDER BY 1 LIMIT 1"
+                        )
+                    ).scalar_one()
+                    change, undo = (
+                        change.format(trigger=trigger),
+                        undo.format(trigger=trigger),
+                    )
+                    connection.execute(sa.text(change))
+                    with self.assertRaisesRegex(paths.PathAssumptionError, "trigger"):
+                        paths.check_path_assumptions(connection, assumptions)
+                    connection.execute(sa.text(undo))
+                    paths.check_path_assumptions(connection, assumptions)
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text(f"DROP TABLE {', '.join(base.metadata.tables)} CASCADE")
+                )
+
+    def test_renamed_path_policies_do_not_outlive_their_proof(self) -> None:
+        """Deploy 1 writes doc's staff path as a view; deploy 2 renames the
+        policy; deploy 3 restricts team_staff. The old policy, no longer
+        declared, must not keep showing docs through its view."""
+
+        def models(doc_name: str, restricted: bool) -> type[orm.DeclarativeBase]:
+            def team_staff_policies() -> list[typing.Any]:
+                declared: list[typing.Any] = [
+                    policy.Policy.from_path(
+                        "staff", condition_arg=test_paths.STAFF_ID, name="own"
+                    )
+                ]
+                if restricted:
+                    declared.append(
+                        policy.Policy.from_sqla(
+                            expr=lambda: sa.false(),
+                            condition_args=[],
+                            cmd=policy.Command.select,
+                            policy_type=policy.PolicyType.restrictive,
+                            name="none",
+                        )
+                    )
+                return declared
+
+            def doc_policies() -> list[typing.Any]:
+                return [
+                    policy.Policy.from_path(
+                        "member",
+                        "team",
+                        "staff",
+                        condition_arg=test_paths.STAFF_ID,
+                        name=doc_name,
+                    )
+                ]
+
+            return test_paths._models(team_staff_policies, doc_policies)
+
+        first = models("staff", False)
+        try:
+            with self.engine.begin() as connection:
+                first.metadata.create_all(connection)
+                for statement in (
+                    "INSERT INTO staff VALUES (1)",
+                    "INSERT INTO team VALUES (10)",
+                    "INSERT INTO team_staff VALUES (10, 1)",
+                    "INSERT INTO member VALUES (100, 10, 1), (101, 10, 1)",
+                    "INSERT INTO doc VALUES (1000, 100), (1001, 101)",
+                    "CREATE ROLE path_renamed",
+                    (
+                        "GRANT SELECT ON staff, team, team_staff, member, doc "
+                        "TO path_renamed"
+                    ),
+                ):
+                    connection.execute(sa.text(statement))
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", paths.PathPolicyWarning)
+                for base in (
+                    first,
+                    models("by_staff", False),
+                    models("by_staff", True),
+                ):
+                    with self.engine.begin() as connection:
+                        create_policies.create_policies_no_commit(base, connection)
+            with self.engine.connect() as connection, connection.begin():
+                connection.execute(sa.text("SET LOCAL ROLE path_renamed"))
+                connection.execute(sa.text("SET LOCAL rls.staff_id = '1'"))
+                docs = connection.execute(sa.text("SELECT id FROM doc")).all()
+            self.assertEqual(docs, [])
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text(f"DROP TABLE {', '.join(first.metadata.tables)} CASCADE")
+                )
+                connection.execute(
+                    sa.text(
+                        "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE "
+                        "rolname = 'path_renamed') THEN DROP OWNED BY path_renamed; "
+                        "DROP ROLE path_renamed; END IF; END $$"
+                    )
+                )
+
+    def test_helpers_check_the_tables_their_path_left_out(self) -> None:
         """doc's staff view leaves team and staff out; a role granted the view
         reads it directly only if it may select their keys, as the subquery
         over every table would require."""

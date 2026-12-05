@@ -14,13 +14,16 @@ path, each read under its own policies, would. Then:
 - **at most one key per session** (every table left is joined toward the
   context value on a unique column, e.g. a patient's guide, a linked
   account's patient): a ``SECURITY INVOKER`` function (``Strategy.function``),
-  which removes the planning cost and sees rows exactly as the inline
-  subquery would;
+  which removes the planning cost;
 - **possibly many keys** (e.g. the patients of a provider's practices): a
   ``security_barrier`` view (``Strategy.view``), whose cost does not grow
-  with the set, if it provably returns nothing the session's own policies
-  would hide (see ``_provably_exact``); otherwise the inline subquery and a
-  ``PathPolicyWarning``.
+  with the set.
+
+Either only if the path is provably exact (every role the policy applies to
+sees every row of it, see ``_unprovable``): a function runs as the session's
+role, while Postgres evaluates the inline subquery as the owner of a view
+the table is read through, and a view reads the tables with its owner's
+privileges.  Otherwise the inline subquery and a ``PathPolicyWarning``.
 
 Views read the tables with their owner's privileges, which this package
 assumes bypass row level security (migrations run as an administrator;
@@ -110,7 +113,11 @@ _RELIED_KEY = (
     "WHERE k.contype = 'f' AND k.conrelid = to_regclass(:table) "
     "AND k.confrelid = to_regclass(:target) AND cardinality(k.conkey) = 1 "
     "AND a.attname = :column AND t.attname = :target_column "
-    "AND k.convalidated AND NOT k.condeferrable)"
+    "AND k.convalidated AND NOT k.condeferrable "
+    # Its RI triggers (on both tables) fire in ordinary sessions: not
+    # disabled, nor enabled only for replication.
+    "AND NOT EXISTS (SELECT 1 FROM pg_trigger tg WHERE tg.tgconstraint = k.oid "
+    "AND tg.tgenabled NOT IN ('O', 'A')))"
 )
 
 
@@ -254,8 +261,9 @@ def check_path_assumptions(
             raise PathAssumptionError(
                 f"Path policies leave {target} out because {source}.{column} "
                 f"references it, but the database has no validated, "
-                "non-deferrable foreign key on that column, so a row could "
-                "reference a missing one. Add or VALIDATE the constraint."
+                "non-deferrable foreign key on that column with its triggers "
+                "enabled, so a row could reference a missing one. Add, "
+                "VALIDATE or ENABLE the constraint."
             )
     for name, policy_name, expected in assumptions.policies:
         # Postgres stores expressions rewritten: create the expected policy
@@ -378,6 +386,24 @@ def assumption_violations(
                 )
             )
     return checks
+
+
+# The comment ``create_policies_no_commit`` marks the path policies it creates
+# with, so that those no longer declared can be found and dropped.
+PATH_POLICY_COMMENT = "rls_path_policy"
+
+
+def path_policy_names(metadata: sqlalchemy.MetaData) -> dict[str, set[str]]:
+    """The names of the policies resolved from ``Policy.from_path``, by
+    table (resolving makes one policy of each declared one)."""
+    resolved = policy.resolved_policies(metadata)
+    snapshots = metadata.info.get(policy.RESOLVED_DECLARATIONS_KEY, {})
+    names: dict[str, set[str]] = {}
+    for table, declared in snapshots.items():
+        for d, p in zip(declared, resolved.get(table, ()), strict=False):
+            if isinstance(d, PathPolicy) and isinstance(p, policy.Policy):
+                names.setdefault(table, set()).add(p.name)
+    return names
 
 
 class PathPolicyWarning(UserWarning):
@@ -936,17 +962,22 @@ class PathPolicy(policy.RelationshipPolicy):
             # plan, which is cheaper than calling a function or planning a
             # view (0.16 against 0.23 ms in the load test).
             return access_set.Strategy.inline
-        if all(_is_unique(step.out_col) for step in chain.steps):
-            return access_set.Strategy.function
+        # A function runs as the session's role, but Postgres evaluates the
+        # inline subquery as the owner of a view the table is read through,
+        # so a function is only as exact as a view: when every role the
+        # policy applies to sees every row of the path, whichever of them
+        # Postgres evaluates it as.
         reason = self._unprovable(mapper, raw)
         if reason is None:
+            if all(_is_unique(step.out_col) for step in chain.steps):
+                return access_set.Strategy.function
             return access_set.Strategy.view
         warnings.warn(
             f"RLS path policy {list(self.path)} on "
             f"{mapper.local_table.description!r} is written inline (no planning "
-            f"benefit): a view could return rows the session may not see, "
-            f"because {reason}. Declare the policies of the tables it reads with "
-            "Policy.from_path, or pass strategy explicitly.",
+            f"benefit): a function or view could return rows the session may "
+            f"not see, because {reason}. Declare the policies of the tables it "
+            "reads with Policy.from_path, or pass strategy explicitly.",
             PathPolicyWarning,
             stacklevel=2,
         )

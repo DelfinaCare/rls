@@ -78,7 +78,10 @@ STRATEGIES = {
     "inline": access_set.Strategy.inline,
     "function": access_set.Strategy.function,
 }
-OPERATIONS = ("select", "update", "insert")
+# "view": a select through a plain view owned by VIEW_OWNER, which Postgres
+# evaluates the table's policies (and the inline subqueries in them) as.
+OPERATIONS = ("select", "update", "insert", "view")
+VIEW_OWNER = "fz_owner"
 INSERTED = (("inserted",),)
 
 Key = tuple[int, str, str, str]
@@ -819,8 +822,15 @@ def _prepare(
     for table in case.tables:
         quoted = case.sql(table)
         connection.execute(
-            sa.text(f"GRANT SELECT, INSERT, UPDATE ON {quoted} TO fz_r1, fz_r2")
+            sa.text(
+                f"GRANT SELECT, INSERT, UPDATE ON {quoted} TO fz_r1, fz_r2, "
+                f"{VIEW_OWNER}"
+            )
         )
+        view = _q(f"fzv_{table}")
+        connection.execute(sa.text(f"CREATE VIEW {view} AS SELECT * FROM {quoted}"))
+        connection.execute(sa.text(f"ALTER VIEW {view} OWNER TO {VIEW_OWNER}"))
+        connection.execute(sa.text(f"GRANT SELECT ON {view} TO {', '.join(ROLES)}"))
         grant = case.grants[table]
         if grant == "all":
             connection.execute(
@@ -900,6 +910,8 @@ def _run(
     if operation == "update":
         column = _q("owner" if table in case.entities else "left_id")
         statement = f"UPDATE {quoted} SET {column} = {column} RETURNING {key}"
+    elif operation == "view":
+        statement = f"SELECT {key} FROM {_q(f'fzv_{table}')}"
     else:
         statement = f"SELECT {key} FROM {quoted}"
     return tuple(sorted(tuple(row) for row in connection.execute(sa.text(statement))))
@@ -998,6 +1010,19 @@ def compare(
         if operation == "insert":
             session["row"] = case.sessions[index]["inserts"][table]
         where = f"{operation} {table} as {role} in {session}"
+        if operation == "view":
+            # Read as VIEW_OWNER, who has every grant; the library checks
+            # privileges as the session, so it may give less (or fail),
+            # never more.  An explicit function runs as the session by
+            # design (documented), so only the library's choices count.
+            if (
+                case.strategy != "function"
+                and not isinstance(got, str)
+                and not isinstance(expected, str)
+                and not set(got) <= set(expected)
+            ):
+                problems.append(f"{where}: lib got {got}, ref only {expected}")
+            continue
         if isinstance(got, str):
             if not isinstance(expected, str):
                 problems.append(f"{where}: lib failed ({got}), ref got {expected}")
@@ -1048,6 +1073,7 @@ class PathFuzzTests(unittest.TestCase):
             connection.execute(sa.text(f"CREATE ROLE fz_r1 IN ROLE {GROUP}"))
             connection.execute(sa.text("CREATE ROLE fz_r2"))
             connection.execute(sa.text("CREATE ROLE fz_r3"))
+            connection.execute(sa.text(f"CREATE ROLE {VIEW_OWNER}"))
 
     @classmethod
     def tearDownClass(cls) -> None:
