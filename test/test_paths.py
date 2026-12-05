@@ -878,6 +878,39 @@ class StrategyTests(unittest.TestCase):
         with self.assertRaisesRegex(paths.PathAssumptionError, "team_staff"):
             paths.path_assumptions(base.metadata)
 
+    def test_path_policies_changed_in_place_are_refused(self) -> None:
+        """A path policy's own context value changed in place after
+        resolving: the installed policy still uses the old cast."""
+        when = policy.ConditionArg(comparator_name="when", type=sa.DateTime())
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class Account(Base):
+            __tablename__ = "account"
+            id: orm.Mapped[datetime.datetime] = orm.mapped_column(primary_key=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_primary_key(when, name="own")
+            ]
+
+        class Note(Base):
+            __tablename__ = "note"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            account_id: orm.Mapped[datetime.datetime] = orm.mapped_column(
+                sa.ForeignKey("account.id")
+            )
+            account: orm.Mapped[Account] = orm.relationship(viewonly=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path("account", condition_arg=when)
+            ]
+
+        paths.path_assumptions(Base.metadata)
+        typing.cast(sa.DateTime, when.type).timezone = True
+        with self.assertRaisesRegex(paths.PathAssumptionError, "changed after"):
+            paths.path_assumptions(Base.metadata)
+
     def test_proof_check_names_never_collide(self) -> None:
         for name in ("own_a960kqm1", "rls_path_proof_check"):
             self.assertNotEqual(paths.proof_check_name(name), name)

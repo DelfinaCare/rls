@@ -185,6 +185,22 @@ def policy_assumptions(
         owner_policies = resolved.get(owner, [])
         if index is None or index >= len(owner_policies):
             continue
+        # The path policy itself as it was resolved: one changed in place
+        # since (its context value's type, say) would be proven again for
+        # what it says now, not for what is installed.
+        fingerprints = metadata.info.get(policy.RESOLVED_FINGERPRINTS_KEY, {}).get(
+            owner
+        )
+        if fingerprints is not None and (
+            index >= len(fingerprints)
+            or fingerprints[index] != policy.declaration_fingerprint(assumed.policy)
+        ):
+            raise PathAssumptionError(
+                f"The path policy {list(assumed.policy.path)} on {owner!r} was "
+                "changed after its policies were resolved; what is installed "
+                "is what it was then. Declare every policy before the "
+                "policies are first resolved (with the mappers)."
+            )
         proving: dict[tuple[str, str], policy.Policy] = {}
         for table, proof in assumed.policy._recheck(assumed):
             installed_policy = _installed(metadata, resolved, table, proof)
