@@ -117,6 +117,20 @@ class RenderTests(unittest.TestCase):
         self.assertTrue(statement.endswith(tag))
         self.assertEqual(statement.count(tag), 2)
 
+    def test_sampled_tables_check_their_columns(self) -> None:
+        """tablesample() wraps the table in a TableSample, not an Alias: its
+        columns are the table's, and need its column privileges."""
+        sample = members.tablesample(sa.func.bernoulli(100))
+        checks = access_set._privileges(
+            sa.select(sample.c.account_id).where(sample.c.team_id == 1)
+        )
+        compiled = [
+            str(c.compile(compile_kwargs={"literal_binds": True})) for c in checks
+        ]
+        self.assertEqual(len(compiled), 2)
+        self.assertTrue(any("'account_id'" in c for c in compiled))
+        self.assertTrue(any("'team_id'" in c for c in compiled))
+
     def test_inline_is_a_correlated_exists(self) -> None:
         expr = _policy(_access_set(access_set.Strategy.inline)).expr
         self.assertIn(

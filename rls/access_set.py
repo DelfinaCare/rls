@@ -735,9 +735,7 @@ def _privileges(query: selectable.Select) -> list[elements.ColumnElement]:
     table it reads without using one, as Postgres requires."""
     tables: dict[tuple[str | None, str], set[str]] = {}
     for element in visitors.iterate(query):
-        if isinstance(element, sqlalchemy.TableClause) and not isinstance(
-            element, selectable.Alias
-        ):
+        if isinstance(element, sqlalchemy.TableClause):
             tables.setdefault((element.schema, element.name), set())
     unbound = False
     # Tables read as whole rows (table.table_valued()): every column.
@@ -745,7 +743,8 @@ def _privileges(query: selectable.Select) -> list[elements.ColumnElement]:
     for element in visitors.iterate(query):
         if isinstance(element, elements.TableValuedColumn):
             source: typing.Any = element.scalar_alias
-            while isinstance(source, selectable.Alias):
+            # Aliases, but also table samples and subqueries.
+            while isinstance(source, selectable.AliasedReturnsRows):
                 source = source.element
             if isinstance(source, sqlalchemy.TableClause):
                 whole.add((source.schema, source.name))
@@ -759,13 +758,19 @@ def _privileges(query: selectable.Select) -> list[elements.ColumnElement]:
             continue
         if not isinstance(element, sqlalchemy.ColumnClause):
             continue
-        table = element.table
-        while isinstance(table, selectable.Alias):
+        table: typing.Any = element.table
+        # Aliases, but also table samples (tablesample()) and subqueries.
+        while isinstance(table, selectable.AliasedReturnsRows):
             table = table.element
-        if isinstance(table, sqlalchemy.TableClause) and not isinstance(
-            table, selectable.Alias
-        ):
+        if isinstance(table, sqlalchemy.TableClause):
             tables.setdefault((table.schema, table.name), set()).add(element.name)
+        elif isinstance(table, selectable.SelectBase):
+            # A subquery's column: the columns it selects are checked.
+            pass
+        elif table is not None:
+            # Another source (a function, VALUES): which columns of which
+            # tables it reads cannot be told.
+            unbound = True
         elif table is None and not (
             element.is_literal
             and (

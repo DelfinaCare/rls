@@ -173,6 +173,16 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(_strategies(p), [access_set.Strategy.function])
         self.assertIn("SELECT member.mentor_id AS set_key", p.access_sets[0].query_sql)
         self.assertIn("WHERE member.id = ", p.access_sets[0].query_sql)
+        # Chosen on the proof, which the database check verifies again.
+        assumptions = paths.path_assumptions(Base.metadata)
+        self.assertIn(("member", True), assumptions.tables)
+        self.assertEqual(
+            [
+                (table, name.rsplit("_", 1)[0])
+                for table, name, _ in assumptions.policies
+            ],
+            [("member", "own")],
+        )
 
     def test_a_path_with_many_keys_uses_a_view_when_provably_exact(self) -> None:
         base = _models()

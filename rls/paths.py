@@ -65,7 +65,8 @@ class _Assumptions:
     keys: frozenset[tuple[str, str, str, str]]
     # What the proof decided, to be proven again against the declarations
     # as they are when the database is checked: the mapper the policy was
-    # resolved with, the steps it left out and whether it chose a view.
+    # resolved with, the steps it left out and whether auto chose a view or
+    # function, which need every table of the path proven.
     mapper: typing.Any = None
     skipped: frozenset[int] = frozenset()
     view: bool = False
@@ -857,14 +858,17 @@ class PathPolicy(policy.RelationshipPolicy):
         owner = typing.cast(sqlalchemy.Table, mapper.local_table).metadata.info.get(
             ACCESS_SET_OWNER_KEY
         )
-        proven_view = False
+        proven = False
         if strategy is None:
             strategy = self._auto_strategy(mapper, raw, chain)
-            if strategy is access_set.Strategy.view:
-                # Read without their policies, likewise.
+            if strategy in (access_set.Strategy.view, access_set.Strategy.function):
+                # Chosen because every role the policy applies to sees every
+                # row of the path: a view reads the tables without their
+                # policies, a function as the session rather than as the
+                # owner of a view the table is read through.
                 relied |= {step.table.fullname for step in chain.steps}
-                proven_view = True
-        self._assume(own_table, relied, keys, mapper, skipped, view=proven_view)
+                proven = True
+        self._assume(own_table, relied, keys, mapper, skipped, view=proven)
         set_name = re.sub(
             r"[^a-z0-9_]",
             "_",
