@@ -817,6 +817,32 @@ class StrategyTests(unittest.TestCase):
         with self.assertRaisesRegex(paths.PathAssumptionError, "team_staff"):
             paths.path_assumptions(base.metadata)
 
+    def test_concrete_policies_named_as_is_still_prove(self) -> None:
+        """A concrete policy declared next to path policies is installed as
+        declared, under its own name; unchanged, it proves; edited, not."""
+
+        def team_staff_policies() -> list[typing.Any]:
+            return [
+                policy.Policy.from_sqla(
+                    expr=sa.true,
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                    allow_bypass_rls=False,
+                ).model_copy(update={"name": "everyone"}),
+                policy.Policy.from_path("staff", condition_arg=STAFF_ID, name="own"),
+            ]
+
+        base = _models(team_staff_policies)
+        self.assertEqual(
+            _strategies(_resolved(base, "doc")["staff"]), [access_set.Strategy.view]
+        )
+        names = {name for _, name, _ in paths.path_assumptions(base.metadata).policies}
+        self.assertIn("everyone", names)
+        everyone = policy.resolved_policies(base.metadata)["team_staff"][0]
+        typing.cast(policy.Policy, everyone).expr = "false"
+        with self.assertRaisesRegex(paths.PathAssumptionError, "team_staff"):
+            paths.path_assumptions(base.metadata)
+
     def test_proof_check_names_never_collide(self) -> None:
         for name in ("own_a960kqm1", "rls_path_proof_check"):
             self.assertNotEqual(paths.proof_check_name(name), name)
