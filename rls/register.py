@@ -205,6 +205,10 @@ def base_wrapper_hook(mapper: orm.Mapper, class_: orm.DeclarativeMeta) -> None:
         pending[table_name] = mapper
     else:
         pending.pop(table_name, None)
+        # Installed as declared, no longer as last resolved.
+        class_.metadata.info.get(policy.RESOLVED_DECLARATIONS_KEY, {}).pop(
+            table_name, None
+        )
     class_.metadata.info.setdefault("rls_modes", {})[table_name] = policy.RlsMode(
         getattr(class_, "__rls_mode__", policy.DEFAULT_RLS_MODE)
     )

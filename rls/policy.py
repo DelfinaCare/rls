@@ -249,7 +249,9 @@ class ConditionArg(pydantic.BaseModel):
     ``timestamptz`` or ``Enum(MyEnum, name="my_enum")`` for a native enum).
     """
 
-    model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+    # Frozen: policies, access sets and path proofs compile the setting a
+    # context value names; renaming it afterwards would make them disagree.
+    model_config = pydantic.ConfigDict(arbitrary_types_allowed=True, frozen=True)
 
     comparator_name: str
     type: type[sql.sqltypes.TypeEngine] | sql.sqltypes.TypeEngine

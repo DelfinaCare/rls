@@ -903,10 +903,14 @@ class PathPolicy(policy.RelationshipPolicy):
 
     def _covers(self, roles: abc.Sequence[str] | None) -> bool:
         """Whether a policy for ``roles`` applies to every role this one
-        applies to."""
-        return roles is None or (
-            self.roles is not None and set(self.roles) <= set(roles)
-        )
+        applies to.  CURRENT_USER and the like name the role that created
+        the policy, which may differ between policies (and migrations), so
+        they cover nothing."""
+        if roles is None:
+            return True
+        if any(role.upper() in _CONTEXT_ROLES for role in roles):
+            return False
+        return self.roles is not None and set(self.roles) <= set(roles)
 
     def _hidden(self, mapper: orm.Mapper, raw: _Chain, index: int) -> str | None:
         """Why the session might not see a row of ``raw.steps[index]``'s
@@ -994,6 +998,9 @@ class PathPolicy(policy.RelationshipPolicy):
             f"{name!r} has no Policy.from_path policy granting the same rest of "
             "the path"
         ), None
+
+
+_CONTEXT_ROLES = frozenset({"CURRENT_USER", "CURRENT_ROLE", "SESSION_USER"})
 
 
 def _same_context_value(a: policy.ConditionArg, b: policy.ConditionArg) -> bool:

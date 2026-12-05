@@ -4,6 +4,7 @@ import typing
 import unittest
 import warnings
 
+import pydantic
 import sqlalchemy as sa
 from sqlalchemy import orm
 
@@ -362,6 +363,56 @@ class StrategyTests(unittest.TestCase):
         base = _models(team_staff_policies, doc_policies)
         (doc,) = _resolved(base, "doc").values()
         self.assertEqual(_strategies(doc), [access_set.Strategy.view])
+
+    def test_policies_for_the_current_user_prove_nothing(self) -> None:
+        """TO CURRENT_USER names the role that created each policy, which
+        may differ between them, so it covers no other policy's roles."""
+
+        def team_staff_policies() -> list[typing.Any]:
+            return [
+                policy.Policy.from_path(
+                    "staff", condition_arg=STAFF_ID, roles=["CURRENT_USER"]
+                )
+            ]
+
+        def doc_policies() -> list[typing.Any]:
+            return [
+                policy.Policy.from_path(
+                    "member",
+                    "team",
+                    "staff",
+                    condition_arg=STAFF_ID,
+                    roles=["CURRENT_USER"],
+                )
+            ]
+
+        base = _models(team_staff_policies, doc_policies)
+        with self.assertWarnsRegex(paths.PathPolicyWarning, "team_staff"):
+            (doc,) = _resolved(base, "doc").values()
+        self.assertEqual(_strategies(doc), [access_set.Strategy.inline])
+
+    def test_condition_args_are_immutable(self) -> None:
+        """Policies and proofs compile the setting a context value names."""
+        with self.assertRaises(pydantic.ValidationError):
+            STAFF_ID.comparator_name = "member_id"  # type: ignore[misc]
+
+    def test_replacing_resolved_policies_forgets_the_resolution(self) -> None:
+        base = _models()
+        _resolved(base, "doc")
+        snapshots = base.metadata.info[policy.RESOLVED_DECLARATIONS_KEY]
+        self.assertIn("doc", snapshots)
+        doc = next(
+            m.class_
+            for m in base.registry.mappers
+            if typing.cast(sa.Table, m.local_table).name == "doc"
+        )
+        doc.__rls_policies__ = [
+            policy.Policy.from_sqla(
+                expr=sa.true, condition_args=[], cmd=policy.Command.select
+            )
+        ]
+        register.base_wrapper(base)
+        self.assertNotIn("doc", snapshots)
 
     def test_more_unprovable_paths(self) -> None:
         """Policies managed elsewhere could be restrictive, and the same

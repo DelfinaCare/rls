@@ -62,6 +62,9 @@ class RenderTests(unittest.TestCase):
             "subquery": lambda provider: sa.select(
                 sa.literal_column("(SELECT id FROM public.secret LIMIT 1)", sa.Integer)
             ).where(staff.c.provider_id == provider),
+            "superscript": lambda provider: sa.select(
+                sa.literal_column("²", sa.Integer)
+            ).where(staff.c.provider_id == provider),
             "from": lambda provider: (
                 sa.select(sa.column("id", sa.Integer))
                 .select_from(sa.text("secret"))

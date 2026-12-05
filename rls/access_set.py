@@ -705,6 +705,11 @@ class _RegClass(sqlalchemy.types.UserDefinedType):
 _REGCLASS = _RegClass()
 
 
+# A number as Postgres reads one (str.isdigit also accepts digits such as
+# "²", which Postgres reads as an identifier).
+_NUMBER = re.compile(r"[0-9]+")
+
+
 def _opaque(query: selectable.Select) -> bool:
     """Whether ``query`` contains literal SQL other than a context value or
     a number: it could read any table."""
@@ -714,7 +719,7 @@ def _opaque(query: selectable.Select) -> bool:
             isinstance(element, sqlalchemy.ColumnClause)
             and element.is_literal
             and not getattr(element, "_rls_setting", False)
-            and not element.name.isdigit()
+            and not _NUMBER.fullmatch(element.name)
         )
         for element in visitors.iterate(query)
     )
@@ -747,7 +752,10 @@ def _privileges(query: selectable.Select) -> list[elements.ColumnElement]:
             tables.setdefault((table.schema, table.name), set()).add(element.name)
         elif table is None and not (
             element.is_literal
-            and (getattr(element, "_rls_setting", False) or element.name.isdigit())
+            and (
+                getattr(element, "_rls_setting", False)
+                or _NUMBER.fullmatch(element.name)
+            )
         ):
             # A column of no known table (sqlalchemy.column("id")), or literal
             # SQL (sqlalchemy.literal_column("practice_id")) other than a
