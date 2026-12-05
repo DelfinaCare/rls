@@ -315,7 +315,11 @@ class CheckAccessSetOwnersOp(alembic_operations.MigrateOperation):
       objects, which must be owned by their owner, or by an administrator or
       the migrating role (see ``access_set.check_object_owner``): their names
       are predictable, so another role could have created one first;
-    - ``tables``, ``keys`` and ``policies``: see ``paths.PathAssumptions``.
+    - ``tables``, ``keys`` and ``policies``: see ``paths.PathAssumptions``;
+    - ``comments``: (quoted table, policy name, comment) for the path
+      policies, which store what each assumes (``paths.assumptions_comment``)
+      so that it is checked for as long as the policy is installed: online,
+      every path policy in the database is checked against its comment.
 
     Autogenerate puts it at the end of a migration that changes policies,
     row level security, access sets or foreign keys, so that it checks the
@@ -329,12 +333,14 @@ class CheckAccessSetOwnersOp(alembic_operations.MigrateOperation):
         tables: typing.Sequence[typing.Sequence[typing.Any]] = (),
         keys: typing.Sequence[typing.Sequence[str]] = (),
         policies: typing.Sequence[typing.Sequence[str]] = (),
+        comments: typing.Sequence[typing.Sequence[str]] = (),
     ) -> None:
         self.views = tuple(views)
         self.objects = tuple(tuple(o) for o in objects)
         self.tables = tuple(tuple(t) for t in tables)
         self.keys = tuple(tuple(k) for k in keys)
         self.policies = tuple(tuple(p) for p in policies)
+        self.comments = tuple(tuple(c) for c in comments)
 
     @classmethod
     def check_rls_access_set_owners(
@@ -345,9 +351,10 @@ class CheckAccessSetOwnersOp(alembic_operations.MigrateOperation):
         tables: typing.Sequence[typing.Sequence[typing.Any]] = (),
         keys: typing.Sequence[typing.Sequence[str]] = (),
         policies: typing.Sequence[typing.Sequence[str]] = (),
+        comments: typing.Sequence[typing.Sequence[str]] = (),
     ) -> None:
         operations.invoke(
-            CheckAccessSetOwnersOp(views, objects, tables, keys, policies)
+            CheckAccessSetOwnersOp(views, objects, tables, keys, policies, comments)
         )
 
     def reverse(self) -> CheckAccessSetOwnersOp:
@@ -367,9 +374,16 @@ def check_rls_access_set_owners(
         ),
         policies=tuple((str(p[0]), str(p[1]), str(p[2])) for p in operation.policies),
     )
+    comment_statements = [
+        _comment_if_exists(str(table), str(name), str(comment))
+        for table, name, comment in operation.comments  # type: ignore[misc]
+    ]
     if operations.migration_context.as_sql:
+        for statement in comment_statements:
+            operations.execute(_escape_colons(statement))
         # The script runs later, against a database this cannot see: it
-        # checks the same, failing with an exception.
+        # checks the same, failing with an exception.  (Path policies that
+        # are no longer declared are only checked online.)
         objects = [
             (str(kind), str(name), owner)
             for kind, name, owner in operation.objects  # type: ignore[misc]
@@ -381,6 +395,8 @@ def check_rls_access_set_owners(
             operations.execute(_escape_colons(_raise_if(*check)))
         return
     connection = operations.get_bind()
+    for statement in comment_statements:
+        connection.execute(sa.text(_escape_colons(statement)))
     access_set.check_object_owners(
         connection,
         [
@@ -391,6 +407,29 @@ def check_rls_access_set_owners(
     if operation.views:
         access_set.check_view_owners(connection, operation.views)
     paths.check_path_assumptions(connection, assumptions)
+    paths.check_installed_path_policies(connection)
+
+
+def _comment_if_exists(table: str, name: str, comment: str) -> str:
+    """A statement commenting the policy ``name`` of ``table`` (a quoted
+    table name), if it exists (a migration may exclude its table)."""
+
+    def literal(text: str) -> str:
+        return "'" + text.replace("'", "''") + "'"
+
+    statement = (
+        f"COMMENT ON POLICY {policy.quote_identifier(name)} ON {table} "
+        f"IS {literal(comment)}"
+    )
+    body = (
+        "BEGIN IF EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = "
+        f"to_regclass({literal(table)}) AND polname = {literal(name)}) THEN "
+        f"EXECUTE {literal(statement)}; END IF; END"
+    )
+    tag = "rls_comment"
+    while f"${tag}$" in body:
+        tag += "_"
+    return f"DO ${tag}$ {body} ${tag}$"
 
 
 def _raise_if(
@@ -514,6 +553,7 @@ class RLSOp(typing.Protocol):
         tables: typing.Sequence[typing.Sequence[typing.Any]] = (),
         keys: typing.Sequence[typing.Sequence[str]] = (),
         policies: typing.Sequence[typing.Sequence[str]] = (),
+        comments: typing.Sequence[typing.Sequence[str]] = (),
     ) -> None: ...
 
     def drop_rls_access_set(
@@ -635,6 +675,7 @@ def render_check_rls_access_set_owners(
             ("tables", op.tables),
             ("keys", op.keys),
             ("policies", op.policies),
+            ("comments", op.comments),
         )
         if items
     )
@@ -1156,7 +1197,30 @@ def _owner_check_op(
     tables = sorted({t for a in assumptions for t in a.tables})
     keys = sorted({k for a in assumptions for k in a.keys})
     proving = sorted({p for a in assumptions for p in a.policies})
-    if not (ddls or tables or keys):
+    comments = sorted(
+        (
+            policy.quote_table(m.tables[table].name, m.tables[table].schema),
+            name,
+            paths.assumptions_comment(assumed),
+        )
+        for m in metadatas
+        for (table, name), assumed in paths.policy_assumptions(m).items()
+        if table in m.tables
+    )
+    connection = autogen_context.connection
+    # Path policies already in the database are checked against what they
+    # assume even when the metadata declares none any more.
+    installed = (
+        connection is not None
+        and connection.execute(
+            sa.text(
+                "SELECT EXISTS (SELECT 1 FROM pg_policy p "
+                "WHERE starts_with(obj_description(p.oid, 'pg_policy'), :marker))"
+            ),
+            {"marker": paths.PATH_POLICY_COMMENT},
+        ).scalar_one()
+    )
+    if not (ddls or tables or keys or comments or installed):
         return []
     sub_ops = [
         sub_op
@@ -1202,6 +1266,7 @@ def _owner_check_op(
             [list(t) for t in tables],
             [list(k) for k in keys],
             [list(p) for p in proving],
+            [list(c) for c in comments],
         )
     ]
 

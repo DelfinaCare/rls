@@ -443,6 +443,36 @@ def assumption_violations(
 PATH_POLICY_COMMENT = "rls_path_policy"
 
 
+def check_installed_path_policies(connection: sqlalchemy.Connection) -> None:
+    """Check what every path policy this package created assumes (stored
+    in its comment), in any schema, declared or not: one kept (restrictive,
+    or on a table no longer in the models, or of another base) still relies
+    on its proof, and its helper stays callable."""
+    rows = connection.execute(
+        sqlalchemy.text(
+            "SELECT c.oid::regclass::text, p.polname, "
+            "obj_description(p.oid, 'pg_policy') "
+            "FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') "
+            "AND starts_with(obj_description(p.oid, 'pg_policy'), :marker)"
+        ),
+        {"marker": PATH_POLICY_COMMENT},
+    ).all()
+    for table, name, comment in rows:
+        assumptions = installed_assumptions(comment)
+        if assumptions is None:
+            continue
+        try:
+            check_path_assumptions(connection, assumptions)
+        except PathAssumptionError as error:
+            raise PathAssumptionError(
+                f"The path policy {name!r} on {table} relies on what no longer "
+                f"holds: {error} Declare it again (with the tables it reads) "
+                "or drop it."
+            ) from error
+
+
 class PathPolicyWarning(UserWarning):
     """A path policy fell back to the inline subquery."""
 

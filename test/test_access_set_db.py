@@ -239,12 +239,21 @@ class EquivalenceTests(unittest.TestCase):
             policy.Policy, policy.resolved_policies(base.metadata)["note"][0]
         )
         earlier = declared.name.rsplit("_", 1)[0] + "_zzzzzzzz"
+        # The same shape, written by hand (no mark): not a version.
+        lookalike = declared.name.rsplit("_", 1)[0] + "_internal"
         self._apply("auto")
         with self.engine.begin() as connection:
-            for name in (earlier, "kept_by_hand"):
+            for name in (earlier, lookalike, "kept_by_hand"):
                 connection.execute(
                     sa.text(f"CREATE POLICY {name} ON note FOR SELECT USING (true)")
                 )
+            # As create_policies_no_commit marked it when it created it.
+            connection.execute(
+                sa.text(
+                    f"COMMENT ON POLICY {earlier} ON note IS "
+                    f"'{create_policies.POLICY_COMMENT}'"
+                )
+            )
             create_policies.create_policies_no_commit(base, connection)
             names = set(
                 connection.execute(
@@ -253,8 +262,10 @@ class EquivalenceTests(unittest.TestCase):
                     )
                 ).scalars()
             )
-            connection.execute(sa.text("DROP POLICY kept_by_hand ON note"))
+            for name in (lookalike, "kept_by_hand"):
+                connection.execute(sa.text(f"DROP POLICY {name} ON note"))
         self.assertNotIn(earlier, names)
+        self.assertIn(lookalike, names)
         self.assertIn("kept_by_hand", names)
         self.assertIn(declared.name, names)
 
@@ -1867,6 +1878,44 @@ class AlembicTests(unittest.TestCase):
                 connection.execute(sa.text("DROP ROLE alembic_other"))
             with self.engine.begin() as connection:
                 scenario.drop_policies(connection)
+
+    def test_migrations_store_and_check_what_path_policies_assume(self) -> None:
+        """Migrations write each path policy's assumptions into its comment,
+        and every migration's check verifies all of them, even one whose
+        metadata no longer declares the policy (an excluded table, say)."""
+        with self.engine.begin() as connection:
+            scenario.apply_variant(connection, "baseline")
+            scenario.drop_policies(connection)
+        ops = self._autogenerate(scenario.build("auto"))
+        check = ops[-1]
+        self.assertIsInstance(check, alembic_ops.CheckAccessSetOwnersOp)
+        self.assertTrue(any(table == "note" for table, _, _ in check.comments))
+        self._run(ops)
+        with self.engine.connect() as connection:
+            marked = connection.execute(
+                sa.text(
+                    "SELECT count(*) FROM pg_policy p "
+                    "WHERE p.polrelid = 'note'::regclass "
+                    "AND starts_with(obj_description(p.oid, 'pg_policy'), :marker)"
+                ),
+                {"marker": paths.PATH_POLICY_COMMENT},
+            ).scalar_one()
+        self.assertGreater(marked, 0)
+        with (
+            self.assertRaisesRegex(paths.PathAssumptionError, "later_restriction"),
+            self.engine.begin() as connection,
+        ):
+            # note's paths (and others) leave account out; a later migration that declares
+            # nothing about them still refuses a restriction on account.
+            connection.execute(
+                sa.text(
+                    "CREATE POLICY later_restriction ON account AS RESTRICTIVE "
+                    "FOR SELECT USING (true)"
+                )
+            )
+            alembic_operations.Operations(
+                migration.MigrationContext.configure(connection)
+            ).invoke(alembic_ops.CheckAccessSetOwnersOp(()))
 
     def test_round_trip(self) -> None:
         with self.engine.begin() as connection:

@@ -21,6 +21,18 @@ def _split_table_name(
     return tablename, schemaname or None
 
 
+# The comment create_policies_no_commit marks the other policies it creates
+# with (path policies get ``paths.PATH_POLICY_COMMENT`` and their
+# assumptions), so that only its own earlier versions are dropped.
+POLICY_COMMENT = "rls_policy"
+
+
+def _created_here(comment: str | None) -> bool:
+    return comment is not None and (
+        comment == POLICY_COMMENT or comment.startswith(f"{paths.PATH_POLICY_COMMENT} ")
+    )
+
+
 def _drop_earlier_versions(
     connection: engine.Connection,
     tablename: str,
@@ -42,13 +54,20 @@ def _drop_earlier_versions(
     ]
     existing = connection.execute(
         sqlalchemy.text(
-            "SELECT polname FROM pg_policy WHERE polrelid = to_regclass(:table)"
+            "SELECT polname, obj_description(oid, 'pg_policy') FROM pg_policy "
+            "WHERE polrelid = to_regclass(:table)"
         ),
         {"table": policy_module.quote_table(tablename, schemaname)},
-    ).scalars()
+    ).all()
     quoted_table = policy_module.quote_table(tablename, schemaname).replace(":", "\\:")
-    for name in existing:
-        if name in current or not any(v.fullmatch(name) for v in versions):
+    for name, comment in existing:
+        # Only versions this function created (marked by their comment): a
+        # hand-written "tenant_internal" fits the shape of "tenant_<hash>".
+        if (
+            name in current
+            or not _created_here(comment)
+            or not any(v.fullmatch(name) for v in versions)
+        ):
             continue
         quoted = policy_module.quote_identifier(name).replace(":", "\\:")
         connection.execute(sqlalchemy.text(f"DROP POLICY {quoted} ON {quoted_table}"))
@@ -123,15 +142,18 @@ def create_policies_no_commit(
             connection.execute(
                 policy.render_policy(table_name=tablename, schemaname=schemaname)
             )
-            if (table, policy.name) in assumed:
-                comment = paths.assumptions_comment(assumed[table, policy.name])
-                literal = "'" + comment.replace("'", "''") + "'"
-                connection.execute(
-                    sqlalchemy.text(
-                        f"COMMENT ON POLICY {quoted_policy} ON {quoted_table} "
-                        f"IS {literal.replace(':', chr(92) + ':')}"
-                    )
+            comment = (
+                paths.assumptions_comment(assumed[table, policy.name])
+                if (table, policy.name) in assumed
+                else POLICY_COMMENT
+            )
+            literal = "'" + comment.replace("'", "''") + "'"
+            connection.execute(
+                sqlalchemy.text(
+                    f"COMMENT ON POLICY {quoted_policy} ON {quoted_table} "
+                    f"IS {literal.replace(':', chr(92) + ':')}"
                 )
+            )
     _drop_undeclared_path_policies(connection, Base.metadata, all_policies)
     # Once every table has its final row level security settings, including
     # views that already existed.
@@ -148,37 +170,7 @@ def create_policies_no_commit(
     # security disabled on tables that no longer declare any, so what path
     # policies relied on is checked against the database.
     paths.check_path_assumptions(connection, paths.path_assumptions(Base.metadata))
-    check_installed_path_policies(connection)
-
-
-def check_installed_path_policies(connection: engine.Connection) -> None:
-    """Check what every path policy this package created assumes (stored
-    in its comment), in any schema, declared or not: one kept (restrictive,
-    or on a table no longer in the models, or of another base) still relies
-    on its proof, and its helper stays callable."""
-    rows = connection.execute(
-        sqlalchemy.text(
-            "SELECT c.oid::regclass::text, p.polname, "
-            "obj_description(p.oid, 'pg_policy') "
-            "FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid "
-            "JOIN pg_namespace n ON n.oid = c.relnamespace "
-            "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') "
-            "AND starts_with(obj_description(p.oid, 'pg_policy'), :marker)"
-        ),
-        {"marker": paths.PATH_POLICY_COMMENT},
-    ).all()
-    for table, name, comment in rows:
-        assumptions = paths.installed_assumptions(comment)
-        if assumptions is None:
-            continue
-        try:
-            paths.check_path_assumptions(connection, assumptions)
-        except paths.PathAssumptionError as error:
-            raise paths.PathAssumptionError(
-                f"The path policy {name!r} on {table} relies on what no longer "
-                f"holds: {error} Declare it again (with the tables it reads) "
-                "or drop it."
-            ) from error
+    paths.check_installed_path_policies(connection)
 
 
 def _drop_undeclared_path_policies(
