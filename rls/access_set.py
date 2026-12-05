@@ -86,7 +86,7 @@ def check_object_owner(connection: sqlalchemy.Connection, ddl: AccessSetDDL) -> 
     in the schema could otherwise create one first, returning any keys.
     """
     check_object_owners(
-        connection, [(ddl.kind.value, ddl.qualified_name, _owner_name(ddl.create))]
+        connection, [(ddl.kind.value, ddl.qualified_name, _owner_name(ddl))]
     )
 
 
@@ -184,12 +184,14 @@ def owner_violations(
     return checks
 
 
-def _owner_name(create: abc.Sequence[str]) -> str | None:
-    """The role an ``ALTER ... OWNER TO`` statement of ``create`` names, as
-    rendered there (quoted if needed, or a keyword such as CURRENT_USER)."""
-    for statement in create:
-        if statement.startswith("ALTER ") and " OWNER TO " in statement:
-            return statement.rsplit(" OWNER TO ", 1)[1]
+def _owner_name(ddl: AccessSetDDL) -> str | None:
+    """The role ``ddl``'s ``ALTER ... OWNER TO`` statement names, as rendered
+    there (quoted if needed, or a keyword such as CURRENT_USER): what follows
+    the known prefix, whatever the (quoted) role name contains."""
+    prefix = f"ALTER {ddl.comment_target} OWNER TO "
+    for statement in ddl.create:
+        if statement.startswith(prefix):
+            return statement[len(prefix) :]
     return None
 
 

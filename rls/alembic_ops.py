@@ -410,13 +410,19 @@ def _raise_if(
         )
     )
     text = "'" + message.replace("'", "''").replace("%", "%%") + "'"
-    return (
-        "DO $rls_check$ BEGIN "
+    body = (
+        "BEGIN "
         + (f"{before}; " if before else "")
         + f"IF ({sql}) THEN RAISE EXCEPTION {text}; END IF; "
         + (f"{after}; " if after else "")
-        + "END $rls_check$"
+        + "END"
     )
+    # A dollar-quote tag the body does not contain (a policy expression
+    # could contain any given one).
+    tag = "rls_check"
+    while f"${tag}$" in body:
+        tag += "_"
+    return f"DO ${tag}$ {body} ${tag}$"
 
 
 def _qualified_name(tablename: str, schemaname: str | None) -> str:
@@ -1190,7 +1196,7 @@ def _owner_check_op(
                 if ddl.kind is access_set.AccessSetKind.view
             ],
             [
-                (ddl.kind.value, ddl.qualified_name, access_set._owner_name(ddl.create))
+                (ddl.kind.value, ddl.qualified_name, access_set._owner_name(ddl))
                 for ddl in ddls
             ],
             [list(t) for t in tables],

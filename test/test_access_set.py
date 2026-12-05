@@ -98,6 +98,25 @@ class RenderTests(unittest.TestCase):
             access_set.Strategy.view,
         )
 
+    def test_owner_names_are_read_whatever_they_contain(self) -> None:
+        for owner, rendered in (
+            ("weird OWNER TO x", '"weird OWNER TO x"'),
+            ("CURRENT_USER", "CURRENT_USER"),
+            ("plain", "plain"),
+        ):
+            used = _access_set(access_set.Strategy.view, owner=owner)
+            ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+            self.assertEqual(access_set._owner_name(ddl), rendered)
+
+    def test_offline_checks_quote_with_a_tag_their_body_lacks(self) -> None:
+        statement = alembic_ops._raise_if(
+            "SELECT false", {}, "never", before="SELECT '$rls_check$'"
+        )
+        tag = statement.split(" ", 2)[1]
+        self.assertEqual(tag, "$rls_check_$")
+        self.assertTrue(statement.endswith(tag))
+        self.assertEqual(statement.count(tag), 2)
+
     def test_inline_is_a_correlated_exists(self) -> None:
         expr = _policy(_access_set(access_set.Strategy.inline)).expr
         self.assertIn(
