@@ -49,6 +49,22 @@ RELATIONSHIP_MAPPERS_KEY = "rls_relationship_mappers"
 # resolved.  Policies declared on it later are not installed (resolving only
 # happens once), so path proofs must not rely on them.
 RESOLVED_DECLARATIONS_KEY = "rls_resolved_declarations"
+# ``MetaData.info`` key: ``declaration_fingerprint`` of each of them then.
+RESOLVED_FINGERPRINTS_KEY = "rls_resolved_fingerprints"
+
+
+def declaration_fingerprint(p: typing.Any) -> str:
+    """What a declared policy means, as text: its fields, and its context
+    value as rendered in SQL (a SQLAlchemy type can be changed in place,
+    e.g. ``DateTime.timezone``)."""
+    arg = getattr(p, "condition_arg", None)
+    rendered = (
+        None
+        if arg is None
+        else str(_wrap_rls_value_setting(arg.comparator_name, arg.type))
+    )
+    fields = p.model_dump(exclude={"condition_arg"}) if hasattr(p, "model_dump") else p
+    return repr((type(p).__name__, fields, rendered))
 
 
 class Command(str, enum.Enum):
@@ -365,6 +381,15 @@ def render_role(role: str) -> str:
     if role.upper() in _ROLE_KEYWORDS:
         return role.upper()
     return quote_identifier(role)
+
+
+def _is_hashed_name(p: Policy) -> bool:
+    """Whether ``p``'s name ends with the hash of its definition (as
+    ``from_sqla`` names policies), rather than being given as is."""
+    base, sep, _ = p.name.rpartition("_")
+    return bool(sep) and p.name == _hashed_policy_name(
+        base, p.policy_type, p.cmd, p.expr, p.check_expr, p.roles
+    )
 
 
 def _hashed_policy_name(
@@ -1330,8 +1355,12 @@ def resolved_policies(
         generated_by.update(new_generated)
         functions_by.update(new_functions)
         snapshots = metadata.info.setdefault(RESOLVED_DECLARATIONS_KEY, {})
+        fingerprints = metadata.info.setdefault(RESOLVED_FINGERPRINTS_KEY, {})
         for table_name in pending:
             snapshots[table_name] = tuple(policies[table_name])
+            fingerprints[table_name] = tuple(
+                declaration_fingerprint(p) for p in policies[table_name]
+            )
         policies.update(resolved)
         pending.clear()
     return policies

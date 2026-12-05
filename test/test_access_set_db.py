@@ -1033,6 +1033,46 @@ class PolicyShapeTests(unittest.TestCase):
                 tables = ", ".join(base.metadata.tables)
                 connection.execute(sa.text(f"DROP TABLE {tables} CASCADE"))
 
+    def test_policies_named_as_is_have_no_earlier_versions(self) -> None:
+        """A policy given the name "tenant_access" must not make a policy
+        named "tenant_12345678" look like an earlier version of it."""
+        declared = policy.Policy.from_sqla(
+            expr=sa.true, condition_args=[], cmd=policy.Command.select
+        ).model_copy(update={"name": "tenant_access"})
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+        register.table_policies(
+            sa.Table("named_as_is", Base.metadata, sa.Column("id", sa.Integer)),
+            [declared],
+        )
+        try:
+            with self.engine.begin() as connection:
+                Base.metadata.create_all(connection)
+                connection.execute(
+                    sa.text(
+                        "CREATE POLICY tenant_12345678 ON named_as_is AS "
+                        "RESTRICTIVE FOR SELECT USING (id > 0)"
+                    )
+                )
+                create_policies.create_policies_no_commit(Base, connection)
+                names = (
+                    connection.execute(
+                        sa.text(
+                            "SELECT polname FROM pg_policy WHERE "
+                            "polrelid = 'named_as_is'::regclass ORDER BY 1"
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            self.assertEqual(names, ["tenant_12345678", "tenant_access"])
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(sa.text("DROP TABLE named_as_is"))
+
     def test_helpers_in_schemas_no_longer_declared_are_dropped(self) -> None:
         """A retired helper may live in a schema nothing declares any more."""
         used = access_set.AccessSet.from_sqla(
@@ -1181,7 +1221,7 @@ class PolicyShapeTests(unittest.TestCase):
                     "off_parent",
                     "proof",
                     (
-                        f"CREATE POLICY {paths.PROOF_CHECK_NAME} ON off_parent AS "
+                        f"CREATE POLICY {paths.proof_check_name('proof')} ON off_parent AS "
                         "PERMISSIVE FOR SELECT TO PUBLIC USING (true)"
                     ),
                 )

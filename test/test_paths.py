@@ -1,5 +1,6 @@
 """Unit tests of policies declared with Policy.from_path (no database)."""
 
+import datetime
 import typing
 import unittest
 import warnings
@@ -769,6 +770,48 @@ class StrategyTests(unittest.TestCase):
             _strategies(typing.cast(policy.Policy, note)),
             [access_set.Strategy.function],
         )
+
+    def test_context_values_changed_in_place_prove_nothing(self) -> None:
+        """A SQLAlchemy type can be changed in place after the policies it
+        casts to were resolved; those still use the old cast."""
+        when = policy.ConditionArg(comparator_name="when", type=sa.DateTime())
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class Account(Base):
+            __tablename__ = "account"
+            id: orm.Mapped[datetime.datetime] = orm.mapped_column(primary_key=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_primary_key(when, name="own")
+            ]
+
+        policy.resolved_policies(Base.metadata)
+        typing.cast(sa.DateTime, when.type).timezone = True
+
+        class Note(Base):
+            __tablename__ = "note"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            account_id: orm.Mapped[datetime.datetime] = orm.mapped_column(
+                sa.ForeignKey("account.id")
+            )
+            account: orm.Mapped[Account] = orm.relationship(viewonly=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path("account", condition_arg=when)
+            ]
+
+        (p,) = policy.resolved_policies(Base.metadata)["note"]
+        self.assertEqual(
+            _strategies(typing.cast(policy.Policy, p)), [access_set.Strategy.function]
+        )
+
+    def test_proof_check_names_never_collide(self) -> None:
+        for name in ("own_a960kqm1", "rls_path_proof_check"):
+            self.assertNotEqual(paths.proof_check_name(name), name)
+        check = paths.proof_check_name("own")
+        self.assertNotEqual(paths.proof_check_name(check), check)
 
     def test_tables_mapped_by_several_classes_are_unprovable(self) -> None:
         """Their relationships could differ from the ones their policies were

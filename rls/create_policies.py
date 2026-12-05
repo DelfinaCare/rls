@@ -32,10 +32,13 @@ def _drop_earlier_versions(
         f"{{{policy_module._POLICY_HASH_LENGTH}}}"
     )
     current = {p.name for p in policies}
+    # Only names that end with the hash of their own definition have
+    # versions: a name given as is ("tenant_access") would make an unrelated
+    # policy ("tenant_12345678") look like an earlier version of it.
     versions = [
         re.compile(re.escape(p.name.rsplit("_", 1)[0]) + "_" + hash_pattern)
         for p in policies
-        if not isinstance(p, policy_module.ExternalPolicy)
+        if isinstance(p, policy_module.Policy) and policy_module._is_hashed_name(p)
     ]
     existing = connection.execute(
         sqlalchemy.text(

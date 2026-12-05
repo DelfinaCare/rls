@@ -28,6 +28,7 @@ creating a view whose owner does not raises ``rls.access_set.AccessSetOwnerError
 """
 
 import dataclasses
+import hashlib
 import itertools
 import re
 import typing
@@ -81,11 +82,16 @@ _RELIED_TABLE_STATE = (
 )
 
 
-# The name the expected version of a proving policy is created under, to be
-# compared with the installed one as Postgres stores both.
-PROOF_CHECK_NAME = "rls_path_proof_check"
+def proof_check_name(policy_name: str) -> str:
+    """The name the expected version of the proving policy ``policy_name``
+    is created under, to be compared with the installed one as Postgres
+    stores both; derived from it, so it never is ``policy_name`` itself."""
+    digest = hashlib.sha256(policy_name.encode()).hexdigest()[:16]
+    name = f"rls_proof_check_{digest}"
+    return name if name != policy_name else f"{name}_"
 
-# Whether the installed policy :name is the one created as PROOF_CHECK_NAME:
+
+# Whether the installed policy :name is the one created as :check
 # the same type, command, roles and (deparsed) expression.
 _PROVING_POLICY = (
     "SELECT EXISTS (SELECT 1 FROM pg_policy a JOIN pg_policy b "
@@ -119,7 +125,7 @@ class PathAssumptions:
     column, quoted referenced table, referenced column) for the foreign keys
     tables were left out by; the database must have them, validated and not
     deferrable.  ``policies``: (quoted table, policy name, statement creating
-    it as ``PROOF_CHECK_NAME``) for the permissive policies that prove the
+    it as ``proof_check_name(policy name)``) for the permissive policies that prove the
     session sees the rows of those tables; the database must have them as
     declared (type, command, roles and expression, compared as Postgres
     stores them).
@@ -186,8 +192,8 @@ def path_assumptions(metadata: sqlalchemy.MetaData) -> PathAssumptions:
 
 
 def _expected_sql(table: sqlalchemy.Table, installed: policy.Policy) -> str:
-    """The statement creating ``installed`` as ``PROOF_CHECK_NAME``."""
-    renamed = installed.model_copy(update={"name": PROOF_CHECK_NAME})
+    """The statement creating ``installed`` as ``proof_check_name``."""
+    renamed = installed.model_copy(update={"name": proof_check_name(installed.name)})
     clause = renamed.render_policy(table_name=table.name, schemaname=table.schema)
     return clause.text.replace("\\:", ":")
 
@@ -246,7 +252,11 @@ def check_path_assumptions(
             connection.exec_driver_sql(expected)
             same = connection.execute(
                 sqlalchemy.text(_PROVING_POLICY),
-                {"table": name, "name": policy_name, "check": PROOF_CHECK_NAME},
+                {
+                    "table": name,
+                    "name": policy_name,
+                    "check": proof_check_name(policy_name),
+                },
             ).scalar_one()
         finally:
             savepoint.rollback()
@@ -310,14 +320,18 @@ def assumption_violations(
         checks.append(
             (
                 f"SELECT NOT ({_PROVING_POLICY})",
-                {"table": name, "name": policy_name, "check": PROOF_CHECK_NAME},
+                {
+                    "table": name,
+                    "name": policy_name,
+                    "check": proof_check_name(policy_name),
+                },
                 (
                     f"Path policies rely on the policy {policy_name} of {name}, "
                     "which the database does not have as declared."
                 ),
                 # Created before the check, dropped after it.
                 expected,
-                f"DROP POLICY {PROOF_CHECK_NAME} ON {name}",
+                f"DROP POLICY {proof_check_name(policy_name)} ON {name}",
             )
         )
     for name, declared in assumptions.tables:
@@ -479,9 +493,12 @@ def _declared(
     if len(current) > len(declared):
         return None
     snapshot = info.get(policy.RESOLVED_DECLARATIONS_KEY, {}).get(table.fullname)
+    fingerprints = info.get(policy.RESOLVED_FINGERPRINTS_KEY, {}).get(table.fullname)
     if snapshot is not None and (
         len(snapshot) != len(declared)
         or any(a is not b for a, b in zip(snapshot, declared, strict=True))
+        # The same objects, changed in place.
+        or fingerprints != tuple(policy.declaration_fingerprint(p) for p in declared)
     ):
         # Changed since the table's policies were resolved: what is
         # installed is the snapshot, not these.
