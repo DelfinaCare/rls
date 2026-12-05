@@ -49,6 +49,9 @@ DECLARED_POLICIES_KEY = "rls_declared_policies"
 # level security must not hide rows beyond what the models declare, and the
 # foreign keys it left tables out by (see ``path_assumptions``).
 ASSUMPTIONS_KEY = "rls_path_assumptions"
+# ``MetaData.info`` key: the mapper whose class declared each table's
+# policies (None if several did), whose relationships those policies follow.
+DECLARING_MAPPERS_KEY = "rls_declaring_mappers"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -78,6 +81,13 @@ _RELIED_TABLE_STATE = (
 )
 
 
+_PROVING_POLICY = (
+    "SELECT EXISTS (SELECT 1 FROM pg_policy p "
+    "WHERE p.polrelid = to_regclass(:table) AND p.polname = :name "
+    "AND p.polpermissive AND p.polcmd IN ('r', '*'))"
+)
+
+
 _RELIED_KEY = (
     "SELECT EXISTS (SELECT 1 FROM pg_constraint k "
     "JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = k.conkey[1] "
@@ -99,11 +109,15 @@ class PathAssumptions:
     level security on those without policies.  ``keys``: (quoted table,
     column, quoted referenced table, referenced column) for the foreign keys
     tables were left out by; the database must have them, validated and not
-    deferrable.
+    deferrable.  ``policies``: (quoted table, policy name) for the permissive
+    policies that prove the session sees the rows of those tables; the
+    database must have them (their names cover their definitions), for
+    ``SELECT`` or ``ALL``.
     """
 
     tables: tuple[tuple[str, bool], ...] = ()
     keys: tuple[tuple[str, str, str, str], ...] = ()
+    policies: tuple[tuple[str, str], ...] = ()
 
 
 def path_assumptions(metadata: sqlalchemy.MetaData) -> PathAssumptions:
@@ -111,12 +125,23 @@ def path_assumptions(metadata: sqlalchemy.MetaData) -> PathAssumptions:
     ``metadata`` (resolving them first)."""
     resolved = policy.resolved_policies(metadata)
     declarations = metadata.info.get(DECLARED_POLICIES_KEY, {})
+    snapshots = metadata.info.get(policy.RESOLVED_DECLARATIONS_KEY, {})
     tables: set[str] = set()
     keys: set[tuple[str, str, str, str]] = set()
+    proving: set[tuple[str, str]] = set()
     for (owner, _), assumed in metadata.info.get(ASSUMPTIONS_KEY, {}).items():
-        # Only the policies still declared: resolving again replaces them.
-        if any(p is assumed.policy for p in declarations.get(owner, ())):
-            assumed.policy._recheck(assumed)
+        # Only the policies installed: those the table was last resolved
+        # with (resolving again replaces them), whatever was declared since.
+        installed = snapshots.get(owner, declarations.get(owner, ()))
+        if any(p is assumed.policy for p in installed):
+            for table, proof in assumed.policy._recheck(assumed):
+                name = _installed_name(metadata, resolved, table, proof)
+                if name is None:
+                    raise PathAssumptionError(
+                        f"The policy proving that sessions see the rows of "
+                        f"{table!r} a path relies on is not installed."
+                    )
+                proving.add((table, name))
             tables |= assumed.tables
             keys |= assumed.keys
 
@@ -140,7 +165,32 @@ def path_assumptions(metadata: sqlalchemy.MetaData) -> PathAssumptions:
                 and (target := quoted(referenced)) is not None
             )
         ),
+        policies=tuple(
+            sorted(
+                (name, policy_name)
+                for fullname, policy_name in proving
+                if (name := quoted(fullname)) is not None
+            )
+        ),
     )
+
+
+def _installed_name(
+    metadata: sqlalchemy.MetaData,
+    resolved: dict[str, list[typing.Any]],
+    table: str,
+    declared: typing.Any,
+) -> str | None:
+    """The name of the policy installed for ``declared``, a policy declared
+    on ``table`` (resolving makes one policy of each declared one)."""
+    snapshot = metadata.info.get(policy.RESOLVED_DECLARATIONS_KEY, {}).get(table)
+    if snapshot is None:
+        # Not resolved: the declarations are what is installed.
+        return declared.name if isinstance(declared, policy.Policy) else None
+    for index, p in enumerate(snapshot):
+        if p is declared:
+            return resolved[table][index].name
+    return None
 
 
 def check_path_assumptions(
@@ -169,6 +219,16 @@ def check_path_assumptions(
                 f"references it, but the database has no validated, "
                 "non-deferrable foreign key on that column, so a row could "
                 "reference a missing one. Add or VALIDATE the constraint."
+            )
+    for name, policy_name in assumptions.policies:
+        if not connection.execute(
+            sqlalchemy.text(_PROVING_POLICY), {"table": name, "name": policy_name}
+        ).scalar_one():
+            raise PathAssumptionError(
+                f"Path policies rely on the policy {policy_name!r} of {name} "
+                "to show the session the rows they leave out or read through "
+                "a view, but the database does not have it (e.g. a migration "
+                "excluded the table). Create the table's policies."
             )
     for name, declared in assumptions.tables:
         row = connection.execute(
@@ -214,6 +274,17 @@ def assumption_violations(
                     f"Path policies leave {target} out because {source}.{column} "
                     "references it, but the database has no validated, "
                     "non-deferrable foreign key on that column."
+                ),
+            )
+        )
+    for name, policy_name in assumptions.policies:
+        checks.append(
+            (
+                f"SELECT NOT ({_PROVING_POLICY})",
+                {"table": name, "name": policy_name},
+                (
+                    f"Path policies rely on the policy {policy_name} of {name}, "
+                    "which the database does not have."
                 ),
             )
         )
@@ -335,6 +406,16 @@ def _is_unique(column: sqlalchemy.Column) -> bool:
     )
 
 
+def _own_mapper(table: sqlalchemy.Table) -> orm.Mapper | None:
+    """The mapper whose relationships ``table``'s path policies follow: the
+    one whose class declared them; None if several classes declared policies
+    for the table (in any registry), or its registry maps it more than once."""
+    declaring = table.metadata.info.get(DECLARING_MAPPERS_KEY, {}).get(table.fullname)
+    if declaring is None or _mappers(declaring).get(table) is None:
+        return None
+    return declaring
+
+
 def _mappers(mapper: orm.Mapper) -> dict[typing.Any, orm.Mapper | None]:
     """The mappers of ``mapper``'s registry, by table; None for a table
     several classes map, whose relationships (read to prove a policy of the
@@ -385,7 +466,7 @@ def _compares_only(mapper: orm.Mapper, table: sqlalchemy.Table) -> bool:
     declared = _declared(table)
     if declared is None:
         return False
-    own = _mappers(mapper).get(table)
+    own = _own_mapper(table)
     for p in declared:
         if isinstance(p, policy.ExternalPolicy):
             # Managed elsewhere: it could read anything.
@@ -755,7 +836,7 @@ class PathPolicy(policy.RelationshipPolicy):
             self, frozenset(tables), frozenset(keys), mapper, frozenset(skipped), view
         )
 
-    def _recheck(self, assumed: _Assumptions) -> None:
+    def _recheck(self, assumed: _Assumptions) -> list[tuple[str, typing.Any]]:
         """Raise ``PathAssumptionError`` if, under the current declarations,
         a table this policy left out, or a view it chose, is no longer
         proven exact.  Declarations can change after the policies were
@@ -764,13 +845,16 @@ class PathPolicy(policy.RelationshipPolicy):
         mapped later), and resolving only happens once."""
         mapper = assumed.mapper
         raw = self._raw_chain(mapper)
-        reasons = [
-            reason
-            for index in sorted(assumed.skipped)
-            if (reason := self._hidden(mapper, raw, index)) is not None
-        ]
-        if assumed.view and (reason := self._unprovable(mapper, raw)) is not None:
-            reasons.append(reason)
+        # A view reads every table of the path without its policies.
+        indexes = range(len(raw.steps)) if assumed.view else sorted(assumed.skipped)
+        reasons = []
+        proofs = []
+        for index in indexes:
+            reason, proof = self._proof(mapper, raw, index)
+            if reason is not None:
+                reasons.append(reason)
+            elif proof is not None:
+                proofs.append((raw.steps[index].table.fullname, proof))
         if reasons:
             raise PathAssumptionError(
                 f"The path policy {list(self.path)} on "
@@ -780,6 +864,7 @@ class PathPolicy(policy.RelationshipPolicy):
                 "policy before the policies are first resolved (with the "
                 "mappers)."
             )
+        return proofs
 
     def _auto_strategy(
         self, mapper: orm.Mapper, raw: _Chain, chain: _Chain
@@ -825,9 +910,17 @@ class PathPolicy(policy.RelationshipPolicy):
 
     def _hidden(self, mapper: orm.Mapper, raw: _Chain, index: int) -> str | None:
         """Why the session might not see a row of ``raw.steps[index]``'s
+        table on the path; None if it sees every such row (see ``_proof``)."""
+        return self._proof(mapper, raw, index)[0]
+
+    def _proof(
+        self, mapper: orm.Mapper, raw: _Chain, index: int
+    ) -> tuple[str | None, typing.Any]:
+        """Why the session might not see a row of ``raw.steps[index]``'s
         table on the path (one the rest of the path leads from to the
         context value, every row of which the session sees); None if it
-        sees every such row.
+        sees every such row, with the declared policy that proves it (None
+        for a table without policies).
 
         It does if the table has no policies, or if it has no restrictive
         policy that could hide the row and a permissive one (applying to every
@@ -841,31 +934,31 @@ class PathPolicy(policy.RelationshipPolicy):
         arg = typing.cast(policy.ConditionArg, self.condition_arg)
         if step.table.metadata is not metadata:
             # Its policies are declared on another base, out of sight.
-            return f"{name!r} belongs to another metadata"
+            return f"{name!r} belongs to another metadata", None
         table_policies = _declared(step.table)
         if table_policies is None:
             return (
                 f"{name!r} has policies generated for a relationship "
                 "(link_policies=True), or declared after its policies were "
                 "resolved"
-            )
+            ), None
         if not table_policies:
             # No row level security: Alembic disables it on tables without
             # policies; path_assumptions records the assumption for checking.
-            return None
+            return None, None
         applies = (policy.Command.select, policy.Command.all)
         if any(isinstance(p, policy.ExternalPolicy) for p in table_policies):
             return (
                 f"{name!r} has policies managed elsewhere (ExternalPolicy), which "
                 "could be restrictive"
-            )
+            ), None
         if any(
             getattr(p, "policy_type", None) is policy.PolicyType.restrictive
             and getattr(p, "cmd", None) in applies
             for p in table_policies
         ):
-            return f"{name!r} has restrictive policies"
-        own = _mappers(mapper).get(step.table)
+            return f"{name!r} has restrictive policies", None
+        own = _own_mapper(step.table)
         suffix = _Chain(step.out_col, raw.steps[index + 1 :])
         for other in table_policies:
             if (
@@ -876,7 +969,7 @@ class PathPolicy(policy.RelationshipPolicy):
                 and self._covers(other.roles)
             ):
                 # Every row, e.g. a reference table everyone reads.
-                return None
+                return None, other
             if (
                 not isinstance(other, PathPolicy)
                 or other.cmd not in applies
@@ -896,11 +989,11 @@ class PathPolicy(policy.RelationshipPolicy):
             # what the inline subquery over them would (leaving tables out
             # only drops conditions, and its views are proven the same way).
             if other_raw.same_as(suffix):
-                return None
+                return None, other
         return (
             f"{name!r} has no Policy.from_path policy granting the same rest of "
             "the path"
-        )
+        ), None
 
 
 def _same_context_value(a: policy.ConditionArg, b: policy.ConditionArg) -> bool:

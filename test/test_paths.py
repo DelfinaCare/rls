@@ -630,6 +630,95 @@ class StrategyTests(unittest.TestCase):
             _strategies(typing.cast(policy.Policy, p)), [access_set.Strategy.function]
         )
 
+    def test_installed_policies_keep_their_assumptions(self) -> None:
+        """Clearing a table's declarations after resolving does not uninstall
+        its policies, so what they assumed is still checked."""
+        account_arg = policy.ConditionArg(comparator_name="account_id", type=sa.Integer)
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class Account(Base):
+            __tablename__ = "account"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+
+        class Note(Base):
+            __tablename__ = "note"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            account_id: orm.Mapped[int] = orm.mapped_column(sa.ForeignKey("account.id"))
+            account: orm.Mapped[Account] = orm.relationship(viewonly=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path("account", condition_arg=account_arg)
+            ]
+
+        # account has no policies: note's path leaves it out.
+        self.assertEqual(
+            paths.path_assumptions(Base.metadata).tables, (("account", False),)
+        )
+        typing.cast(list[typing.Any], Note.__rls_policies__).clear()
+        register.table_policies(
+            typing.cast(sa.Table, Account.__table__),
+            [
+                policy.Policy.from_sqla(
+                    expr=lambda: sa.false(),
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                    policy_type=policy.PolicyType.restrictive,
+                    name="none",
+                )
+            ],
+        )
+        with self.assertRaisesRegex(paths.PathAssumptionError, "'account'"):
+            paths.path_assumptions(Base.metadata)
+
+    def test_tables_declared_by_several_registries_are_unprovable(self) -> None:
+        """Two bases sharing a MetaData: a table whose policies both declare
+        could be proven through the relationships of the wrong one."""
+        account_arg = policy.ConditionArg(comparator_name="account_id", type=sa.Integer)
+        metadata = sa.MetaData()
+
+        class First(orm.DeclarativeBase):
+            pass
+
+        class Second(orm.DeclarativeBase):
+            pass
+
+        First.metadata = Second.metadata = metadata
+        First.registry.metadata = Second.registry.metadata = metadata
+        register.base_wrapper(First)
+        register.base_wrapper(Second)
+
+        class Account(First):
+            __tablename__ = "account"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_primary_key(account_arg, name="own")
+            ]
+
+        class OtherAccount(Second):
+            __table__ = Account.__table__
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_primary_key(account_arg, name="own")
+            ]
+
+        class Note(First):
+            __tablename__ = "note"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            account_id: orm.Mapped[int] = orm.mapped_column(sa.ForeignKey("account.id"))
+            account: orm.Mapped[Account] = orm.relationship(viewonly=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path("account", condition_arg=account_arg)
+            ]
+
+        self.assertIsNotNone(OtherAccount)
+        note = policy.resolved_policies(metadata)["note"][0]
+        self.assertEqual(
+            _strategies(typing.cast(policy.Policy, note)),
+            [access_set.Strategy.function],
+        )
+
     def test_tables_mapped_by_several_classes_are_unprovable(self) -> None:
         """Their relationships could differ from the ones their policies were
         declared with, so they are not left out (nor read by a view)."""

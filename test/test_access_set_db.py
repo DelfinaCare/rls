@@ -442,8 +442,8 @@ class GrantTests(unittest.TestCase):
 
     def test_columns_of_no_known_table_need_table_wide_select(self) -> None:
         """sqlalchemy.column("practice_id") could come from any table the view
-        reads, and so could literal SQL, so a column grant on the others is
-        not enough."""
+        reads, so a column grant on the others is not enough; literal SQL
+        could read any table at all, so views refuse it."""
         table = scenario.T_PROVIDER_PRACTICE
         queries: dict[str, typing.Callable[[typing.Any], sa.Select]] = {
             "unbound": lambda provider: (
@@ -461,6 +461,19 @@ class GrantTests(unittest.TestCase):
             ),
         }
         for name, query in queries.items():
+            if name != "unbound":
+                # Literal SQL could read any table: views refuse it.
+                with self.assertRaisesRegex(ValueError, "literal SQL"):
+                    access_set.AccessSet.from_sqla(
+                        name,
+                        query,
+                        [scenario.PROVIDER_ID],
+                        access_set.Strategy.view,
+                    )
+                access_set.AccessSet.from_sqla(
+                    name, query, [scenario.PROVIDER_ID], access_set.Strategy.function
+                )
+                continue
             with self.subTest(name):
                 used = access_set.AccessSet.from_sqla(
                     name,
@@ -1065,6 +1078,30 @@ class PolicyShapeTests(unittest.TestCase):
                     )
                 )
 
+    def test_the_policies_proving_a_path_must_be_installed(self) -> None:
+        """doc's staff view relies on team_staff's own policy to show the
+        session every team_staff row it reads; without it in the database
+        (a migration that excluded the table), the check refuses."""
+        base = test_paths._models()
+        assumptions = paths.path_assumptions(base.metadata)
+        proving = dict(assumptions.policies)
+        self.assertTrue(proving["team_staff"].startswith("own_"))
+        try:
+            with self.engine.begin() as connection:
+                base.metadata.create_all(connection)
+                create_policies.create_policies_no_commit(base, connection)
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text(f'DROP POLICY "{proving["team_staff"]}" ON team_staff')
+                )
+                with self.assertRaisesRegex(paths.PathAssumptionError, "team_staff"):
+                    paths.check_path_assumptions(connection, assumptions)
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text(f"DROP TABLE {', '.join(base.metadata.tables)} CASCADE")
+                )
+
     def test_offline_migrations_check_in_the_script(self) -> None:
         """alembic upgrade --sql cannot check the database: the script does,
         raising if what path policies rely on does not hold."""
@@ -1080,9 +1117,10 @@ class PolicyShapeTests(unittest.TestCase):
             [],
             tables=[("off_parent", False)],
             keys=[("off_child", "parent_id", "off_parent", "id")],
+            policies=[("off_parent", "proof")],
         )
         statements = [s for s in buffer.getvalue().split(";\n") if s.strip()]
-        self.assertEqual(len(statements), 3)
+        self.assertEqual(len(statements), 4)
         with self.engine.begin() as connection:
             connection.execute(sa.text("CREATE TABLE off_parent (id int PRIMARY KEY)"))
             connection.execute(
@@ -1090,6 +1128,9 @@ class PolicyShapeTests(unittest.TestCase):
                     "CREATE TABLE off_child (id int PRIMARY KEY, parent_id int "
                     "CONSTRAINT off_fk REFERENCES off_parent (id))"
                 )
+            )
+            connection.execute(
+                sa.text("CREATE POLICY proof ON off_parent FOR SELECT USING (true)")
             )
         try:
 
@@ -1117,6 +1158,11 @@ class PolicyShapeTests(unittest.TestCase):
                     ),
                     "DROP POLICY hide ON off_parent",
                     "restrictive policies",
+                ),
+                (
+                    "DROP POLICY proof ON off_parent",
+                    "CREATE POLICY proof ON off_parent FOR SELECT USING (true)",
+                    "does not have",
                 ),
             ):
                 with self.subTest(change):

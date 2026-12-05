@@ -191,6 +191,13 @@ def base_wrapper_hook(mapper: orm.Mapper, class_: orm.DeclarativeMeta) -> None:
     class_.metadata.info.setdefault(paths.DECLARED_POLICIES_KEY, {})[table_name] = (
         rls_policies
     )
+    # Their paths follow this mapper's relationships; if another class (of
+    # any registry on this metadata) also declares the table's policies,
+    # neither can be relied on to prove a path.
+    declaring = class_.metadata.info.setdefault(paths.DECLARING_MAPPERS_KEY, {})
+    declaring[table_name] = (
+        mapper if declaring.get(table_name, mapper) is mapper else None
+    )
     # Policies derived from relationships can only be built once the mappers
     # are configured; policy.resolved_policies does that when they are used.
     pending = class_.metadata.info.setdefault(policy.RELATIONSHIP_MAPPERS_KEY, {})

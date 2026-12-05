@@ -470,6 +470,13 @@ class AccessSet:
         # substitute others.  (A SECURITY DEFINER function cannot check: in
         # it, the current role is its owner; only grant_to limits callers.)
         conditions: list[typing.Any] = [value.is_not(None) for value in values]
+        if strategy is Strategy.view and _opaque(select):
+            raise ValueError(
+                f"The query of access set {name!r} contains literal SQL "
+                "(literal_column or text), which could read tables the view "
+                "cannot check the privileges of; its owner's privileges would "
+                "apply. Use columns of tables, or Strategy.function or inline."
+            )
         if strategy is Strategy.view:
             # In a scalar subquery, evaluated once per statement.
             conditions.append(
@@ -696,6 +703,21 @@ class _RegClass(sqlalchemy.types.UserDefinedType):
 
 
 _REGCLASS = _RegClass()
+
+
+def _opaque(query: selectable.Select) -> bool:
+    """Whether ``query`` contains literal SQL other than a context value or
+    a number: it could read any table."""
+    return any(
+        isinstance(element, elements.TextClause)
+        or (
+            isinstance(element, sqlalchemy.ColumnClause)
+            and element.is_literal
+            and not getattr(element, "_rls_setting", False)
+            and not element.name.isdigit()
+        )
+        for element in visitors.iterate(query)
+    )
 
 
 def _privileges(query: selectable.Select) -> list[elements.ColumnElement]:

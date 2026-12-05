@@ -55,6 +55,40 @@ SETTING = (
 
 
 class RenderTests(unittest.TestCase):
+    def test_views_refuse_literal_sql(self) -> None:
+        """Literal SQL could read tables the view cannot check the privileges
+        of (its owner's would apply); context values and numbers are fine."""
+        queries: dict[str, typing.Callable[[typing.Any], sa.Select]] = {
+            "subquery": lambda provider: sa.select(
+                sa.literal_column("(SELECT id FROM public.secret LIMIT 1)", sa.Integer)
+            ).where(staff.c.provider_id == provider),
+            "from": lambda provider: (
+                sa.select(sa.column("id", sa.Integer))
+                .select_from(sa.text("secret"))
+                .where(sa.column("provider_id") == provider)
+            ),
+        }
+        for name, query in queries.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(ValueError, "literal SQL"):
+                    access_set.AccessSet.from_sqla(
+                        name, query, [PROVIDER_ID], access_set.Strategy.view
+                    )
+                # A function reads the tables as the caller.
+                access_set.AccessSet.from_sqla(
+                    name, query, [PROVIDER_ID], access_set.Strategy.function
+                )
+        access_set.AccessSet.from_sqla(
+            "numbers",
+            lambda provider: (
+                sa.select(members.c.account_id)
+                .where(members.c.team_id == provider)
+                .limit(sa.literal_column("1"))
+            ),
+            [PROVIDER_ID],
+            access_set.Strategy.view,
+        )
+
     def test_inline_is_a_correlated_exists(self) -> None:
         expr = _policy(_access_set(access_set.Strategy.inline)).expr
         self.assertIn(

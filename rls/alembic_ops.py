@@ -315,7 +315,7 @@ class CheckAccessSetOwnersOp(alembic_operations.MigrateOperation):
       objects, which must be owned by their owner, or by an administrator or
       the migrating role (see ``access_set.check_object_owner``): their names
       are predictable, so another role could have created one first;
-    - ``tables`` and ``keys``: see ``paths.PathAssumptions``.
+    - ``tables``, ``keys`` and ``policies``: see ``paths.PathAssumptions``.
 
     Autogenerate puts it at the end of a migration that changes policies,
     row level security, access sets or foreign keys, so that it checks the
@@ -328,11 +328,13 @@ class CheckAccessSetOwnersOp(alembic_operations.MigrateOperation):
         objects: typing.Sequence[typing.Sequence[str | None]] = (),
         tables: typing.Sequence[typing.Sequence[typing.Any]] = (),
         keys: typing.Sequence[typing.Sequence[str]] = (),
+        policies: typing.Sequence[typing.Sequence[str]] = (),
     ) -> None:
         self.views = tuple(views)
         self.objects = tuple(tuple(o) for o in objects)
         self.tables = tuple(tuple(t) for t in tables)
         self.keys = tuple(tuple(k) for k in keys)
+        self.policies = tuple(tuple(p) for p in policies)
 
     @classmethod
     def check_rls_access_set_owners(
@@ -342,8 +344,11 @@ class CheckAccessSetOwnersOp(alembic_operations.MigrateOperation):
         objects: typing.Sequence[typing.Sequence[str | None]] = (),
         tables: typing.Sequence[typing.Sequence[typing.Any]] = (),
         keys: typing.Sequence[typing.Sequence[str]] = (),
+        policies: typing.Sequence[typing.Sequence[str]] = (),
     ) -> None:
-        operations.invoke(CheckAccessSetOwnersOp(views, objects, tables, keys))
+        operations.invoke(
+            CheckAccessSetOwnersOp(views, objects, tables, keys, policies)
+        )
 
     def reverse(self) -> CheckAccessSetOwnersOp:
         # What a downgrade leaves is not known; it checks nothing.
@@ -360,6 +365,7 @@ def check_rls_access_set_owners(
         keys=tuple(
             (str(k[0]), str(k[1]), str(k[2]), str(k[3])) for k in operation.keys
         ),
+        policies=tuple((str(p[0]), str(p[1])) for p in operation.policies),
     )
     if operations.migration_context.as_sql:
         # The script runs later, against a database this cannot see: it
@@ -492,6 +498,7 @@ class RLSOp(typing.Protocol):
         objects: typing.Sequence[typing.Sequence[str | None]] = (),
         tables: typing.Sequence[typing.Sequence[typing.Any]] = (),
         keys: typing.Sequence[typing.Sequence[str]] = (),
+        policies: typing.Sequence[typing.Sequence[str]] = (),
     ) -> None: ...
 
     def drop_rls_access_set(
@@ -612,6 +619,7 @@ def render_check_rls_access_set_owners(
             ("objects", op.objects),
             ("tables", op.tables),
             ("keys", op.keys),
+            ("policies", op.policies),
         )
         if items
     )
@@ -1132,6 +1140,7 @@ def _owner_check_op(
     assumptions = [paths.path_assumptions(m) for m in metadatas]
     tables = sorted({t for a in assumptions for t in a.tables})
     keys = sorted({k for a in assumptions for k in a.keys})
+    proving = sorted({p for a in assumptions for p in a.policies})
     if not (ddls or tables or keys):
         return []
     sub_ops = [
@@ -1177,6 +1186,7 @@ def _owner_check_op(
             ],
             [list(t) for t in tables],
             [list(k) for k in keys],
+            [list(p) for p in proving],
         )
     ]
 
