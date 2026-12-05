@@ -211,24 +211,22 @@ def _installed(
     if snapshot is None:
         # Not resolved: the declarations are what is installed.
         return declared if isinstance(declared, policy.Policy) else None
-    fingerprints = metadata.info.get(policy.RESOLVED_FINGERPRINTS_KEY, {}).get(
+    fingerprints = metadata.info.get(policy.INSTALLED_FINGERPRINTS_KEY, {}).get(
         table, ()
     )
     for index, p in enumerate(snapshot):
         if p is declared:
             installed = resolved[table][index]
-            if not isinstance(installed, policy.Policy):
-                return None
-            if installed is declared:
-                # Declared as a concrete policy (its name may be given as
-                # is): unchanged since it was resolved.
-                unchanged = index < len(fingerprints) and fingerprints[
-                    index
-                ] == policy.declaration_fingerprint(installed)
-                return installed if unchanged else None
-            # Resolved from a path, and named after its definition: one
-            # edited in place since no longer matches its name.
-            return installed if policy._is_hashed_name(installed) else None
+            # The policy resolving made of it, neither replaced nor edited
+            # since (its name may be given as is, or a hash of another
+            # definition).
+            if (
+                isinstance(installed, policy.Policy)
+                and index < len(fingerprints)
+                and fingerprints[index] == policy.declaration_fingerprint(installed)
+            ):
+                return installed
+            return None
     return None
 
 

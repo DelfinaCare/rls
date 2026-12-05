@@ -843,6 +843,17 @@ class StrategyTests(unittest.TestCase):
         with self.assertRaisesRegex(paths.PathAssumptionError, "team_staff"):
             paths.path_assumptions(base.metadata)
 
+    def test_resolved_policies_replaced_prove_nothing(self) -> None:
+        base = _models()
+        _resolved(base, "doc")
+        policy.resolved_policies(base.metadata)["team_staff"][0] = (
+            policy.Policy.from_sqla(
+                expr=sa.false, condition_args=[], cmd=policy.Command.select
+            )
+        )
+        with self.assertRaisesRegex(paths.PathAssumptionError, "team_staff"):
+            paths.path_assumptions(base.metadata)
+
     def test_proof_check_names_never_collide(self) -> None:
         for name in ("own_a960kqm1", "rls_path_proof_check"):
             self.assertNotEqual(paths.proof_check_name(name), name)

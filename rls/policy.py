@@ -51,6 +51,9 @@ RELATIONSHIP_MAPPERS_KEY = "rls_relationship_mappers"
 RESOLVED_DECLARATIONS_KEY = "rls_resolved_declarations"
 # ``MetaData.info`` key: ``declaration_fingerprint`` of each of them then.
 RESOLVED_FINGERPRINTS_KEY = "rls_resolved_fingerprints"
+# ``MetaData.info`` key: ``declaration_fingerprint`` of each policy resolving
+# made of them (what is installed), to detect it being replaced or edited.
+INSTALLED_FINGERPRINTS_KEY = "rls_installed_fingerprints"
 
 
 def declaration_fingerprint(p: typing.Any) -> str:
@@ -1362,6 +1365,13 @@ def resolved_policies(
             snapshots[table_name] = tuple(policies[table_name])
             fingerprints[table_name] = tuple(
                 declaration_fingerprint(p) for p in policies[table_name]
+            )
+        installed_fingerprints = metadata.info.setdefault(
+            INSTALLED_FINGERPRINTS_KEY, {}
+        )
+        for table_name, table_policies in resolved.items():
+            installed_fingerprints[table_name] = tuple(
+                declaration_fingerprint(p) for p in table_policies
             )
         policies.update(resolved)
         pending.clear()
