@@ -659,8 +659,10 @@ class Policy(pydantic.BaseModel):
         most one key per session, a view when it can be larger and the
         tables it reads are provably no more permissive than their own
         policies, and otherwise the inline subquery, with a
-        ``rls.paths.PathPolicyWarning``.  The other arguments behave as in
-        ``from_relationship``; ``name`` defaults to
+        ``rls.paths.PathPolicyWarning``.  A strategy given explicitly is used
+        without that proof: ``Strategy.view`` reads the tables of the path
+        without their policies, whatever they are.  The other arguments
+        behave as in ``from_relationship``; ``name`` defaults to
         ``<policy_type>_<path>_<comparator name>_<cmd>``.
         """
         from rls import paths
