@@ -442,7 +442,8 @@ class GrantTests(unittest.TestCase):
 
     def test_columns_of_no_known_table_need_table_wide_select(self) -> None:
         """sqlalchemy.column("practice_id") could come from any table the view
-        reads, so a column grant on the others is not enough; literal SQL
+        reads, and a whole row reads every column, so a column grant on the
+        others is not enough; literal SQL
         could read any table at all, so views refuse it."""
         table = scenario.T_PROVIDER_PRACTICE
         queries: dict[str, typing.Callable[[typing.Any], sa.Select]] = {
@@ -456,12 +457,17 @@ class GrantTests(unittest.TestCase):
                 .select_from(table)
                 .where(table.c.provider_id == provider)
             ),
+            "whole_row": lambda provider: sa.select(
+                sa.func.to_jsonb(table.table_valued())
+                .op("->>")("practice_id")
+                .cast(sa.Integer)
+            ).where(table.c.provider_id == provider),
             "text": lambda provider: sa.select(table.c.practice_id).where(
                 table.c.provider_id == provider, sa.text("true")
             ),
         }
         for name, query in queries.items():
-            if name != "unbound":
+            if name not in ("unbound", "whole_row"):
                 # Literal SQL could read any table: views refuse it.
                 with self.assertRaisesRegex(ValueError, "literal SQL"):
                     access_set.AccessSet.from_sqla(

@@ -736,7 +736,19 @@ def _privileges(query: selectable.Select) -> list[elements.ColumnElement]:
         ):
             tables.setdefault((element.schema, element.name), set())
     unbound = False
+    # Tables read as whole rows (table.table_valued()): every column.
+    whole: set[tuple[str | None, str]] = set()
     for element in visitors.iterate(query):
+        if isinstance(element, elements.TableValuedColumn):
+            source: typing.Any = element.scalar_alias
+            while isinstance(source, selectable.Alias):
+                source = source.element
+            if isinstance(source, sqlalchemy.TableClause):
+                whole.add((source.schema, source.name))
+                tables.setdefault((source.schema, source.name), set())
+            else:
+                unbound = True
+            continue
         if isinstance(element, elements.TextClause):
             # Opaque SQL could read any column of any table.
             unbound = True
@@ -773,7 +785,7 @@ def _privileges(query: selectable.Select) -> list[elements.ColumnElement]:
     for (schema, name), columns in sorted(
         tables.items(), key=lambda item: (item[0][0] or "", item[0][1])
     ):
-        if unbound:
+        if unbound or (schema, name) in whole:
             checks.append(
                 sql.func.pg_catalog.has_table_privilege(
                     regclass(schema, name), "SELECT"
