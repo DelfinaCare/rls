@@ -807,6 +807,16 @@ class StrategyTests(unittest.TestCase):
             _strategies(typing.cast(policy.Policy, p)), [access_set.Strategy.function]
         )
 
+    def test_resolved_policies_changed_in_place_prove_nothing(self) -> None:
+        base = _models()
+        self.assertEqual(
+            _strategies(_resolved(base, "doc")["staff"]), [access_set.Strategy.view]
+        )
+        (own,) = policy.resolved_policies(base.metadata)["team_staff"]
+        typing.cast(policy.Policy, own).expr = "false"
+        with self.assertRaisesRegex(paths.PathAssumptionError, "team_staff"):
+            paths.path_assumptions(base.metadata)
+
     def test_proof_check_names_never_collide(self) -> None:
         for name in ("own_a960kqm1", "rls_path_proof_check"):
             self.assertNotEqual(paths.proof_check_name(name), name)

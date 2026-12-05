@@ -155,7 +155,8 @@ def path_assumptions(metadata: sqlalchemy.MetaData) -> PathAssumptions:
                 if installed_policy is None:
                     raise PathAssumptionError(
                         f"The policy proving that sessions see the rows of "
-                        f"{table!r} a path relies on is not installed."
+                        f"{table!r} a path relies on is not installed, or was "
+                        "changed after it was resolved."
                     )
                 proving[(table, installed_policy.name)] = installed_policy
             tables |= assumed.tables
@@ -213,7 +214,13 @@ def _installed(
     for index, p in enumerate(snapshot):
         if p is declared:
             installed = resolved[table][index]
-            return installed if isinstance(installed, policy.Policy) else None
+            # Resolved policies are named after their definition: one edited
+            # in place since no longer matches its name.
+            if isinstance(installed, policy.Policy) and policy._is_hashed_name(
+                installed
+            ):
+                return installed
+            return None
     return None
 
 
