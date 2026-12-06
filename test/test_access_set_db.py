@@ -857,6 +857,76 @@ class PolicyShapeTests(unittest.TestCase):
             results[access_set.Strategy.view], results[access_set.Strategy.inline]
         )
 
+    def test_composite_keys_with_null_fields_agree(self) -> None:
+        """A key of a composite type compares as a record: (1, NULL) equals
+        (1, NULL), so the inline subquery matches it; the helpers must not
+        drop it (only a NULL key), or NOT contains() grants more."""
+
+        class Pair(sa.types.UserDefinedType):
+            cache_ok = True
+
+            def get_col_spec(self, **kw: typing.Any) -> str:
+                return "rls_pair"
+
+        keys = sa.table(
+            "pair_keys", sa.column("owner", sa.Integer), sa.column("k", Pair())
+        )
+        rows = sa.table(
+            "pair_rows", sa.column("id", sa.Integer), sa.column("k", Pair())
+        )
+        try:
+            with self.engine.begin() as connection:
+                for statement in (
+                    "CREATE TYPE rls_pair AS (a int, b int)",
+                    "CREATE TABLE pair_keys (owner int, k rls_pair)",
+                    "CREATE TABLE pair_rows (id int, k rls_pair)",
+                    "INSERT INTO pair_keys VALUES (1, ROW(1, NULL))",
+                    "INSERT INTO pair_rows VALUES (1, ROW(1, NULL)), (2, ROW(2, 2))",
+                    f"GRANT SELECT ON pair_keys, pair_rows TO {scenario.APP_ROLE}",
+                ):
+                    connection.execute(sa.text(statement))
+            visible = {}
+            for strategy in access_set.Strategy:
+                used = access_set.AccessSet.from_sqla(
+                    "pair_keys_of",
+                    lambda a: sa.select(keys.c.k).where(keys.c.owner == a),
+                    [scenario.ACCOUNT_ID],
+                    strategy,
+                )
+
+                class Base(orm.DeclarativeBase):
+                    pass
+
+                register.base_wrapper(Base)
+                register.table_policies(
+                    sa.Table("pair_rows", Base.metadata, sa.Column("id", sa.Integer)),
+                    [
+                        policy.Policy.from_sqla(
+                            expr=_negated(used, rows.c.k),
+                            condition_args=[],
+                            cmd=policy.Command.select,
+                        )
+                    ],
+                )
+                with self.engine.begin() as connection:
+                    create_policies.create_policies_no_commit(Base, connection)
+                with self.engine.connect() as connection, connection.begin():
+                    scenario.set_session(connection, {"account_id": "1"})
+                    visible[strategy] = (
+                        connection.execute(sa.text("SELECT id FROM pair_rows"))
+                        .scalars()
+                        .all()
+                    )
+            self.assertEqual(visible[access_set.Strategy.inline], [2])
+            for strategy in access_set.Strategy:
+                self.assertEqual(visible[strategy], [2], strategy)
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text("DROP TABLE IF EXISTS pair_rows, pair_keys CASCADE")
+                )
+                connection.execute(sa.text("DROP TYPE IF EXISTS rls_pair CASCADE"))
+
     def _owned_view_base(self, owner: str) -> type[orm.DeclarativeBase]:
         """provider_practice with its own policy, and note with a policy
         using a view of it owned by ``owner``."""

@@ -463,7 +463,9 @@ class AccessSet:
         # Postgres plan the joins far longer (20x for 8 tables), while this
         # one costs nothing, and Postgres still flattens the derived table.
         # A NULL key never matches a membership test, so dropping NULL keys
-        # changes nothing else.
+        # changes nothing else.  Only NULL itself: a composite key with NULL
+        # fields, such as (1, NULL), is not NULL to IS DISTINCT FROM (though
+        # IS NOT NULL is false for it), and it equals itself as a record.
         #
         # A view reads its tables with its owner's privileges, so it also
         # returns nothing to a role that may not select from all of them,
@@ -482,7 +484,9 @@ class AccessSet:
                 )
         keys = select.subquery(f"{_OBJECT_PREFIX}keys")
         guarded = sqlalchemy.select(keys.c[VIEW_KEY_COLUMN]).where(
-            sql.case((sql.and_(*conditions), keys.c[VIEW_KEY_COLUMN])).is_not(None)
+            sql.case((sql.and_(*conditions), keys.c[VIEW_KEY_COLUMN])).is_distinct_from(
+                None
+            )
         )
         query_sql = str(
             guarded.compile(
