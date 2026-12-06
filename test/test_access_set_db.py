@@ -1084,6 +1084,54 @@ class PolicyShapeTests(unittest.TestCase):
             with self.engine.begin() as connection:
                 connection.execute(sa.text("DROP TABLE named_as_is"))
 
+    def test_helpers_kept_only_by_other_objects_are_refused(self) -> None:
+        """A report view reading doc's staff helper keeps it after the path
+        goes inline: still callable, with nothing checking it any more."""
+        base = test_paths._models()
+        ddl = typing.cast(
+            access_set.AccessSetDDL,
+            test_paths._resolved(base, "doc")["staff"].access_sets[0].ddl,
+        )
+
+        def team_staff_policies() -> list[typing.Any]:
+            return [
+                policy.Policy.from_path(
+                    "staff", condition_arg=test_paths.STAFF_ID, name="own"
+                ),
+                policy.Policy.from_sqla(
+                    expr=lambda: sa.false(),
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                    policy_type=policy.PolicyType.restrictive,
+                    name="none",
+                ),
+            ]
+
+        flipped = test_paths._models(team_staff_policies=team_staff_policies)
+        try:
+            with self.engine.begin() as connection:
+                base.metadata.create_all(connection)
+                create_policies.create_policies_no_commit(base, connection)
+                connection.execute(
+                    sa.text(
+                        f"CREATE VIEW report_v AS SELECT set_key FROM "
+                        f"{ddl.qualified_name}"
+                    )
+                )
+            with (
+                warnings.catch_warnings(),
+                self.assertRaisesRegex(access_set.AccessSetOwnerError, "report_v"),
+                self.engine.begin() as connection,
+            ):
+                warnings.simplefilter("ignore", paths.PathPolicyWarning)
+                create_policies.create_policies_no_commit(flipped, connection)
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(sa.text("DROP VIEW IF EXISTS report_v"))
+                connection.execute(
+                    sa.text(f"DROP TABLE {', '.join(base.metadata.tables)} CASCADE")
+                )
+
     def test_helpers_in_schemas_no_longer_declared_are_dropped(self) -> None:
         """A retired helper may live in a schema nothing declares any more."""
         used = access_set.AccessSet.from_sqla(

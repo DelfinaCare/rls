@@ -231,6 +231,37 @@ _UNUSED_ACCESS_SETS = (
 )
 
 
+# The helpers this package made that no policy uses but other objects (a
+# view reading one, say) still depend on, with those objects.
+_HELD_ACCESS_SETS = (
+    "SELECT kind, identity, nspname, name, dependents FROM ("
+    "SELECT 'FUNCTION' AS kind, o.oid::regprocedure::text AS identity, "
+    "n.nspname, o.proname AS name, "
+    "(SELECT string_agg(pg_describe_object(d.classid, d.objid, d.objsubid), ', ') "
+    "FROM pg_depend d WHERE d.refclassid = 'pg_proc'::regclass "
+    "AND d.refobjid = o.oid AND d.deptype = 'n') AS dependents, "
+    "EXISTS (SELECT 1 FROM pg_depend d WHERE d.refclassid = 'pg_proc'::regclass "
+    "AND d.refobjid = o.oid AND d.deptype = 'n' "
+    "AND d.classid = 'pg_policy'::regclass) AS used "
+    "FROM pg_proc o JOIN pg_namespace n ON n.oid = o.pronamespace "
+    "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') "
+    "AND starts_with(obj_description(o.oid, 'pg_proc'), :marker) "
+    "UNION ALL "
+    "SELECT 'VIEW', o.oid::regclass::text, n.nspname, o.relname, "
+    "(SELECT string_agg(pg_describe_object(d.classid, d.objid, d.objsubid), ', ') "
+    "FROM pg_depend d WHERE d.refclassid = 'pg_class'::regclass "
+    "AND d.refobjid = o.oid AND d.deptype = 'n'), "
+    "EXISTS (SELECT 1 FROM pg_depend d WHERE d.refclassid = 'pg_class'::regclass "
+    "AND d.refobjid = o.oid AND d.deptype = 'n' "
+    "AND d.classid = 'pg_policy'::regclass) "
+    "FROM pg_class o JOIN pg_namespace n ON n.oid = o.relnamespace "
+    "WHERE o.relkind = 'v' "
+    "AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
+    "AND starts_with(obj_description(o.oid, 'pg_class'), :marker)"
+    ") helpers WHERE dependents IS NOT NULL AND NOT used"
+)
+
+
 def _drop_unused_access_sets(
     connection: engine.Connection,
     metadata: sqlalchemy.MetaData,
@@ -270,6 +301,20 @@ def _drop_unused_access_sets(
                 sqlalchemy.text(f"DROP {kind} {identity}".replace(":", "\\:"))
             )
             dropped = True
+    # Kept only by other objects (a report view reading it, say): still
+    # callable, but no policy's assumptions cover it any more.
+    for _, identity, schema, name, dependents in connection.execute(
+        sqlalchemy.text(_HELD_ACCESS_SETS),
+        {"marker": access_set_module.ACCESS_SET_MARKER},
+    ):
+        if (schema, name) in wanted:
+            continue
+        raise access_set_module.AccessSetOwnerError(
+            f"The access set object {identity} is no longer used by any policy, "
+            f"but {dependents} depend on it, so it stays callable without "
+            "anything checking what it relied on. Drop them (or have them read "
+            "the tables), so that it can be dropped."
+        )
 
 
 def create_access_set(

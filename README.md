@@ -325,7 +325,7 @@ A path policy grants what the subquery you would write by hand grants: the rows 
 |---|---|---|
 | needs no other table | a comparison on the row (`account_id = <value>`) | nothing to look up |
 | reads one table, whose policies (for `SELECT` or `ALL`) only compare its own columns with context values (a `from_path` or `from_primary_key` policy that needs no other table), or which has none | the inline subquery (`EXISTS (SELECT 1 FROM authors WHERE authors.id = books.author_id AND authors.owner_id = <value>)`) | the table's policies add a comparison each, which plans faster than a function or view (0.15 against 0.23 ms in the load test) |
-| yields at most one key per session (every table read is joined toward the context value on a unique column: a patient's guide, a linked account's patient) | a `SECURITY INVOKER` function, if the path is provably exact (below) | no planning cost, and a one-key set costs nothing to compute |
+| yields at most one key per session (every table read is joined toward the context value on a unique column: a linked account's patient) | a `SECURITY INVOKER` function, if the path is provably exact (below) | no planning cost, and a one-key set costs nothing to compute |
 | can yield many keys (the patients of a provider's practices) | a `security_barrier` view, if the path is provably exact (below) | cost independent of the set's size |
 | otherwise | the inline subquery, with a `rls.paths.PathPolicyWarning` | correct, without the planning benefit |
 
