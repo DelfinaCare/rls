@@ -288,7 +288,11 @@ def _wrap_rls_value_setting(
         # the subquery already has costs nothing.
         type_name = value.type.compile(dialect=_POSTGRES_DIALECT)
         subquery = f"CAST({subquery} AS {type_name})"
-    return sql.literal_column(subquery, type_=value.type)
+    column = sql.literal_column(subquery, type_=value.type)
+    # It reads no table: view access sets need no privilege for it (an
+    # attribute, so that copies SQLAlchemy makes of the column keep it).
+    column._rls_setting = True  # type: ignore[attr-defined]
+    return column
 
 
 def compile_sqla_expr(

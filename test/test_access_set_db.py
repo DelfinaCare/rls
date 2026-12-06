@@ -225,6 +225,52 @@ class GrantTests(unittest.TestCase):
             scenario.set_session(connection, scenario.sessions()["staff"])
             return connection.execute(sa.text("SELECT count(*) FROM note")).scalar_one()
 
+    def test_views_need_table_wide_select_on_their_tables(self) -> None:
+        """A view reads with its owner's privileges; a role granted it gets
+        keys only if it may select from every table it reads, table-wide
+        (as the inline subquery's columns would need)."""
+        table = scenario.T_PROVIDER_PRACTICE
+        used = access_set.AccessSet.from_sqla(
+            "privileged",
+            lambda provider: sa.select(table.c.practice_id).where(
+                table.c.provider_id == provider
+            ),
+            [scenario.PROVIDER_ID],
+            access_set.Strategy.view,
+        )
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+        with self.engine.begin() as connection:
+            create_policies.create_access_set(connection, ddl)
+        counts = []
+        try:
+            for grant in (
+                None,
+                (
+                    "GRANT SELECT (provider_id, practice_id) ON provider_practice "
+                    "TO access_set_other"
+                ),
+                "GRANT SELECT ON provider_practice TO access_set_other",
+            ):
+                with self.engine.begin() as connection:
+                    if grant:
+                        connection.execute(sa.text(grant))
+                with self.engine.connect() as connection, connection.begin():
+                    scenario.set_session(connection, scenario.sessions()["staff"])
+                    connection.execute(sa.text("SET LOCAL ROLE access_set_other"))
+                    counts.append(
+                        connection.execute(
+                            sa.text(f"SELECT count(*) FROM {ddl.qualified_name}")
+                        ).scalar_one()
+                    )
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text("REVOKE ALL ON provider_practice FROM access_set_other")
+                )
+                connection.execute(sa.text(ddl.drop))
+        self.assertEqual(counts[:2], [0, 0])
+        self.assertGreater(counts[2], 0)
+
     def test_granted_roles_can_use_the_helper(self) -> None:
         for strategy in (access_set.Strategy.function, access_set.Strategy.view):
             for grant_to in (["PUBLIC"], [scenario.APP_ROLE]):
