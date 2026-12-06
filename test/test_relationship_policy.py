@@ -331,7 +331,7 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
         declared = policy.Policy.from_relationship("author")
         self.assertIsInstance(declared, policy.RelationshipPolicy)
         Base = _library([declared])
-        self.assertEqual(Base.metadata.info["rls_policies"]["books"], [declared])
+        self.assertEqual(Base.metadata.info["rls_policies"]["books"], (declared,))
 
         resolved = policy.resolved_policies(Base.metadata)
 
@@ -1108,7 +1108,7 @@ class TestTablePolicies(unittest.TestCase):
         owner = _owner_policy("left_id")
         register.table_policies(table, [owner, external], rls_mode="ENABLE")
         self.assertEqual(
-            policy.resolved_policies(Base.metadata), {"links": [owner, external]}
+            policy.resolved_policies(Base.metadata), {"links": (owner, external)}
         )
         self.assertEqual(
             Base.metadata.info["rls_modes"], {"links": policy.RlsMode.enable}

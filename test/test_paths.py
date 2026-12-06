@@ -1,6 +1,5 @@
 """Unit tests of policies declared with Policy.from_path (no database)."""
 
-import datetime
 import typing
 import unittest
 import warnings
@@ -173,16 +172,6 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(_strategies(p), [access_set.Strategy.function])
         self.assertIn("SELECT member.mentor_id AS set_key", p.access_sets[0].query_sql)
         self.assertIn("WHERE member.id = ", p.access_sets[0].query_sql)
-        # Chosen on the proof, which the database check verifies again.
-        assumptions = paths.path_assumptions(Base.metadata)
-        self.assertIn(("member", True), assumptions.tables)
-        self.assertEqual(
-            [
-                (table, name.rsplit("_", 1)[0])
-                for table, name, _ in assumptions.policies
-            ],
-            [("member", "own")],
-        )
 
     def test_a_path_with_many_keys_uses_a_view_when_provably_exact(self) -> None:
         base = _models()
@@ -281,9 +270,10 @@ class StrategyTests(unittest.TestCase):
                 self.assertEqual(_strategies(p), [access_set.Strategy.inline])
                 self.assertIn("EXISTS (SELECT 1 \nFROM team_staff", p.expr)
 
-    def test_policies_added_after_mapping_count(self) -> None:
-        """The declarations are read as they are when the path resolves, so
-        a restrictive policy appended after mapping is seen."""
+    def test_declarations_are_read_once_and_frozen(self) -> None:
+        """Proofs read the declarations as they were when the class was
+        mapped: later changes to the list are not seen, and the policies
+        themselves cannot be edited."""
         base = _models()
         team_staff = next(
             m.class_
@@ -299,9 +289,18 @@ class StrategyTests(unittest.TestCase):
                 name="late",
             )
         )
-        with self.assertWarnsRegex(paths.PathPolicyWarning, "restrictive"):
-            p = _resolved(base, "member")["team_staff"]
-        self.assertEqual(_strategies(p), [access_set.Strategy.inline])
+        self.assertEqual(
+            _strategies(_resolved(base, "doc")["staff"]), [access_set.Strategy.view]
+        )
+        declared = base.metadata.info[paths.DECLARED_POLICIES_KEY]["team_staff"]
+        self.assertIsInstance(declared, tuple)
+        (own,) = policy.resolved_policies(base.metadata)["team_staff"]
+        with self.assertRaises(pydantic.ValidationError):
+            typing.cast(policy.Policy, own).expr = "false"
+        with self.assertRaises(pydantic.ValidationError):
+            declared[0].name = "other"
+        with self.assertRaises(pydantic.ValidationError):
+            policy.ExternalPolicy(name="x").name = "y"  # type: ignore[misc]
 
     def test_generated_link_policies_count(self) -> None:
         """An association table declared without policies still has the ones
@@ -411,23 +410,31 @@ class StrategyTests(unittest.TestCase):
         with self.assertRaises(pydantic.ValidationError):
             STAFF_ID.comparator_name = "member_id"  # type: ignore[misc]
 
-    def test_replacing_resolved_policies_forgets_the_resolution(self) -> None:
+    def test_registering_again_resolves_again(self) -> None:
+        """Declarations replaced and registered again (``base_wrapper``)
+        are resolved again, with every other table."""
         base = _models()
-        _resolved(base, "doc")
-        snapshots = base.metadata.info[policy.RESOLVED_DECLARATIONS_KEY]
-        self.assertIn("doc", snapshots)
-        doc = next(
+        self.assertEqual(
+            _strategies(_resolved(base, "doc")["staff"]), [access_set.Strategy.view]
+        )
+        team_staff = next(
             m.class_
             for m in base.registry.mappers
-            if typing.cast(sa.Table, m.local_table).name == "doc"
+            if typing.cast(sa.Table, m.local_table).name == "team_staff"
         )
-        doc.__rls_policies__ = [
+        team_staff.__rls_policies__ = [
             policy.Policy.from_sqla(
-                expr=sa.true, condition_args=[], cmd=policy.Command.select
+                expr=lambda: sa.false(),
+                condition_args=[],
+                cmd=policy.Command.select,
+                policy_type=policy.PolicyType.restrictive,
+                name="none",
             )
         ]
         register.base_wrapper(base)
-        self.assertNotIn("doc", snapshots)
+        with self.assertWarnsRegex(paths.PathPolicyWarning, "restrictive"):
+            staff = _resolved(base, "doc")["staff"]
+        self.assertEqual(_strategies(staff), [access_set.Strategy.inline])
 
     def test_more_unprovable_paths(self) -> None:
         """Policies managed elsewhere could be restrictive, and the same
@@ -573,11 +580,9 @@ class StrategyTests(unittest.TestCase):
                         "FROM account", p.access_sets[0].query_sql.replace("\n", " ")
                     )
 
-    def test_assumptions_follow_the_current_resolution(self) -> None:
-        """What a path assumed when it left a table out no longer counts once
-        it resolves again and keeps the table."""
-        # Unprovable one-key paths are read inline, with a warning.
-        warnings.simplefilter("ignore", paths.PathPolicyWarning)
+    def test_classes_mapped_later_resolve_every_table_again(self) -> None:
+        """A class mapped after resolving can take away what another table's
+        path proved: here, by mapping a table the path left out again."""
         account_arg = policy.ConditionArg(comparator_name="account_id", type=sa.Integer)
 
         class Base(orm.DeclarativeBase):
@@ -588,9 +593,6 @@ class StrategyTests(unittest.TestCase):
         class Account(Base):
             __tablename__ = "account"
             id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
-            __rls_policies__: typing.ClassVar = [
-                policy.Policy.from_primary_key(account_arg, name="own")
-            ]
 
         class Note(Base):
             __tablename__ = "note"
@@ -601,27 +603,35 @@ class StrategyTests(unittest.TestCase):
                 policy.Policy.from_path("account", condition_arg=account_arg)
             ]
 
-        before = paths.path_assumptions(Base.metadata)
-        self.assertEqual(before.tables, (("account", True),))
-        self.assertEqual(before.keys, (("note", "account_id", "account", "id"),))
-        typing.cast(list[typing.Any], Account.__rls_policies__).append(
-            policy.Policy.from_sqla(
-                expr=lambda: sa.column("archived", sa.Boolean).is_(False),
-                condition_args=[],
-                cmd=policy.Command.select,
-                policy_type=policy.PolicyType.restrictive,
-                name="live",
-            )
-        )
-        register.base_wrapper(Base)
-        after = paths.path_assumptions(Base.metadata)
-        self.assertEqual(after, paths.PathAssumptions())
+        # account has no policies: the path leaves it out (no access set).
+        (p,) = policy.resolved_policies(Base.metadata)["note"]
+        self.assertEqual(_strategies(typing.cast(policy.Policy, p)), [])
 
-    def test_declarations_changed_after_resolving_are_rejected(self) -> None:
-        """What a path left out, or read through a view, must still be proven
-        by the declarations as they are when the database is checked:
-        resolving happens once."""
-        # team has no policies, so member's and doc's paths leave it out.
+        class AccountAgain(Base):
+            __table__ = Account.__table__
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_sqla(
+                    expr=lambda: sa.false(),
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                    policy_type=policy.PolicyType.restrictive,
+                    name="none",
+                )
+            ]
+
+        self.assertIsNotNone(AccountAgain)
+        with self.assertWarns(paths.PathPolicyWarning):
+            (p,) = policy.resolved_policies(Base.metadata)["note"]
+        self.assertEqual(
+            _strategies(typing.cast(policy.Policy, p)), [access_set.Strategy.inline]
+        )
+
+    def test_tables_registered_after_resolving_resolve_every_table_again(
+        self,
+    ) -> None:
+        """What a path left out, or read through a view, is proven again by
+        the declarations of a table registered after resolving."""
+        # team has no policies, so doc's path leaves it out.
         some = policy.Policy.from_sqla(
             expr=lambda: sa.literal_column("team.id") != 10,
             condition_args=[],
@@ -635,7 +645,10 @@ class StrategyTests(unittest.TestCase):
             allow_bypass_rls=False,
             name="all",
         )
-        for late, proven in ((some, False), (every, True)):
+        for late, expected in (
+            (some, access_set.Strategy.inline),
+            (every, access_set.Strategy.view),
+        ):
             with self.subTest(late.name):
                 base = _models()
                 self.assertEqual(
@@ -643,24 +656,10 @@ class StrategyTests(unittest.TestCase):
                     [access_set.Strategy.view],
                 )
                 register.table_policies(base.metadata.tables["team"], [late])
-                if proven:
-                    paths.path_assumptions(base.metadata)
-                else:
-                    with self.assertRaisesRegex(
-                        paths.PathAssumptionError, "'team' has no"
-                    ):
-                        paths.path_assumptions(base.metadata)
-        # Removing the policy that proved doc's view exact.
-        base = _models()
-        _resolved(base, "doc")
-        team_staff = next(
-            m.class_
-            for m in base.registry.mappers
-            if typing.cast(sa.Table, m.local_table).name == "team_staff"
-        )
-        team_staff.__rls_policies__.clear()
-        with self.assertRaisesRegex(paths.PathAssumptionError, "'team_staff'"):
-            paths.path_assumptions(base.metadata)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", paths.PathPolicyWarning)
+                    staff = _resolved(base, "doc")["staff"]
+                self.assertEqual(_strategies(staff), [expected])
 
     def test_policies_appended_after_resolving_prove_nothing(self) -> None:
         """A policy appended to a table whose policies were already resolved
@@ -701,49 +700,6 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(
             _strategies(typing.cast(policy.Policy, p)), [access_set.Strategy.inline]
         )
-
-    def test_installed_policies_keep_their_assumptions(self) -> None:
-        """Clearing a table's declarations after resolving does not uninstall
-        its policies, so what they assumed is still checked."""
-        account_arg = policy.ConditionArg(comparator_name="account_id", type=sa.Integer)
-
-        class Base(orm.DeclarativeBase):
-            pass
-
-        register.base_wrapper(Base)
-
-        class Account(Base):
-            __tablename__ = "account"
-            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
-
-        class Note(Base):
-            __tablename__ = "note"
-            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
-            account_id: orm.Mapped[int] = orm.mapped_column(sa.ForeignKey("account.id"))
-            account: orm.Mapped[Account] = orm.relationship(viewonly=True)
-            __rls_policies__: typing.ClassVar = [
-                policy.Policy.from_path("account", condition_arg=account_arg)
-            ]
-
-        # account has no policies: note's path leaves it out.
-        self.assertEqual(
-            paths.path_assumptions(Base.metadata).tables, (("account", False),)
-        )
-        typing.cast(list[typing.Any], Note.__rls_policies__).clear()
-        register.table_policies(
-            typing.cast(sa.Table, Account.__table__),
-            [
-                policy.Policy.from_sqla(
-                    expr=lambda: sa.false(),
-                    condition_args=[],
-                    cmd=policy.Command.select,
-                    policy_type=policy.PolicyType.restrictive,
-                    name="none",
-                )
-            ],
-        )
-        with self.assertRaisesRegex(paths.PathAssumptionError, "'account'"):
-            paths.path_assumptions(Base.metadata)
 
     def test_tables_declared_by_several_registries_are_unprovable(self) -> None:
         """Two bases sharing a MetaData: a table whose policies both declare
@@ -793,57 +749,9 @@ class StrategyTests(unittest.TestCase):
             [access_set.Strategy.inline],
         )
 
-    def test_context_values_changed_in_place_prove_nothing(self) -> None:
-        """A SQLAlchemy type can be changed in place after the policies it
-        casts to were resolved; those still use the old cast."""
-        # Unprovable one-key paths are read inline, with a warning.
-        warnings.simplefilter("ignore", paths.PathPolicyWarning)
-        when = policy.ConditionArg(comparator_name="when", type=sa.DateTime())
-
-        class Base(orm.DeclarativeBase):
-            pass
-
-        register.base_wrapper(Base)
-
-        class Account(Base):
-            __tablename__ = "account"
-            id: orm.Mapped[datetime.datetime] = orm.mapped_column(primary_key=True)
-            __rls_policies__: typing.ClassVar = [
-                policy.Policy.from_primary_key(when, name="own")
-            ]
-
-        policy.resolved_policies(Base.metadata)
-        typing.cast(sa.DateTime, when.type).timezone = True
-
-        class Note(Base):
-            __tablename__ = "note"
-            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
-            account_id: orm.Mapped[datetime.datetime] = orm.mapped_column(
-                sa.ForeignKey("account.id")
-            )
-            account: orm.Mapped[Account] = orm.relationship(viewonly=True)
-            __rls_policies__: typing.ClassVar = [
-                policy.Policy.from_path("account", condition_arg=when)
-            ]
-
-        (p,) = policy.resolved_policies(Base.metadata)["note"]
-        self.assertEqual(
-            _strategies(typing.cast(policy.Policy, p)), [access_set.Strategy.inline]
-        )
-
-    def test_resolved_policies_changed_in_place_prove_nothing(self) -> None:
-        base = _models()
-        self.assertEqual(
-            _strategies(_resolved(base, "doc")["staff"]), [access_set.Strategy.view]
-        )
-        (own,) = policy.resolved_policies(base.metadata)["team_staff"]
-        typing.cast(policy.Policy, own).expr = "false"
-        with self.assertRaisesRegex(paths.PathAssumptionError, "team_staff"):
-            paths.path_assumptions(base.metadata)
-
     def test_concrete_policies_named_as_is_still_prove(self) -> None:
-        """A concrete policy declared next to path policies is installed as
-        declared, under its own name; unchanged, it proves; edited, not."""
+        """A concrete policy declared next to path policies, under its own
+        name, proves."""
 
         def team_staff_policies() -> list[typing.Any]:
             return [
@@ -860,62 +768,44 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(
             _strategies(_resolved(base, "doc")["staff"]), [access_set.Strategy.view]
         )
-        names = {name for _, name, _ in paths.path_assumptions(base.metadata).policies}
-        self.assertIn("everyone", names)
-        everyone = policy.resolved_policies(base.metadata)["team_staff"][0]
-        typing.cast(policy.Policy, everyone).expr = "false"
-        with self.assertRaisesRegex(paths.PathAssumptionError, "team_staff"):
-            paths.path_assumptions(base.metadata)
 
-    def test_resolved_policies_replaced_prove_nothing(self) -> None:
-        base = _models()
-        _resolved(base, "doc")
-        policy.resolved_policies(base.metadata)["team_staff"][0] = (
-            policy.Policy.from_sqla(
-                expr=sa.false, condition_args=[], cmd=policy.Command.select
-            )
+    def test_hand_written_access_set_policies_never_prove(self) -> None:
+        """A policy built from an access set, whatever its strategy, is like
+        an ExternalPolicy to a path proof: even one that selects exactly the
+        rows the path would does not let it leave the table out or read it
+        through a view."""
+        team_staff_table = sa.table(
+            "team_staff",
+            sa.column("team_id", sa.Integer),
+            sa.column("staff_id", sa.Integer),
         )
-        with self.assertRaisesRegex(paths.PathAssumptionError, "team_staff"):
-            paths.path_assumptions(base.metadata)
+        for strategy in access_set.Strategy:
+            with self.subTest(strategy.value):
+                own_rows = access_set.AccessSet.from_sqla(
+                    "own_rows",
+                    lambda staff_id: sa.select(team_staff_table.c.team_id).where(
+                        team_staff_table.c.staff_id == staff_id
+                    ),
+                    [STAFF_ID],
+                    strategy,
+                )
 
-    def test_path_policies_changed_in_place_are_refused(self) -> None:
-        """A path policy's own context value changed in place after
-        resolving: the installed policy still uses the old cast."""
-        when = policy.ConditionArg(comparator_name="when", type=sa.DateTime())
+                def team_staff_policies(
+                    used: access_set.AccessSet = own_rows,
+                ) -> list[typing.Any]:
+                    return [
+                        policy.Policy.from_sqla(
+                            expr=lambda: used.contains(team_staff_table.c.team_id),
+                            condition_args=[],
+                            cmd=policy.Command.select,
+                            name="by_hand",
+                        )
+                    ]
 
-        class Base(orm.DeclarativeBase):
-            pass
-
-        register.base_wrapper(Base)
-
-        class Account(Base):
-            __tablename__ = "account"
-            id: orm.Mapped[datetime.datetime] = orm.mapped_column(primary_key=True)
-            __rls_policies__: typing.ClassVar = [
-                policy.Policy.from_primary_key(when, name="own")
-            ]
-
-        class Note(Base):
-            __tablename__ = "note"
-            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
-            account_id: orm.Mapped[datetime.datetime] = orm.mapped_column(
-                sa.ForeignKey("account.id")
-            )
-            account: orm.Mapped[Account] = orm.relationship(viewonly=True)
-            __rls_policies__: typing.ClassVar = [
-                policy.Policy.from_path("account", condition_arg=when)
-            ]
-
-        paths.path_assumptions(Base.metadata)
-        typing.cast(sa.DateTime, when.type).timezone = True
-        with self.assertRaisesRegex(paths.PathAssumptionError, "changed after"):
-            paths.path_assumptions(Base.metadata)
-
-    def test_proof_check_names_never_collide(self) -> None:
-        for name in ("own_a960kqm1", "rls_path_proof_check"):
-            self.assertNotEqual(paths.proof_check_name(name), name)
-        check = paths.proof_check_name("own")
-        self.assertNotEqual(paths.proof_check_name(check), check)
+                base = _models(team_staff_policies)
+                with self.assertWarns(paths.PathPolicyWarning):
+                    staff = _resolved(base, "doc")["staff"]
+                self.assertEqual(_strategies(staff), [access_set.Strategy.inline])
 
     def test_tables_mapped_by_several_classes_are_unprovable(self) -> None:
         """Their relationships could differ from the ones their policies were
@@ -953,7 +843,6 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(
             _strategies(typing.cast(policy.Policy, p)), [access_set.Strategy.inline]
         )
-        self.assertEqual(paths.path_assumptions(Base.metadata), paths.PathAssumptions())
 
     def test_only_immediate_single_column_foreign_keys_skip_tables(self) -> None:
         metadata = sa.MetaData()

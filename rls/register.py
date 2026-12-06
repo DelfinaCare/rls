@@ -81,7 +81,8 @@ def table_policies(
             f"The metadata of table {table.fullname!r} is not registered for "
             "RLS; call rls.register.base_wrapper(Base) first."
         )
-    policies = list(policies)
+    # Read once: later changes to the sequence are not seen.
+    policies = tuple(policies)
     for p in policies:
         if not isinstance(p, policy.Policy | policy.ExternalPolicy):
             raise TypeError(
@@ -98,6 +99,7 @@ def table_policies(
     mode = policy.RlsMode(rls_mode)
     info["rls_policies"][table.fullname] = policies
     info.setdefault("rls_modes", {})[table.fullname] = mode
+    policy.invalidate_resolution(table.metadata)
 
 
 def base_wrapper(
@@ -178,14 +180,16 @@ def base_wrapper_hook(mapper: orm.Mapper, class_: orm.DeclarativeMeta) -> None:
             "class that defines the table instead."
         )
     table_name = typing.cast(sqlalchemy.Table, mapper.local_table).fullname
+    # Read once, when the class is mapped: later changes to the list are not
+    # seen (path proofs read these declarations).
+    rls_policies = tuple(rls_policies)
     policy.check_unique_policy_names(table_name, rls_policies)
     context_model = class_.metadata.info.get(_CONTEXT_MODEL_KEY)
     if context_model is not None:
         _check_context_fields(table_name, rls_policies, context_model)
     class_.metadata.info["rls_policies"][table_name] = rls_policies
     # Kept as declared: resolving replaces the entries above, and path
-    # policies mapped later read the declarations of the tables they cross.
-    # The list itself, not a copy, so that policies added to it later count.
+    # policies read the declarations of the tables they cross.
     from rls import paths
 
     class_.metadata.info.setdefault(paths.DECLARED_POLICIES_KEY, {})[table_name] = (
@@ -198,6 +202,9 @@ def base_wrapper_hook(mapper: orm.Mapper, class_: orm.DeclarativeMeta) -> None:
     declaring[table_name] = (
         mapper if declaring.get(table_name, mapper) is mapper else None
     )
+    # A table mapped after resolving can change what other tables' paths
+    # prove: they are all resolved again.
+    policy.invalidate_resolution(class_.metadata)
     # Policies derived from relationships can only be built once the mappers
     # are configured; policy.resolved_policies does that when they are used.
     pending = class_.metadata.info.setdefault(policy.RELATIONSHIP_MAPPERS_KEY, {})
@@ -205,13 +212,6 @@ def base_wrapper_hook(mapper: orm.Mapper, class_: orm.DeclarativeMeta) -> None:
         pending[table_name] = mapper
     else:
         pending.pop(table_name, None)
-        # Installed as declared, no longer as last resolved.
-        for key in (
-            policy.RESOLVED_DECLARATIONS_KEY,
-            policy.RESOLVED_FINGERPRINTS_KEY,
-            policy.INSTALLED_FINGERPRINTS_KEY,
-        ):
-            class_.metadata.info.get(key, {}).pop(table_name, None)
     class_.metadata.info.setdefault("rls_modes", {})[table_name] = policy.RlsMode(
         getattr(class_, "__rls_mode__", policy.DEFAULT_RLS_MODE)
     )

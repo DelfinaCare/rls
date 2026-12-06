@@ -5,7 +5,6 @@ policies.  Every way of writing them must let every kind of session read,
 update and insert exactly the same rows as the hand-written policies.
 """
 
-import io
 import re
 import typing
 import unittest
@@ -188,122 +187,67 @@ class EquivalenceTests(unittest.TestCase):
             transaction.rollback()
         return sum(bool(re.search(r"SubPlan|InitPlan", line)) for line in plan)
 
-    def test_chosen_views_reject_restrictions_left_in_the_database(self) -> None:
-        """create_policies_no_commit keeps policies that are no longer
-        declared; a view Policy.from_path chose would bypass a restrictive
-        one, so it fails.  Views chosen explicitly are the caller's call."""
-        self._apply("auto")
-        with self.engine.begin() as connection:
-            connection.execute(
-                sa.text(
-                    "CREATE POLICY stale ON provider_practice AS RESTRICTIVE "
-                    "FOR SELECT USING (true)"
-                )
-            )
-        self.addCleanup(self._drop_stale)
-        with (
-            self.assertRaisesRegex(
-                paths.PathAssumptionError, r"provider_practice .*\['stale'\]"
-            ),
-            self.engine.begin() as connection,
-        ):
-            create_policies.create_policies_no_commit(
-                scenario.build("auto"), connection
-            )
-        with self.engine.begin() as connection:
-            create_policies.create_policies_no_commit(
-                scenario.build("view"), connection
-            )
+    def test_create_policies_owns_the_tables_of_the_metadata(self) -> None:
+        """Policies that are not declared (an earlier version of a renamed
+        one, a hand-written one) are dropped, except ExternalPolicy names,
+        and RLS is disabled on tables that declare no policies: path proofs
+        read only the declarations."""
 
-    def test_relied_tables_without_policies_must_not_enable_rls(self) -> None:
-        """A table path policies treat as without row level security (no
-        declared policies) must not have it enabled in the database."""
-        self._apply("auto")
-        with self.engine.begin() as connection:
-            with self.assertRaisesRegex(
-                paths.PathAssumptionError, "practice has row level security"
-            ):
-                paths.check_path_assumptions(
-                    connection, paths.PathAssumptions(tables=(("practice", False),))
-                )
-            # Declared policies explain it.
-            paths.check_path_assumptions(
-                connection, paths.PathAssumptions(tables=(("practice", True),))
-            )
+        class Base(orm.DeclarativeBase):
+            pass
 
-    def test_earlier_versions_of_declared_policies_are_dropped(self) -> None:
-        """An earlier version of a policy (another hash of its definition)
-        could grant what the new one no longer does."""
-        base = scenario.build("auto")
-        declared = typing.cast(
-            policy.Policy, policy.resolved_policies(base.metadata)["note"][0]
+        register.base_wrapper(Base)
+        declared = policy.Policy.from_sqla(
+            expr=sa.true, condition_args=[], cmd=policy.Command.select
         )
-        earlier = declared.name.rsplit("_", 1)[0] + "_zzzzzzzz"
-        # The same shape, written by hand (no mark): not a version.
-        lookalike = declared.name.rsplit("_", 1)[0] + "_internal"
-        self._apply("auto")
-        with self.engine.begin() as connection:
-            for name in (earlier, lookalike, "kept_by_hand"):
-                connection.execute(
-                    sa.text(f"CREATE POLICY {name} ON note FOR SELECT USING (true)")
-                )
-            # As create_policies_no_commit marked it when it created it.
-            connection.execute(
-                sa.text(
-                    f"COMMENT ON POLICY {earlier} ON note IS "
-                    f"'{create_policies.POLICY_COMMENT}'"
-                )
-            )
-            create_policies.create_policies_no_commit(base, connection)
-            names = set(
-                connection.execute(
-                    sa.text(
-                        "SELECT polname FROM pg_policy WHERE polrelid = 'note'::regclass"
+        register.table_policies(
+            sa.Table("owned", Base.metadata, sa.Column("id", sa.Integer)),
+            [declared, policy.ExternalPolicy(name="by_hand_declared")],
+        )
+        sa.Table("owned_none", Base.metadata, sa.Column("id", sa.Integer))
+        try:
+            with self.engine.begin() as connection:
+                Base.metadata.create_all(connection)
+                for statement in (
+                    "CREATE POLICY by_hand_declared ON owned FOR SELECT USING (true)",
+                    (
+                        "CREATE POLICY stale ON owned AS RESTRICTIVE FOR SELECT "
+                        "USING (false)"
+                    ),
+                    (
+                        f"CREATE POLICY {declared.name.rsplit('_', 1)[0]}_zzzzzzzz "
+                        "ON owned FOR SELECT USING (true)"
+                    ),
+                    "ALTER TABLE owned_none ENABLE ROW LEVEL SECURITY",
+                    "ALTER TABLE owned_none FORCE ROW LEVEL SECURITY",
+                    "CREATE POLICY leftover ON owned_none FOR SELECT USING (true)",
+                ):
+                    connection.execute(sa.text(statement))
+                create_policies.create_policies_no_commit(Base, connection)
+                names = (
+                    connection.execute(
+                        sa.text(
+                            "SELECT c.relname || '.' || p.polname FROM pg_policy p "
+                            "JOIN pg_class c ON c.oid = p.polrelid "
+                            "WHERE c.relname LIKE 'owned%' ORDER BY 1"
+                        )
                     )
-                ).scalars()
-            )
-            for name in (lookalike, "kept_by_hand"):
-                connection.execute(sa.text(f"DROP POLICY {name} ON note"))
-        self.assertNotIn(earlier, names)
-        self.assertIn(lookalike, names)
-        self.assertIn("kept_by_hand", names)
-        self.assertIn(declared.name, names)
-
-    def test_left_out_tables_need_their_foreign_keys_in_the_database(self) -> None:
-        """A path leaves account out of note's policies because of a foreign
-        key; one added NOT VALID in the database could reference a missing
-        account."""
-        self._apply("auto")
-        with self.engine.connect() as connection:
-            constraint = connection.execute(
-                sa.text(
-                    "SELECT conname FROM pg_constraint WHERE contype = 'f' "
-                    "AND conrelid = 'note'::regclass "
-                    "AND confrelid = 'account'::regclass"
+                    .scalars()
+                    .all()
                 )
-            ).scalar_one()
-        with (
-            self.assertRaisesRegex(paths.PathAssumptionError, "note.account_id"),
-            self.engine.begin() as connection,
-        ):
-            connection.execute(
-                sa.text(f"ALTER TABLE note DROP CONSTRAINT {constraint}")
+                flags = connection.execute(
+                    sa.text(
+                        "SELECT relrowsecurity, relforcerowsecurity FROM pg_class "
+                        "WHERE oid = 'owned_none'::regclass"
+                    )
+                ).one()
+            self.assertEqual(
+                names, sorted([f"owned.{declared.name}", "owned.by_hand_declared"])
             )
-            connection.execute(
-                sa.text(
-                    f"ALTER TABLE note ADD CONSTRAINT {constraint} FOREIGN KEY "
-                    "(account_id) REFERENCES account (id) NOT VALID"
-                )
-            )
-            create_policies.create_policies_no_commit(
-                scenario.build("auto"), connection
-            )
-
-    def _drop_stale(self) -> None:
-        with self.engine.begin() as connection:
-            connection.execute(
-                sa.text("DROP POLICY IF EXISTS stale ON provider_practice")
-            )
+            self.assertEqual(tuple(flags), (False, False))
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(sa.text("DROP TABLE IF EXISTS owned, owned_none"))
 
     def test_helpers_shrink_the_plan(self) -> None:
         """The plan, and the planning work, shrinks with helpers, including
@@ -1056,46 +1000,6 @@ class PolicyShapeTests(unittest.TestCase):
                 tables = ", ".join(base.metadata.tables)
                 connection.execute(sa.text(f"DROP TABLE {tables} CASCADE"))
 
-    def test_policies_named_as_is_have_no_earlier_versions(self) -> None:
-        """A policy given the name "tenant_access" must not make a policy
-        named "tenant_12345678" look like an earlier version of it."""
-        declared = policy.Policy.from_sqla(
-            expr=sa.true, condition_args=[], cmd=policy.Command.select
-        ).model_copy(update={"name": "tenant_access"})
-
-        class Base(orm.DeclarativeBase):
-            pass
-
-        register.base_wrapper(Base)
-        register.table_policies(
-            sa.Table("named_as_is", Base.metadata, sa.Column("id", sa.Integer)),
-            [declared],
-        )
-        try:
-            with self.engine.begin() as connection:
-                Base.metadata.create_all(connection)
-                connection.execute(
-                    sa.text(
-                        "CREATE POLICY tenant_12345678 ON named_as_is AS "
-                        "RESTRICTIVE FOR SELECT USING (id > 0)"
-                    )
-                )
-                create_policies.create_policies_no_commit(Base, connection)
-                names = (
-                    connection.execute(
-                        sa.text(
-                            "SELECT polname FROM pg_policy WHERE "
-                            "polrelid = 'named_as_is'::regclass ORDER BY 1"
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-            self.assertEqual(names, ["tenant_12345678", "tenant_access"])
-        finally:
-            with self.engine.begin() as connection:
-                connection.execute(sa.text("DROP TABLE named_as_is"))
-
     def test_helpers_kept_only_by_other_objects_are_refused(self) -> None:
         """A report view reading doc's staff helper keeps it after the path
         goes inline: still callable, with nothing checking it any more."""
@@ -1266,63 +1170,6 @@ class PolicyShapeTests(unittest.TestCase):
                         )
                     )
 
-    def test_left_out_tables_need_their_key_enforced_on_every_row(self) -> None:
-        """member's paths leave team out by member.team_id; with its RI
-        triggers disabled (or only firing for replication), rows can point
-        at missing teams although the key reads as validated."""
-        base = test_paths._models()
-        assumptions = paths.path_assumptions(base.metadata)
-        self.assertIn(("member", "team_id", "team", "id"), assumptions.keys)
-        try:
-            with self.engine.begin() as connection:
-                base.metadata.create_all(connection)
-                create_policies.create_policies_no_commit(base, connection)
-            for change, undo in (
-                (
-                    "ALTER TABLE team DISABLE TRIGGER ALL",
-                    "ALTER TABLE team ENABLE TRIGGER ALL",
-                ),
-                (
-                    "ALTER TABLE member DISABLE TRIGGER ALL",
-                    "ALTER TABLE member ENABLE TRIGGER ALL",
-                ),
-                (
-                    'ALTER TABLE member ENABLE REPLICA TRIGGER "{trigger}"',
-                    'ALTER TABLE member ENABLE TRIGGER "{trigger}"',
-                ),
-                # Its rows, which a query of member returns, are not checked.
-                (
-                    "CREATE TABLE member_child () INHERITS (member)",
-                    "DROP TABLE member_child",
-                ),
-            ):
-                with self.subTest(change), self.engine.begin() as connection:
-                    # An RI trigger checking member.team_id.
-                    trigger = connection.execute(
-                        sa.text(
-                            "SELECT tg.tgname FROM pg_trigger tg JOIN pg_constraint k "
-                            "ON k.oid = tg.tgconstraint WHERE tg.tgrelid = "
-                            "'member'::regclass AND k.confrelid = 'team'::regclass "
-                            "ORDER BY 1 LIMIT 1"
-                        )
-                    ).scalar_one()
-                    change, undo = (
-                        change.format(trigger=trigger),
-                        undo.format(trigger=trigger),
-                    )
-                    connection.execute(sa.text(change))
-                    with self.assertRaisesRegex(
-                        paths.PathAssumptionError, "foreign key"
-                    ):
-                        paths.check_path_assumptions(connection, assumptions)
-                    connection.execute(sa.text(undo))
-                    paths.check_path_assumptions(connection, assumptions)
-        finally:
-            with self.engine.begin() as connection:
-                connection.execute(
-                    sa.text(f"DROP TABLE {', '.join(base.metadata.tables)} CASCADE")
-                )
-
     def test_renamed_path_policies_do_not_outlive_their_proof(self) -> None:
         """Deploy 1 writes doc's staff path as a view; deploy 2 renames the
         policy; deploy 3 restricts team_staff. The old policy, no longer
@@ -1404,95 +1251,6 @@ class PolicyShapeTests(unittest.TestCase):
                     )
                 )
 
-    def test_path_policies_kept_in_the_database_are_still_checked(self) -> None:
-        """A path policy left installed (restrictive and renamed, or on
-        tables no longer in the models) still relies on its proof, which its
-        comment stores: a later restriction on its path is refused."""
-
-        def models(
-            doc_name: str, restricted: bool = False
-        ) -> type[orm.DeclarativeBase]:
-            def team_staff_policies() -> list[typing.Any]:
-                declared: list[typing.Any] = [
-                    policy.Policy.from_path(
-                        "staff", condition_arg=test_paths.STAFF_ID, name="own"
-                    )
-                ]
-                if restricted:
-                    declared.append(
-                        policy.Policy.from_sqla(
-                            expr=lambda: sa.false(),
-                            condition_args=[],
-                            cmd=policy.Command.select,
-                            policy_type=policy.PolicyType.restrictive,
-                            name="none",
-                        )
-                    )
-                return declared
-
-            def doc_policies() -> list[typing.Any]:
-                return [
-                    policy.Policy.from_path(
-                        "member", condition_arg=test_paths.MEMBER_ID, name="m"
-                    ),
-                    policy.Policy.from_path(
-                        "member",
-                        "team",
-                        "staff",
-                        condition_arg=test_paths.STAFF_ID,
-                        policy_type=policy.PolicyType.restrictive,
-                        name=doc_name,
-                    ),
-                ]
-
-            return test_paths._models(team_staff_policies, doc_policies)
-
-        class Other(orm.DeclarativeBase):
-            pass
-
-        register.base_wrapper(Other)
-        sa.Table("kept_other", Other.metadata, sa.Column("id", sa.Integer))
-
-        first = models("staff")
-        tables = ", ".join(first.metadata.tables)
-        for scenario_name in ("renamed restrictive", "removed from the models"):
-            with self.subTest(scenario_name):
-                try:
-                    with self.engine.begin() as connection:
-                        first.metadata.create_all(connection)
-                        create_policies.create_policies_no_commit(first, connection)
-                    if scenario_name == "renamed restrictive":
-                        with self.engine.begin() as connection:
-                            create_policies.create_policies_no_commit(
-                                models("by_staff"), connection
-                            )
-                        later, restrict = models("by_staff", restricted=True), None
-                    else:
-                        later = Other
-                        restrict = (
-                            "CREATE POLICY none ON team_staff AS RESTRICTIVE "
-                            "FOR SELECT USING (false)"
-                        )
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore", paths.PathPolicyWarning)
-                        with self.engine.begin() as connection:
-                            Other.metadata.create_all(connection)
-                            if restrict:
-                                connection.execute(sa.text(restrict))
-                            with self.assertRaisesRegex(
-                                paths.PathAssumptionError, "staff_"
-                            ):
-                                create_policies.create_policies_no_commit(
-                                    later, connection
-                                )
-                finally:
-                    with self.engine.begin() as connection:
-                        connection.execute(
-                            sa.text(
-                                f"DROP TABLE IF EXISTS {tables}, kept_other CASCADE"
-                            )
-                        )
-
     def test_helpers_check_the_tables_their_path_left_out(self) -> None:
         """doc's staff view leaves team and staff out; a role granted the view
         reads it directly only if it may select their keys, as the subquery
@@ -1543,135 +1301,6 @@ class PolicyShapeTests(unittest.TestCase):
                         "DROP ROLE path_reader; END IF; END $$"
                     )
                 )
-
-    def test_the_policies_proving_a_path_must_be_installed(self) -> None:
-        """doc's staff view relies on team_staff's own policy to show the
-        session every team_staff row it reads; without it in the database as
-        declared (a migration that excluded the table, an ALTER POLICY), the
-        check refuses."""
-        base = test_paths._models()
-        with self.engine.begin() as connection:
-            connection.execute(
-                sa.text(
-                    "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE "
-                    "rolname = 'path_nobody') THEN CREATE ROLE path_nobody; "
-                    "END IF; END $$"
-                )
-            )
-        assumptions = paths.path_assumptions(base.metadata)
-        proving = {table: name for table, name, _ in assumptions.policies}
-        self.assertTrue(proving["team_staff"].startswith("own_"))
-        try:
-            with self.engine.begin() as connection:
-                base.metadata.create_all(connection)
-                create_policies.create_policies_no_commit(base, connection)
-            own = proving["team_staff"]
-            for change in (
-                # Altered: the same name, another expression or roles.
-                f'ALTER POLICY "{own}" ON team_staff USING (false)',
-                f'ALTER POLICY "{own}" ON team_staff TO path_nobody',
-                f'DROP POLICY "{own}" ON team_staff',
-            ):
-                with self.subTest(change), self.engine.connect() as connection:
-                    with connection.begin():
-                        # As installed, it proves the path.
-                        paths.check_path_assumptions(connection, assumptions)
-                    with connection.begin():
-                        connection.execute(sa.text(change))
-                        with self.assertRaisesRegex(
-                            paths.PathAssumptionError, "team_staff"
-                        ):
-                            paths.check_path_assumptions(connection, assumptions)
-                        connection.rollback()
-        finally:
-            with self.engine.begin() as connection:
-                connection.execute(
-                    sa.text(f"DROP TABLE {', '.join(base.metadata.tables)} CASCADE")
-                )
-
-    def test_offline_migrations_check_in_the_script(self) -> None:
-        """alembic upgrade --sql cannot check the database: the script does,
-        raising if what path policies rely on does not hold."""
-        buffer = io.StringIO()
-        context = migration.MigrationContext.configure(
-            dialect_name="postgresql",
-            opts={"as_sql": True, "output_buffer": buffer},
-        )
-        operations = typing.cast(
-            alembic_ops.RLSOp, alembic_operations.Operations(context)
-        )
-        operations.check_rls_access_set_owners(
-            [],
-            tables=[("off_parent", False)],
-            keys=[("off_child", "parent_id", "off_parent", "id")],
-            policies=[
-                (
-                    "off_parent",
-                    "proof",
-                    (
-                        f"CREATE POLICY {paths.proof_check_name('proof')} ON off_parent AS "
-                        "PERMISSIVE FOR SELECT TO PUBLIC USING (true)"
-                    ),
-                )
-            ],
-        )
-        statements = [s for s in buffer.getvalue().split(";\n") if s.strip()]
-        self.assertEqual(len(statements), 4)
-        with self.engine.begin() as connection:
-            connection.execute(sa.text("CREATE TABLE off_parent (id int PRIMARY KEY)"))
-            connection.execute(
-                sa.text(
-                    "CREATE TABLE off_child (id int PRIMARY KEY, parent_id int "
-                    "CONSTRAINT off_fk REFERENCES off_parent (id))"
-                )
-            )
-            connection.execute(
-                sa.text("CREATE POLICY proof ON off_parent FOR SELECT USING (true)")
-            )
-        try:
-
-            def run() -> None:
-                with self.engine.begin() as connection:
-                    for statement in statements:
-                        connection.exec_driver_sql(statement)
-
-            run()
-            for change, undo, message in (
-                (
-                    "ALTER TABLE off_child ALTER CONSTRAINT off_fk DEFERRABLE",
-                    "ALTER TABLE off_child ALTER CONSTRAINT off_fk NOT DEFERRABLE",
-                    "no validated, non-deferrable foreign key",
-                ),
-                (
-                    "ALTER TABLE off_parent ENABLE ROW LEVEL SECURITY",
-                    "ALTER TABLE off_parent DISABLE ROW LEVEL SECURITY",
-                    "no declared policies",
-                ),
-                (
-                    (
-                        "CREATE POLICY hide ON off_parent AS RESTRICTIVE FOR SELECT "
-                        "USING (false)"
-                    ),
-                    "DROP POLICY hide ON off_parent",
-                    "restrictive policies",
-                ),
-                (
-                    "DROP POLICY proof ON off_parent",
-                    "CREATE POLICY proof ON off_parent FOR SELECT USING (true)",
-                    "does not have",
-                ),
-            ):
-                with self.subTest(change):
-                    with self.engine.begin() as connection:
-                        connection.execute(sa.text(change))
-                    with self.assertRaisesRegex(sa.exc.DBAPIError, message):
-                        run()
-                    with self.engine.begin() as connection:
-                        connection.execute(sa.text(undo))
-                    run()
-        finally:
-            with self.engine.begin() as connection:
-                connection.execute(sa.text("DROP TABLE off_child, off_parent"))
 
     def test_helpers_are_created_in_the_current_schema(self) -> None:
         """A helper of the same name elsewhere on the search_path (which
@@ -1876,50 +1505,22 @@ class AlembicTests(unittest.TestCase):
         self._run(ops)
         self.assertEqual(len(self._helpers_schema()), 1)
 
-    def test_migrations_check_what_path_policies_rely_on(self) -> None:
-        """A migration ends by checking the access set objects' owners and
-        the path policies' assumptions: Alembic does not validate foreign
-        keys, and trusts objects it finds under the helpers' names."""
+    def test_migrations_check_the_access_set_owners(self) -> None:
+        """A migration ends by checking the access set objects' owners: it
+        would otherwise trust objects it finds under the helpers' names."""
         with self.engine.begin() as connection:
             scenario.apply_variant(connection, "baseline")
             scenario.drop_policies(connection)
         ops = self._autogenerate(scenario.build("auto"))
         check = ops[-1]
         self.assertIsInstance(check, alembic_ops.CheckAccessSetOwnersOp)
-        self.assertIn(("note", "account_id", "account", "id"), check.keys)
-        self.assertIn(("practice", True), check.tables)
         self.assertEqual({kind for kind, _, _ in check.objects}, {"FUNCTION", "VIEW"})
         self._run(ops)
         # The rendered migration carries all of it.
         rendered = autogenerate.render_python_code(
             alembic_ops_module.UpgradeOps(ops=[check])
         )
-        self.assertIn("keys=[[", rendered)
-        self.assertIn("['note', 'account_id', 'account', 'id']", rendered)
-        with self.engine.connect() as connection:
-            constraint = connection.execute(
-                sa.text(
-                    "SELECT conname FROM pg_constraint WHERE contype = 'f' "
-                    "AND conrelid = 'note'::regclass "
-                    "AND confrelid = 'account'::regclass"
-                )
-            ).scalar_one()
-        with (
-            self.assertRaisesRegex(paths.PathAssumptionError, "note.account_id"),
-            self.engine.begin() as connection,
-        ):
-            connection.execute(
-                sa.text(f"ALTER TABLE note DROP CONSTRAINT {constraint}")
-            )
-            connection.execute(
-                sa.text(
-                    f"ALTER TABLE note ADD CONSTRAINT {constraint} FOREIGN KEY "
-                    "(account_id) REFERENCES account (id) NOT VALID"
-                )
-            )
-            alembic_operations.Operations(
-                migration.MigrationContext.configure(connection)
-            ).invoke(check)
+        self.assertIn("objects=[[", rendered)
         # An object another role created under a helper's name is rejected.
         with self.engine.begin() as connection:
             connection.execute(sa.text("CREATE ROLE alembic_other"))
@@ -1945,84 +1546,6 @@ class AlembicTests(unittest.TestCase):
                 connection.execute(sa.text("DROP ROLE alembic_other"))
             with self.engine.begin() as connection:
                 scenario.drop_policies(connection)
-
-    def test_migrations_store_and_check_what_path_policies_assume(self) -> None:
-        """Migrations write each path policy's assumptions into its comment,
-        and every migration's check verifies all of them, even one whose
-        metadata no longer declares the policy (an excluded table, say)."""
-        with self.engine.begin() as connection:
-            scenario.apply_variant(connection, "baseline")
-            scenario.drop_policies(connection)
-        ops = self._autogenerate(scenario.build("auto"))
-        check = ops[-1]
-        self.assertIsInstance(check, alembic_ops.CheckAccessSetOwnersOp)
-        self.assertTrue(any(table == "note" for table, _, _ in check.comments))
-        self._run(ops)
-        with self.engine.connect() as connection:
-            marked = connection.execute(
-                sa.text(
-                    "SELECT count(*) FROM pg_policy p "
-                    "WHERE p.polrelid = 'note'::regclass "
-                    "AND starts_with(obj_description(p.oid, 'pg_policy'), :marker)"
-                ),
-                {"marker": paths.PATH_POLICY_COMMENT},
-            ).scalar_one()
-        self.assertGreater(marked, 0)
-        with (
-            self.assertRaisesRegex(paths.PathAssumptionError, "later_restriction"),
-            self.engine.begin() as connection,
-        ):
-            # note's paths (and others) leave account out; a later migration that declares
-            # nothing about them still refuses a restriction on account.
-            connection.execute(
-                sa.text(
-                    "CREATE POLICY later_restriction ON account AS RESTRICTIVE "
-                    "FOR SELECT USING (true)"
-                )
-            )
-            alembic_operations.Operations(
-                migration.MigrationContext.configure(connection)
-            ).invoke(alembic_ops.CheckAccessSetOwnersOp(()))
-
-    def test_downgrades_restore_path_policies_with_their_comments(self) -> None:
-        """A migration that drops a path policy keeps its comment, so that
-        its downgrade recreates the policy still checked."""
-        with self.engine.begin() as connection:
-            scenario.apply_variant(connection, "baseline")
-            scenario.drop_policies(connection)
-        self._run(self._autogenerate(scenario.build("auto")))
-        later = self._autogenerate(scenario.build("baseline"))
-        drops = [
-            op
-            for op in later
-            if isinstance(op, alembic_ops.DropPolicyOp) and op.comment is not None
-        ]
-        self.assertTrue(drops)
-        self.assertTrue(
-            all(
-                (op.comment or "").startswith(paths.PATH_POLICY_COMMENT) for op in drops
-            )
-        )
-        self._run(later)
-        # One that needs no helper (the downgrade would recreate those too).
-        dropped = next(op for op in drops if "rls_access_set" not in op.expr)
-        restored = dropped.reverse()
-        self.assertEqual(restored.comment, dropped.comment)
-        self._run([restored])
-        with self.engine.connect() as connection:
-            comment = connection.execute(
-                sa.text(
-                    "SELECT obj_description(p.oid, 'pg_policy') FROM pg_policy p "
-                    "WHERE p.polname = :name"
-                ),
-                {"name": restored.policy_name},
-            ).scalar_one()
-        self.assertEqual(comment, dropped.comment)
-        # Rendered into the migration, for the downgrade.
-        rendered = autogenerate.render_python_code(
-            alembic_ops_module.UpgradeOps(ops=[restored])
-        )
-        self.assertIn("comment=", rendered)
 
     def test_round_trip(self) -> None:
         with self.engine.begin() as connection:

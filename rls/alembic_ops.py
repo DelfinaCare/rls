@@ -9,7 +9,6 @@ from alembic.operations import ops as migrate_ops
 from alembic.util import DispatchPriority
 
 from . import access_set
-from . import paths
 from . import policy
 
 SUPPRESS_ALEMBIC_GENERATION_ENV_VAR = "RLS_SUPPRESS_ALEMBIC_GENERATION"
@@ -306,20 +305,14 @@ def drop_rls_access_set(
 
 @alembic_operations.Operations.register_operation("check_rls_access_set_owners")
 class CheckAccessSetOwnersOp(alembic_operations.MigrateOperation):
-    """Check, once the migration has run, what access sets and path
-    policies rely on:
+    """Check, once the migration has run, what access sets rely on:
 
     - ``views``: their owners bypass the row level security of the tables
       they read (see ``access_set.check_view_owner``);
     - ``objects``: (kind, qualified name, owner or None) of the access set
       objects, which must be owned by their owner, or by an administrator or
       the migrating role (see ``access_set.check_object_owner``): their names
-      are predictable, so another role could have created one first;
-    - ``tables``, ``keys`` and ``policies``: see ``paths.PathAssumptions``;
-    - ``comments``: (quoted table, policy name, comment) for the path
-      policies, which store what each assumes (``paths.assumptions_comment``)
-      so that it is checked for as long as the policy is installed: online,
-      every path policy in the database is checked against its comment.
+      are predictable, so another role could have created one first.
 
     Autogenerate puts it at the end of a migration that changes policies,
     row level security, access sets or foreign keys, so that it checks the
@@ -330,17 +323,9 @@ class CheckAccessSetOwnersOp(alembic_operations.MigrateOperation):
         self,
         views: typing.Sequence[str],
         objects: typing.Sequence[typing.Sequence[str | None]] = (),
-        tables: typing.Sequence[typing.Sequence[typing.Any]] = (),
-        keys: typing.Sequence[typing.Sequence[str]] = (),
-        policies: typing.Sequence[typing.Sequence[str]] = (),
-        comments: typing.Sequence[typing.Sequence[str]] = (),
     ) -> None:
         self.views = tuple(views)
         self.objects = tuple(tuple(o) for o in objects)
-        self.tables = tuple(tuple(t) for t in tables)
-        self.keys = tuple(tuple(k) for k in keys)
-        self.policies = tuple(tuple(p) for p in policies)
-        self.comments = tuple(tuple(c) for c in comments)
 
     @classmethod
     def check_rls_access_set_owners(
@@ -348,14 +333,8 @@ class CheckAccessSetOwnersOp(alembic_operations.MigrateOperation):
         operations: alembic_operations.Operations,
         views: typing.Sequence[str],
         objects: typing.Sequence[typing.Sequence[str | None]] = (),
-        tables: typing.Sequence[typing.Sequence[typing.Any]] = (),
-        keys: typing.Sequence[typing.Sequence[str]] = (),
-        policies: typing.Sequence[typing.Sequence[str]] = (),
-        comments: typing.Sequence[typing.Sequence[str]] = (),
     ) -> None:
-        operations.invoke(
-            CheckAccessSetOwnersOp(views, objects, tables, keys, policies, comments)
-        )
+        operations.invoke(CheckAccessSetOwnersOp(views, objects))
 
     def reverse(self) -> CheckAccessSetOwnersOp:
         # What a downgrade leaves is not known; it checks nothing.
@@ -367,69 +346,20 @@ def check_rls_access_set_owners(
     operations: alembic_operations.Operations,
     operation: CheckAccessSetOwnersOp,
 ) -> None:
-    assumptions = paths.PathAssumptions(
-        tables=tuple((str(t[0]), bool(t[1])) for t in operation.tables),
-        keys=tuple(
-            (str(k[0]), str(k[1]), str(k[2]), str(k[3])) for k in operation.keys
-        ),
-        policies=tuple((str(p[0]), str(p[1]), str(p[2])) for p in operation.policies),
-    )
-    comment_statements = [
-        _comment_if_exists(str(table), str(name), str(comment))
-        for table, name, comment in operation.comments  # type: ignore[misc]
+    objects = [
+        (str(kind), str(name), owner)
+        for kind, name, owner in operation.objects  # type: ignore[misc]
     ]
     if operations.migration_context.as_sql:
-        for statement in comment_statements:
-            operations.execute(_escape_colons(statement))
         # The script runs later, against a database this cannot see: it
-        # checks the same, failing with an exception.  (Path policies that
-        # are no longer declared are only checked online.)
-        objects = [
-            (str(kind), str(name), owner)
-            for kind, name, owner in operation.objects  # type: ignore[misc]
-        ]
-        for check in [
-            *access_set.owner_violations(operation.views, objects),
-            *paths.assumption_violations(assumptions),
-        ]:
+        # checks the same, failing with an exception.
+        for check in access_set.owner_violations(operation.views, objects):
             operations.execute(_escape_colons(_raise_if(*check)))
         return
     connection = operations.get_bind()
-    for statement in comment_statements:
-        connection.execute(sa.text(_escape_colons(statement)))
-    access_set.check_object_owners(
-        connection,
-        [
-            (str(kind), str(name), owner)
-            for kind, name, owner in operation.objects  # type: ignore[misc]
-        ],
-    )
+    access_set.check_object_owners(connection, objects)
     if operation.views:
         access_set.check_view_owners(connection, operation.views)
-    paths.check_path_assumptions(connection, assumptions)
-    paths.check_installed_path_policies(connection)
-
-
-def _comment_if_exists(table: str, name: str, comment: str) -> str:
-    """A statement commenting the policy ``name`` of ``table`` (a quoted
-    table name), if it exists (a migration may exclude its table)."""
-
-    def literal(text: str) -> str:
-        return "'" + text.replace("'", "''") + "'"
-
-    statement = (
-        f"COMMENT ON POLICY {policy.quote_identifier(name)} ON {table} "
-        f"IS {literal(comment)}"
-    )
-    body = (
-        "BEGIN IF EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = "
-        f"to_regclass({literal(table)}) AND polname = {literal(name)}) THEN "
-        f"EXECUTE {literal(statement)}; END IF; END"
-    )
-    tag = "rls_comment"
-    while f"${tag}$" in body:
-        tag += "_"
-    return f"DO ${tag}$ {body} ${tag}$"
 
 
 def _raise_if(
@@ -550,10 +480,6 @@ class RLSOp(typing.Protocol):
         self,
         views: typing.Sequence[str],
         objects: typing.Sequence[typing.Sequence[str | None]] = (),
-        tables: typing.Sequence[typing.Sequence[typing.Any]] = (),
-        keys: typing.Sequence[typing.Sequence[str]] = (),
-        policies: typing.Sequence[typing.Sequence[str]] = (),
-        comments: typing.Sequence[typing.Sequence[str]] = (),
     ) -> None: ...
 
     def drop_rls_access_set(
@@ -670,13 +596,7 @@ def render_check_rls_access_set_owners(
     _add_rls_imports(autogen_context)
     extra = "".join(
         f", {name}={[list(item) for item in items]!r}"
-        for name, items in (
-            ("objects", op.objects),
-            ("tables", op.tables),
-            ("keys", op.keys),
-            ("policies", op.policies),
-            ("comments", op.comments),
-        )
+        for name, items in (("objects", op.objects),)
         if items
     )
     return (
@@ -830,11 +750,8 @@ def compare_table_level(
         # are still dropped explicitly first, since they may read other
         # tables this migration drops (see reorder_policy_operations).
         if conn_table is not None:
-            comments = _path_policy_comments(connection, schemaname, tablename)
             modify_ops.ops.extend(
-                _drop_policy_op(
-                    tablename, schemaname, policy_db, comments.get(policy_db.name)
-                )
+                _drop_policy_op(tablename, schemaname, policy_db)
                 for policy_db in check_rls_policies(connection, schemaname, tablename)
             )
         return
@@ -859,7 +776,7 @@ def compare_table_level(
     # STEP 3. Get RLS policies defined in the metadata.  They are registered
     # under the table's schema-qualified name (``Table.fullname``).
     rls_policies_meta = policy.resolved_policies(metadata_table.metadata).get(
-        _qualified_name(tablename, schemaname), []
+        _qualified_name(tablename, schemaname), ()
     )
     policy.check_unique_policy_names(
         _qualified_name(tablename, schemaname), rls_policies_meta
@@ -914,43 +831,16 @@ def compare_table_level(
 
     # Step 6. Drop policies in the database that are not in the metadata
     # (including outdated versions of changed policies) before creating new ones.
-    comments = (
-        _path_policy_comments(connection, schemaname, tablename) if table_exists else {}
-    )
     for policy_db in rls_policies_db:
         if policy_db.name not in all_metadata_policy_names:
-            modify_ops.ops.append(
-                _drop_policy_op(
-                    tablename, schemaname, policy_db, comments.get(policy_db.name)
-                )
-            )
+            modify_ops.ops.append(_drop_policy_op(tablename, schemaname, policy_db))
     modify_ops.ops.extend(create_ops)
-
-
-def _path_policy_comments(
-    conn: sa.Connection, schemaname: str | None, tablename: str
-) -> dict[str, str]:
-    """The path policy comments (see ``paths.assumptions_comment``) of the
-    policies of a table, by name."""
-    rows = conn.execute(
-        sa.text(
-            "SELECT p.polname, obj_description(p.oid, 'pg_policy') "
-            "FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid "
-            "JOIN pg_namespace n ON n.oid = c.relnamespace "
-            "WHERE n.nspname = coalesce(:schema, current_schema()) "
-            "AND c.relname = :table "
-            "AND starts_with(obj_description(p.oid, 'pg_policy'), :marker)"
-        ),
-        {"schema": schemaname, "table": tablename, "marker": paths.PATH_POLICY_COMMENT},
-    ).all()
-    return {name: comment for name, comment in rows}
 
 
 def _drop_policy_op(
     tablename: str,
     schemaname: str | None,
     policy_db: policy.Policy,
-    comment: str | None = None,
 ) -> DropPolicyOp:
     return DropPolicyOp(
         table_name=tablename,
@@ -961,7 +851,6 @@ def _drop_policy_op(
         schemaname=schemaname,
         check_expr=policy_db.check_expr,
         roles=policy_db.roles,
-        comment=comment,
     )
 
 
@@ -1222,38 +1111,11 @@ def _owner_check_op(
     set_creates: typing.Sequence[CreateAccessSetOp],
     set_drops: typing.Sequence[DropAccessSetOp],
 ) -> list[migrate_ops.MigrateOperation]:
-    """The check of what access sets and path policies rely on (see
-    ``CheckAccessSetOwnersOp``), if the migration changes any of it."""
+    """The check of what access sets rely on (see ``CheckAccessSetOwnersOp``),
+    if the migration changes any of it."""
     metadatas = [m for m in _metadatas(autogen_context) if "rls_policies" in m.info]
     ddls = [ddl for m in metadatas for ddl in access_set.access_set_ddls(m)]
-    assumptions = [paths.path_assumptions(m) for m in metadatas]
-    tables = sorted({t for a in assumptions for t in a.tables})
-    keys = sorted({k for a in assumptions for k in a.keys})
-    proving = sorted({p for a in assumptions for p in a.policies})
-    comments = sorted(
-        (
-            policy.quote_table(m.tables[table].name, m.tables[table].schema),
-            name,
-            paths.assumptions_comment(assumed),
-        )
-        for m in metadatas
-        for (table, name), assumed in paths.policy_assumptions(m).items()
-        if table in m.tables
-    )
-    connection = autogen_context.connection
-    # Path policies already in the database are checked against what they
-    # assume even when the metadata declares none any more.
-    installed = (
-        connection is not None
-        and connection.execute(
-            sa.text(
-                "SELECT EXISTS (SELECT 1 FROM pg_policy p "
-                "WHERE starts_with(obj_description(p.oid, 'pg_policy'), :marker))"
-            ),
-            {"marker": paths.PATH_POLICY_COMMENT},
-        ).scalar_one()
-    )
-    if not (ddls or tables or keys or comments or installed):
+    if not ddls:
         return []
     sub_ops = [
         sub_op
@@ -1268,16 +1130,6 @@ def _owner_check_op(
         set_creates
         or set_drops
         or any(isinstance(op, _RLS_OPS) for op in sub_ops)
-        # Foreign keys, and tables (with theirs).
-        or any(
-            isinstance(
-                op,
-                migrate_ops.CreateForeignKeyOp
-                | migrate_ops.DropConstraintOp
-                | migrate_ops.AddConstraintOp,
-            )
-            for op in [*sub_ops, *top_ops]
-        )
         or any(
             isinstance(op, migrate_ops.CreateTableOp | migrate_ops.DropTableOp)
             for op in top_ops
@@ -1296,10 +1148,6 @@ def _owner_check_op(
                 (ddl.kind.value, ddl.qualified_name, access_set._owner_name(ddl))
                 for ddl in ddls
             ],
-            [list(t) for t in tables],
-            [list(k) for k in keys],
-            [list(p) for p in proving],
-            [list(c) for c in comments],
         )
     ]
 
@@ -1395,7 +1243,6 @@ class _PolicyOp(alembic_operations.MigrateOperation):
         schemaname: str | None = None,
         check_expr: str | None = None,
         roles: typing.Sequence[str] | None = None,
-        comment: str | None = None,
     ) -> None:
         self.table_name = table_name
         self.policy_type = policy_type
@@ -1405,9 +1252,6 @@ class _PolicyOp(alembic_operations.MigrateOperation):
         self.schemaname = schemaname
         self.check_expr = check_expr
         self.roles = tuple(roles) if roles is not None else None
-        # The path policy comment (what it assumes) of a dropped policy, so
-        # that a downgrade recreating it restores it and keeps it checked.
-        self.comment = comment
 
     def _kwargs(self) -> dict[str, typing.Any]:
         return {
@@ -1419,7 +1263,6 @@ class _PolicyOp(alembic_operations.MigrateOperation):
             "schemaname": self.schemaname,
             "check_expr": self.check_expr,
             "roles": self.roles,
-            "comment": self.comment,
         }
 
     def to_policy(self) -> policy.Policy:
@@ -1500,16 +1343,6 @@ def create_policy(
             operation.table_name, schemaname=operation.schemaname
         )
     )
-    if operation.comment is not None:
-        operations.execute(
-            _escape_colons(
-                _comment_if_exists(
-                    policy.quote_table(operation.table_name, operation.schemaname),
-                    operation.policy_name,
-                    operation.comment,
-                )
-            )
-        )
 
 
 @alembic_operations.Operations.implementation_for(DropPolicyOp)
@@ -1532,8 +1365,6 @@ def _render_policy_op(
         optional += f", check_expr={op.check_expr!r}"
     if op.roles is not None:
         optional += f", roles={list(op.roles)!r}"
-    if op.comment is not None:
-        optional += f", comment={op.comment!r}"
     return (
         f"typing.cast(alembic_ops.RLSOp, op).{method}("
         f"table_name={op.table_name!r}, policy_name={op.policy_name!r}, "

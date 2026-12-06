@@ -8,8 +8,10 @@ along the rest of it, which lets ``auto`` choose views and leave tables out),
 random rows (including foreign key values without a referenced row,
 persisted under ``NOT VALID`` or dropped keys, or inserted earlier in the
 transaction under deferred ones), roles with full and partial grants, and
-sometimes a database that differs from the models ("drift").  It is created
-twice in a throwaway Postgres:
+sometimes policies or row level security left in the database by hand
+("leftovers"), which ``create_policies_no_commit`` must remove (it owns the
+tables of the metadata, see the README's assumptions).  It is created twice
+in a throwaway Postgres:
 
 - ``lib``: by the library, with the strategy it chooses (``auto``), or
   ``inline`` or ``function`` for every path policy;
@@ -24,9 +26,11 @@ with exceptions that never let ``lib`` do more:
   ``lib`` may fail, or do exactly what a third database, ``ref_r3``, does:
   the hand-written policies with each path the role may not read replaced
   by ``false`` (helpers give nothing to roles without the privileges the
-  subquery over every table would need);
-- with drift, ``lib`` may refuse to create its policies
-  (``PathAssumptionError``) or do a subset of what ``ref`` does.
+  subquery over every table would need).
+
+Half the cases then deploy a later version of the policies to ``lib`` (some
+added, removed, renamed or restricting a path's tables) and compare it with
+fresh references again: nothing the first deploy created may outlive it.
 
 ``RLS_FUZZ_CASES`` (default 40) sets the number of cases, ``RLS_FUZZ_SEED``
 (default 0) the first seed; a failure names the seed and the case.
@@ -35,6 +39,7 @@ with exceptions that never let ``lib`` do more:
 import dataclasses
 import os
 import random
+import re
 import typing
 import unittest
 import warnings
@@ -131,6 +136,8 @@ class PolicySpec:
     restrictive: bool = False
     roles: tuple[str, ...] | None = None
     bypass: bool = False
+    # The policy's name is the label and its index.
+    label: str = "p"
 
     def describe(self) -> str:
         what = (
@@ -142,7 +149,7 @@ class PolicySpec:
         return (
             f"{what} {self.cmd.value} "
             f"{'restrictive' if self.restrictive else 'permissive'} "
-            f"roles={self.roles} bypass={self.bypass}"
+            f"roles={self.roles} bypass={self.bypass} label={self.label}"
         )
 
 
@@ -159,8 +166,8 @@ class Case:
     )
     # fz_r3's grants: "all", "none" or the columns it may select
     grants: dict[str, typing.Any] = dataclasses.field(default_factory=dict)
-    # (kind, table or foreign key name) or None
-    drift: tuple[str, str] | None = None
+    # (kind, table) of what is left in lib's database by hand, or None
+    leftover: tuple[str, str] | None = None
     strategy: str = "auto"
     sessions: list[dict[str, typing.Any]] = dataclasses.field(default_factory=list)
     # The policies of a later migration: the same, plus some (None: none).
@@ -182,14 +189,11 @@ class Case:
         return ["id"] if table in self.entities else ["left_id", "right_id"]
 
     def deferrable(self, fk: Fk) -> bool:
-        return fk.mode in ("deferrable", "deferred") or self.drift == (
-            "fk_deferrable",
-            fk.name,
-        )
+        return fk.mode in ("deferrable", "deferred")
 
     def describe(self) -> str:
         lines = [
-            f"seed={self.seed} strategy={self.strategy} drift={self.drift}",
+            f"seed={self.seed} strategy={self.strategy} leftover={self.leftover}",
             f"  schemas={self.schemas}",
             f"  links={[(link.name, link.left, link.right) for link in self.links]}",
         ]
@@ -204,8 +208,7 @@ class Case:
         lines.append(f"  fz_r3 grants: {self.grants}")
         for table, specs in (self.mutated or {}).items():
             for index, spec in enumerate(specs):
-                if index >= len(self.policies.get(table, [])):
-                    lines.append(f"  then {table} p{index}: {spec.describe()}")
+                lines.append(f"  then {table} p{index}: {spec.describe()}")
         return "\n".join(lines)
 
 
@@ -501,20 +504,12 @@ def generate(seed: int) -> Case:
 
     if rng.random() < 0.2:
         options: list[tuple[str, str]] = []
-        entity_fks = [fk for fk in fks if fk.child in entities]
-        options += [("fk_dropped", fk.name) for fk in entity_fks]
-        options += [
-            ("fk_not_valid", fk.name) for fk in entity_fks if fk.mode == "immediate"
-        ]
-        options += [
-            ("fk_deferrable", fk.name) for fk in entity_fks if fk.mode == "immediate"
-        ]
         options += [("restrictive", t) for t in case.tables]
         options += [("permissive", t) for t in case.tables]
         options += [
             ("rls_no_policies", t) for t in case.tables if t not in case.policies
         ]
-        case.drift = rng.choice(options)
+        case.leftover = rng.choice(options)
 
     for _ in range(6):
         dangle = rng.random() < 0.5
@@ -544,19 +539,53 @@ def generate(seed: int) -> Case:
                 "inserts": inserts,
             }
         )
-    # A later migration adding policies, applied to the same database: what
-    # the first one created (helpers, earlier versions of policies) must not
+    # A later deploy of other policies to the same database: what the first
+    # one created (helpers, policies since renamed or removed) must not
     # outlive what the second one declares.
     extra = random.Random(seed + 1_000_003)
     if extra.random() < 0.5:
         first = {table: list(specs) for table, specs in case.policies.items()}
-        for _ in range(extra.randint(1, 3)):
+        for _ in range(extra.randint(0, 3)):
             table = extra.choice(case.tables)
             for _ in range(10):
                 if _add(case, table, _policy(extra, case, table)):
                     break
         if extra.random() < 0.5:
             _mirror(extra, case)
+        declared = [t for t, specs in case.policies.items() if specs]
+        if declared and extra.random() < 0.4:
+            # Removed (the indexes after it shift: renamed too).
+            table = extra.choice(declared)
+            case.policies[table].pop(extra.randrange(len(case.policies[table])))
+            if not case.policies[table]:
+                del case.policies[table]
+        declared = [t for t, specs in case.policies.items() if specs]
+        if declared and extra.random() < 0.4:
+            table = extra.choice(declared)
+            index = extra.randrange(len(case.policies[table]))
+            case.policies[table][index] = dataclasses.replace(
+                case.policies[table][index], label="r"
+            )
+        read = sorted(
+            {
+                t
+                for specs in case.policies.values()
+                for spec in specs
+                for t in _reads(spec)
+            }
+        )
+        if read and extra.random() < 0.4:
+            # A restriction on a table paths read (left out, or by a view).
+            _add(
+                case,
+                extra.choice(read),
+                PolicySpec(
+                    "parity",
+                    cmd=extra.choice([policy.Command.all, policy.Command.select]),
+                    restrictive=True,
+                    roles=extra.choice([None, ("fz_r1",)]),
+                ),
+            )
         case.mutated, case.policies = case.policies, first
     return case
 
@@ -589,15 +618,44 @@ def _readable(case: Case, spec: PolicySpec) -> bool:
     return True
 
 
+_TABLE_WIDE = re.compile(r"has_table_privilege\(CAST\('([^']+)' AS regclass\)")
+
+
+def table_wide(base: type[orm.DeclarativeBase]) -> dict[tuple[str, int], set[str]]:
+    """For each library policy (table, index) that reads a view, the tables
+    the view requires table-wide ``SELECT`` on (it returns nothing to roles
+    without it, where the subquery needs only the columns it reads)."""
+    result: dict[tuple[str, int], set[str]] = {}
+    for fullname, policies in policy.resolved_policies(base.metadata).items():
+        for p in policies:
+            tables = {
+                found.replace('"', "").rsplit(".", 1)[-1]
+                for used in getattr(p, "access_sets", ())
+                for found in _TABLE_WIDE.findall(used.query_sql)
+            }
+            if tables:
+                index = int(p.name.rsplit("_", 1)[0][1:])
+                result[fullname.rsplit(".", 1)[-1], index] = tables
+    return result
+
+
 def reference_sql(
-    case: Case, table: str, index: int, spec: PolicySpec, for_r3: bool = False
+    case: Case,
+    table: str,
+    index: int,
+    spec: PolicySpec,
+    for_r3: bool = False,
+    wide: typing.Mapping[tuple[str, int], set[str]] | None = None,
 ) -> str:
     """The policy written by hand: the subquery over every table of the path.
 
     Columns of the policy's own table are unqualified: the subquery's tables
     have aliases.  ``for_r3``: what the library promises fz_r3 instead of
-    the error Postgres raises: a path it may not read grants nothing."""
-    if for_r3 and spec.hops and not _readable(case, spec):
+    the error Postgres raises: a path it may not read grants nothing, and
+    neither does a view (``wide``, see ``table_wide``) over a table it may
+    only read some columns of."""
+    narrow = any(case.grants[t] != "all" for t in (wide or {}).get((table, index), ()))
+    if for_r3 and ((spec.hops and not _readable(case, spec)) or narrow):
         expr = "false"
     elif spec.kind == "true":
         expr = "true"
@@ -722,7 +780,7 @@ def build_models(case: Case) -> type[orm.DeclarativeBase]:
         for index, spec in enumerate(case.policies.get(table, [])):
             common: dict[str, typing.Any] = {
                 "cmd": spec.cmd,
-                "name": f"p{index}",
+                "name": f"{spec.label}{index}",
                 "allow_bypass_rls": spec.bypass,
                 "policy_type": policy.PolicyType.restrictive
                 if spec.restrictive
@@ -842,57 +900,47 @@ def _prepare(
                     f"GRANT SELECT ({', '.join(map(_q, grant))}) ON {quoted} TO fz_r3"
                 )
             )
-    if case.drift is None:
+
+
+def _leave(connection: sa.Connection, case: Case) -> None:
+    """What is left in lib's database by hand, before the library runs."""
+    if case.leftover is None:
         return
-    kind, name = case.drift
-    drifted = next((other for other in case.fks if other.name == name), None)
-    if kind == "fk_dropped":
-        assert drifted is not None
-        _drop(connection, case, drifted)
-        _dangle(connection, case, drifted)
-    elif kind == "fk_not_valid":
-        assert drifted is not None
-        _drop(connection, case, drifted)
-        _dangle(connection, case, drifted)
-        _add_not_valid(connection, case, drifted)
-    elif kind == "fk_deferrable":
-        assert drifted is not None
+    kind, name = case.leftover
+    quoted = case.sql(name)
+    connection.execute(sa.text(f"ALTER TABLE {quoted} ENABLE ROW LEVEL SECURITY"))
+    connection.execute(sa.text(f"ALTER TABLE {quoted} FORCE ROW LEVEL SECURITY"))
+    key = _q(case.key(name)[0])
+    if kind == "restrictive":
         connection.execute(
             sa.text(
-                f"ALTER TABLE {case.sql(drifted.child)} ALTER CONSTRAINT {_q(name)} "
-                "DEFERRABLE INITIALLY IMMEDIATE"
+                f"CREATE POLICY leftover ON {quoted} AS RESTRICTIVE FOR SELECT "
+                f"USING ({key} <> 2)"
             )
         )
-    else:
-        quoted = case.sql(name)
-        connection.execute(sa.text(f"ALTER TABLE {quoted} ENABLE ROW LEVEL SECURITY"))
-        connection.execute(sa.text(f"ALTER TABLE {quoted} FORCE ROW LEVEL SECURITY"))
-        key = _q(case.key(name)[0])
-        if kind == "restrictive":
-            connection.execute(
-                sa.text(
-                    f"CREATE POLICY drift ON {quoted} AS RESTRICTIVE FOR SELECT "
-                    f"USING ({key} <> 2)"
-                )
+    elif kind == "permissive":
+        connection.execute(
+            sa.text(
+                f"CREATE POLICY leftover ON {quoted} AS PERMISSIVE FOR SELECT "
+                f"USING ({key} = 2)"
             )
-        elif kind == "permissive":
-            connection.execute(
-                sa.text(
-                    f"CREATE POLICY drift ON {quoted} AS PERMISSIVE FOR SELECT "
-                    f"USING ({key} = 2)"
-                )
-            )
+        )
 
 
 def _create_reference(
-    connection: sa.Connection, case: Case, for_r3: bool = False
+    connection: sa.Connection,
+    case: Case,
+    for_r3: bool = False,
+    wide: typing.Mapping[tuple[str, int], set[str]] | None = None,
 ) -> None:
     for table, specs in case.policies.items():
         quoted = case.sql(table)
         connection.execute(sa.text(f"ALTER TABLE {quoted} ENABLE ROW LEVEL SECURITY"))
         connection.execute(sa.text(f"ALTER TABLE {quoted} FORCE ROW LEVEL SECURITY"))
         for index, spec in enumerate(specs):
-            connection.execute(sa.text(reference_sql(case, table, index, spec, for_r3)))
+            connection.execute(
+                sa.text(reference_sql(case, table, index, spec, for_r3, wide))
+            )
 
 
 def _run(
@@ -1032,10 +1080,7 @@ def compare(
         if isinstance(expected, str):
             problems.append(f"{where}: ref failed ({expected}), lib got {got}")
             continue
-        if case.drift is not None:
-            if not set(got) <= set(expected):
-                problems.append(f"{where}: lib got {got}, ref only {expected}")
-        elif got != expected:
+        if got != expected:
             problems.append(f"{where}: lib got {got}, ref {expected}")
     return problems
 
@@ -1044,7 +1089,7 @@ def compare(
 class Stats:
     cases: int = 0
     skipped_cases: int = 0
-    rejected: int = 0
+    leftovers: int = 0
     strategies: dict[str, int] = dataclasses.field(default_factory=dict)
     left_out: int = 0
     lib_errors: int = 0
@@ -1106,26 +1151,24 @@ class PathFuzzTests(unittest.TestCase):
         base: type[orm.DeclarativeBase],
         lib_engine: sa.Engine,
         stats: Stats,
-    ) -> list[str] | None:
+    ) -> list[str]:
         """Create the policies in ``lib`` and compare it with fresh
-        references; None if the library refused (with drift)."""
+        references."""
         for policies in policy.resolved_policies(base.metadata).values():
             for p in policies:
                 for used in getattr(p, "access_sets", ()):
                     stats.strategies[used.strategy.value] = (
                         stats.strategies.get(used.strategy.value, 0) + 1
                     )
-        stats.left_out += len(paths.path_assumptions(base.metadata).keys)
+                    # A table left out needs SELECT on its key.
+                    if "has_column_privilege" in used.query_sql:
+                        stats.left_out += 1
+                if "has_column_privilege" in getattr(p, "expr", ""):
+                    stats.left_out += 1
         with lib_engine.begin() as connection:
-            try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", paths.PathPolicyWarning)
-                    create_policies.create_policies_no_commit(base, connection)
-            except paths.PathAssumptionError as error:
-                if case.drift is None:
-                    return [f"rejected without drift ({error}):\n{case.describe()}"]
-                stats.rejected += 1
-                return None
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", paths.PathPolicyWarning)
+                create_policies.create_policies_no_commit(base, connection)
             unused = connection.execute(
                 sa.text(create_policies._UNUSED_ACCESS_SETS),
                 {"marker": access_set.ACCESS_SET_MARKER},
@@ -1141,7 +1184,7 @@ class PathFuzzTests(unittest.TestCase):
                 _create_reference(connection, case)
             with r3_engine.begin() as connection:
                 _prepare(connection, case, base)
-                _create_reference(connection, case, for_r3=True)
+                _create_reference(connection, case, True, table_wide(base))
             ref = _observe(ref_engine, case)
             lib = _observe(lib_engine, case)
             ref_r3 = _observe(r3_engine, case, ("fz_r3",))
@@ -1172,10 +1215,14 @@ class PathFuzzTests(unittest.TestCase):
         try:
             with lib_engine.begin() as connection:
                 _prepare(connection, case, base)
+                _leave(connection, case)
+            stats.leftovers += case.leftover is not None
             problems = self._apply_and_compare(case, base, lib_engine, stats)
-            if problems is None or problems or case.mutated is None:
-                return problems or []
-            second = dataclasses.replace(case, policies=case.mutated, mutated=None)
+            if problems or case.mutated is None:
+                return problems
+            second = dataclasses.replace(
+                case, policies=case.mutated, mutated=None, leftover=None
+            )
             later = self._resolve(second)
             if later is None:
                 return []
@@ -1203,6 +1250,7 @@ class PathFuzzTests(unittest.TestCase):
             self.assertGreater(stats.ref_errors, 0)
             self.assertGreater(stats.inserted, 0)
             self.assertGreater(stats.reruns, 0)
+            self.assertGreater(stats.leftovers, 0)
 
 
 if __name__ == "__main__":

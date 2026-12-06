@@ -188,7 +188,7 @@ class TestRegister(unittest.TestCase):
 
         self.assertEqual(
             Base.metadata.info["rls_policies"],
-            {"parent": parent_policies, "child": child_policies},
+            {"parent": tuple(parent_policies), "child": tuple(child_policies)},
         )
         self.assertEqual(
             Base.metadata.info["rls_modes"],
@@ -223,7 +223,7 @@ class TestRegister(unittest.TestCase):
         self.assertIn(JoinedChild.__tablename__, Base.metadata.tables)
         self.assertIsNotNone(SingleChild)
         self.assertEqual(
-            Base.metadata.info["rls_policies"], {"parent": self.sample_policies}
+            Base.metadata.info["rls_policies"], {"parent": tuple(self.sample_policies)}
         )
 
     def test_single_table_inheritance_policies_raise(self) -> None:
@@ -249,7 +249,7 @@ class TestRegister(unittest.TestCase):
                 __mapper_args__ = types.MappingProxyType({"polymorphic_identity": "s"})
 
         self.assertEqual(
-            Base.metadata.info["rls_policies"], {"parent": self.sample_policies}
+            Base.metadata.info["rls_policies"], {"parent": tuple(self.sample_policies)}
         )
 
     def test_policies_from_unmapped_mixin_are_registered(self) -> None:
@@ -275,7 +275,7 @@ class TestRegister(unittest.TestCase):
         self.assertIn(Second.__tablename__, Base.metadata.tables)
         self.assertEqual(
             Base.metadata.info["rls_policies"],
-            {"first": sample_policies, "second": sample_policies},
+            {"first": tuple(sample_policies), "second": tuple(sample_policies)},
         )
 
     def test_duplicate_policy_names_raise(self) -> None:

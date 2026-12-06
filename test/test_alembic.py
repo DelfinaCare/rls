@@ -180,6 +180,8 @@ class TestAlembicOperations(unittest.TestCase):
 
         try:
             models.Item.__rls_policies__[1] = new_policy
+            # Declarations are read when registered: register them again.
+            register.base_wrapper(models.Base)
 
             dropped, created = self._pending_policy_ops()
             self.assertEqual(dropped, [old_policy_name])
@@ -192,6 +194,7 @@ class TestAlembicOperations(unittest.TestCase):
             self.assertEqual(self._pending_policy_ops(), ([], []))
         finally:
             models.Item.__rls_policies__[1] = old_policy
+            register.base_wrapper(models.Base)
             self._autogenerate_and_upgrade("restore policy name")
 
         names = self._policy_names("items")
@@ -474,6 +477,7 @@ class TestAlembicOperations(unittest.TestCase):
 
         # Dropping the policies reads their roles and checks back.
         del Note.__rls_policies__[:]
+        register.base_wrapper(RolesBase)
         drop_ops = notes_ops(RolesBase.metadata)
         drops = {
             op.policy_name: op
@@ -765,8 +769,14 @@ class TestAlembicOperations(unittest.TestCase):
         # Phase 2: declaring the policy as external results in no diff.
         item_policies = models.Item.__rls_policies__
         original_policies = list(item_policies)
-        self.addCleanup(item_policies.__setitem__, slice(None), original_policies)
+
+        def restore() -> None:
+            item_policies[:] = original_policies
+            register.base_wrapper(models.Base)
+
+        self.addCleanup(restore)
         item_policies.append(policy.ExternalPolicy(name="Legacy Policy"))
+        register.base_wrapper(models.Base)
         self.assertEqual(self._pending_policy_ops(), ([], []))
         self._autogenerate_and_upgrade("adopt legacy policy")
         self.assertEqual(self._policy_names("items"), native_names | {"Legacy Policy"})
@@ -779,6 +789,7 @@ class TestAlembicOperations(unittest.TestCase):
             name="legacy",
         )
         item_policies[-1] = native
+        register.base_wrapper(models.Base)
         self.assertEqual(self._pending_policy_ops(), (["Legacy Policy"], [native.name]))
         self._autogenerate_and_upgrade("rewrite legacy policy")
         self.assertEqual(self._policy_names("items"), native_names | {native.name})

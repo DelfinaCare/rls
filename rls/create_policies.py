@@ -1,4 +1,3 @@
-import re
 import typing
 
 import sqlalchemy
@@ -6,7 +5,6 @@ from sqlalchemy import engine
 from sqlalchemy import orm
 
 from rls import access_set as access_set_module
-from rls import paths
 from rls import policy as policy_module
 
 
@@ -21,56 +19,69 @@ def _split_table_name(
     return tablename, schemaname or None
 
 
-# The comment create_policies_no_commit marks the other policies it creates
-# with (path policies get ``paths.PATH_POLICY_COMMENT`` and their
-# assumptions), so that only its own earlier versions are dropped.
-POLICY_COMMENT = "rls_policy"
-
-
-def _created_here(comment: str | None) -> bool:
-    return comment is not None and (
-        comment == POLICY_COMMENT or comment.startswith(f"{paths.PATH_POLICY_COMMENT} ")
-    )
-
-
-def _drop_earlier_versions(
+def _drop_undeclared_policies(
     connection: engine.Connection,
     tablename: str,
     schemaname: str | None,
     policies: typing.Sequence[typing.Any],
 ) -> None:
-    hash_pattern = (
-        f"[{policy_module._POLICY_HASH_ALPHABET}]"
-        f"{{{policy_module._POLICY_HASH_LENGTH}}}"
-    )
-    current = {p.name for p in policies}
-    # Only names that end with the hash of their own definition have
-    # versions: a name given as is ("tenant_access") would make an unrelated
-    # policy ("tenant_12345678") look like an earlier version of it.
-    versions = [
-        re.compile(re.escape(p.name.rsplit("_", 1)[0]) + "_" + hash_pattern)
-        for p in policies
-        if isinstance(p, policy_module.Policy) and policy_module._is_hashed_name(p)
-    ]
+    """Drop the policies on a managed table that are not declared on it.
+
+    ``create_policies_no_commit`` owns the row level security of the tables
+    in the metadata (see the README's assumptions): an earlier version of a
+    renamed policy, or one written by hand, would otherwise keep granting
+    rows, while path proofs read only the declarations.  The names of
+    ``ExternalPolicy`` declarations are kept.
+    """
+    declared = {p.name for p in policies}
+    quoted_table = policy_module.quote_table(tablename, schemaname)
     existing = connection.execute(
         sqlalchemy.text(
-            "SELECT polname, obj_description(oid, 'pg_policy') FROM pg_policy "
-            "WHERE polrelid = to_regclass(:table)"
+            "SELECT polname FROM pg_policy WHERE polrelid = to_regclass(:table)"
         ),
-        {"table": policy_module.quote_table(tablename, schemaname)},
-    ).all()
-    quoted_table = policy_module.quote_table(tablename, schemaname).replace(":", "\\:")
-    for name, comment in existing:
-        # Only versions this function created (marked by their comment): a
-        # hand-written "tenant_internal" fits the shape of "tenant_<hash>".
-        if (
-            name in current
-            or not _created_here(comment)
-            or not any(v.fullmatch(name) for v in versions)
-        ):
+        {"table": quoted_table},
+    ).scalars()
+    for name in existing:
+        if name in declared:
             continue
-        quoted = policy_module.quote_identifier(name).replace(":", "\\:")
-        connection.execute(sqlalchemy.text(f"DROP POLICY {quoted} ON {quoted_table}"))
+        quoted = policy_module.quote_identifier(name)
+        connection.execute(
+            sqlalchemy.text(
+                f"DROP POLICY {quoted} ON {quoted_table}".replace(":", "\\:")
+            )
+        )
+
+
+def _disable_undeclared_rls(
+    connection: engine.Connection,
+    metadata: sqlalchemy.MetaData,
+    all_policies: typing.Mapping[str, typing.Sequence[typing.Any]],
+) -> None:
+    """Drop every policy of, and disable row level security on, the tables
+    of the metadata that declare no policies (any more)."""
+    for fullname, table in metadata.tables.items():
+        if all_policies.get(fullname):
+            continue
+        quoted_table = policy_module.quote_table(table.name, table.schema)
+        enabled = connection.execute(
+            sqlalchemy.text(
+                "SELECT relrowsecurity OR relforcerowsecurity FROM pg_class "
+                "WHERE oid = to_regclass(:table)"
+            ),
+            {"table": quoted_table},
+        ).scalar()
+        if enabled is None:
+            # Not created (yet).
+            continue
+        _drop_undeclared_policies(connection, table.name, table.schema, ())
+        if enabled:
+            escaped = quoted_table.replace(":", "\\:")
+            connection.execute(
+                sqlalchemy.text(f"ALTER TABLE {escaped} NO FORCE ROW LEVEL SECURITY")
+            )
+            connection.execute(
+                sqlalchemy.text(f"ALTER TABLE {escaped} DISABLE ROW LEVEL SECURITY")
+            )
 
 
 def create_policies_no_commit(
@@ -80,12 +91,13 @@ def create_policies_no_commit(
     """Enable RLS and create policies for `Base.metadata.create_all()`.
 
     ``Base`` must have been registered with ``rls.register.base_wrapper``.
-    This is idempotent: each policy is dropped (if it exists) before it is
-    created, so it can be called again to re-apply the policies.  Earlier
-    versions of the declared policies (the same name with another hash of
-    the definition) are dropped, then the access set helpers that no policy
-    uses any more; other policies that are no longer declared are not.  Transaction control is
-    left to the caller, e.g. wrap the call in ``connection.begin()``.
+    This is idempotent, so it can be called again to re-apply the policies.
+    It owns the row level security of every table in ``Base.metadata``:
+    policies that are not declared (other than ``ExternalPolicy`` names) are
+    dropped, row level security is disabled on tables that declare none,
+    and the access set helpers that no policy uses any more are dropped.
+    Transaction control is left to the caller, e.g. wrap the call in
+    ``connection.begin()``.
     """
     if "rls_policies" not in Base.metadata.info:
         raise ValueError(
@@ -93,8 +105,6 @@ def create_policies_no_commit(
             "rls.register.base_wrapper(Base) before create_policies_no_commit."
         )
     all_policies = policy_module.resolved_policies(Base.metadata)
-    # What each path policy assumes, proven again against the declarations.
-    assumed = paths.policy_assumptions(Base.metadata)
     # Policies may call these helper functions, so they are created first.
     for function in policy_module.row_visible_functions(Base.metadata):
         connection.execute(sqlalchemy.text(function.create_sql.replace(":", "\\:")))
@@ -123,10 +133,7 @@ def create_policies_no_commit(
         )
         stmt = sqlalchemy.text(f"ALTER TABLE {quoted_table} {force} ROW LEVEL SECURITY")
         connection.execute(stmt)
-        # Earlier versions of the declared policies: the same base name with
-        # another hash of the definition.  Left in place, an older, wider
-        # version would keep granting what the new one no longer does.
-        _drop_earlier_versions(connection, tablename, schemaname, rls_settings)
+        _drop_undeclared_policies(connection, tablename, schemaname, rls_settings)
         # policies (external policies are managed elsewhere)
         for policy in rls_settings:
             if isinstance(policy, policy_module.ExternalPolicy):
@@ -142,19 +149,7 @@ def create_policies_no_commit(
             connection.execute(
                 policy.render_policy(table_name=tablename, schemaname=schemaname)
             )
-            comment = (
-                paths.assumptions_comment(assumed[table, policy.name])
-                if (table, policy.name) in assumed
-                else POLICY_COMMENT
-            )
-            literal = "'" + comment.replace("'", "''") + "'"
-            connection.execute(
-                sqlalchemy.text(
-                    f"COMMENT ON POLICY {quoted_policy} ON {quoted_table} "
-                    f"IS {literal.replace(':', chr(92) + ':')}"
-                )
-            )
-    _drop_undeclared_path_policies(connection, Base.metadata, all_policies)
+    _disable_undeclared_rls(connection, Base.metadata, all_policies)
     # Once every table has its final row level security settings, including
     # views that already existed.
     access_set_module.check_view_owners(
@@ -166,47 +161,6 @@ def create_policies_no_commit(
         ],
     )
     _drop_unused_access_sets(connection, Base.metadata, helpers)
-    # Policies no longer declared are not dropped here, nor row level
-    # security disabled on tables that no longer declare any, so what path
-    # policies relied on is checked against the database.
-    paths.check_path_assumptions(connection, paths.path_assumptions(Base.metadata))
-    paths.check_installed_path_policies(connection)
-
-
-def _drop_undeclared_path_policies(
-    connection: engine.Connection,
-    metadata: sqlalchemy.MetaData,
-    all_policies: dict[str, list[typing.Any]],
-) -> None:
-    """Drop the permissive path policies this package created (marked by
-    their comment) that are no longer declared, e.g. after a rename.
-
-    Other policies that are no longer declared are kept, but a path policy
-    relied on its proof (tables left out, a view chosen), and keeping it
-    would only make ``check_installed_path_policies`` refuse a later
-    restriction on a table of its path.  Restrictive ones only restrict,
-    and stay (and are checked).
-    """
-    for fullname, table in metadata.tables.items():
-        quoted_table = policy_module.quote_table(table.name, table.schema)
-        current = {p.name for p in all_policies.get(fullname, [])}
-        leftovers = connection.execute(
-            sqlalchemy.text(
-                "SELECT p.polname FROM pg_policy p "
-                "WHERE p.polrelid = to_regclass(:table) AND p.polpermissive "
-                "AND starts_with(obj_description(p.oid, 'pg_policy'), :marker)"
-            ),
-            {"table": quoted_table, "marker": paths.PATH_POLICY_COMMENT},
-        ).scalars()
-        for name in leftovers:
-            if name in current:
-                continue
-            quoted = policy_module.quote_identifier(name)
-            connection.execute(
-                sqlalchemy.text(
-                    f"DROP POLICY {quoted} ON {quoted_table}".replace(":", "\\:")
-                )
-            )
 
 
 # The helpers this package made (marked by their comment) that nothing uses:
@@ -302,7 +256,7 @@ def _drop_unused_access_sets(
             )
             dropped = True
     # Kept only by other objects (a report view reading it, say): still
-    # callable, but no policy's assumptions cover it any more.
+    # callable, though no policy uses it any more.
     for _, identity, schema, name, dependents in connection.execute(
         sqlalchemy.text(_HELD_ACCESS_SETS),
         {"marker": access_set_module.ACCESS_SET_MARKER},
@@ -311,8 +265,7 @@ def _drop_unused_access_sets(
             continue
         raise access_set_module.AccessSetOwnerError(
             f"The access set object {identity} is no longer used by any policy, "
-            f"but {dependents} depend on it, so it stays callable without "
-            "anything checking what it relied on. Drop them (or have them read "
+            f"but {dependents} depend on it, so it stays callable. Drop them (or have them read "
             "the tables), so that it can be dropped."
         )
 

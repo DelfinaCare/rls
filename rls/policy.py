@@ -45,29 +45,27 @@ _ROLE_KEYWORDS = frozenset({"PUBLIC", "CURRENT_ROLE", "CURRENT_USER", "SESSION_U
 # have unresolved ``RelationshipPolicy`` entries to their mapper.
 _POLICIES_KEY = "rls_policies"
 RELATIONSHIP_MAPPERS_KEY = "rls_relationship_mappers"
-# ``MetaData.info`` key: the declarations each resolved table had when it was
-# resolved.  Policies declared on it later are not installed (resolving only
-# happens once), so path proofs must not rely on them.
-RESOLVED_DECLARATIONS_KEY = "rls_resolved_declarations"
-# ``MetaData.info`` key: ``declaration_fingerprint`` of each of them then.
-RESOLVED_FINGERPRINTS_KEY = "rls_resolved_fingerprints"
-# ``MetaData.info`` key: ``declaration_fingerprint`` of each policy resolving
-# made of them (what is installed), to detect it being replaced or edited.
-INSTALLED_FINGERPRINTS_KEY = "rls_installed_fingerprints"
+# ``MetaData.info`` key: the tables resolved so far, with their mappers.  A
+# registration after resolving resolves them all again (see
+# ``invalidate_resolution``), since proofs read other tables' declarations.
+RESOLVED_MAPPERS_KEY = "rls_resolved_mappers"
 
 
-def declaration_fingerprint(p: typing.Any) -> str:
-    """What a declared policy means, as text: its fields, and its context
-    value as rendered in SQL (a SQLAlchemy type can be changed in place,
-    e.g. ``DateTime.timezone``)."""
-    arg = getattr(p, "condition_arg", None)
-    rendered = (
-        None
-        if arg is None
-        else str(_wrap_rls_value_setting(arg.comparator_name, arg.type))
-    )
-    fields = p.model_dump(exclude={"condition_arg"}) if hasattr(p, "model_dump") else p
-    return repr((type(p).__name__, fields, rendered))
+def invalidate_resolution(metadata: sqlalchemy.MetaData) -> None:
+    """Make the next ``resolved_policies`` resolve every table again, from
+    its declarations: a model mapped, or a table's policies registered,
+    after resolving could change what other tables' path policies prove."""
+    resolved = metadata.info.get(RESOLVED_MAPPERS_KEY, {})
+    if not resolved:
+        return
+    declarations = metadata.info.get("rls_declared_policies", {})
+    policies = metadata.info[_POLICIES_KEY]
+    pending = metadata.info.setdefault(RELATIONSHIP_MAPPERS_KEY, {})
+    for table_name, mapper in resolved.items():
+        if table_name in declarations:
+            policies[table_name] = declarations[table_name]
+        pending.setdefault(table_name, mapper)
+    resolved.clear()
 
 
 class Command(str, enum.Enum):
@@ -386,15 +384,6 @@ def render_role(role: str) -> str:
     return quote_identifier(role)
 
 
-def _is_hashed_name(p: Policy) -> bool:
-    """Whether ``p``'s name ends with the hash of its definition (as
-    ``from_sqla`` names policies), rather than being given as is."""
-    base, sep, _ = p.name.rpartition("_")
-    return bool(sep) and p.name == _hashed_policy_name(
-        base, p.policy_type, p.cmd, p.expr, p.check_expr, p.roles
-    )
-
-
 def _hashed_policy_name(
     base_name: str,
     policy_type: PolicyType,
@@ -451,7 +440,9 @@ class Policy(pydantic.BaseModel):
     use, whose database objects are created with the policy.
     """
 
-    model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+    # Frozen: the declarations path proofs read, and the policies they
+    # install, must not change after resolving.
+    model_config = pydantic.ConfigDict(arbitrary_types_allowed=True, frozen=True)
 
     cmd: Command = Command.all
     expr: str
@@ -789,6 +780,8 @@ class ExternalPolicy(pydantic.BaseModel):
 
     ``name`` must match the policy name stored in Postgres exactly.
     """
+
+    model_config = pydantic.ConfigDict(frozen=True)
 
     name: str
 
@@ -1249,7 +1242,7 @@ def _check_no_recursion(
 
 def resolved_policies(
     metadata: sqlalchemy.MetaData,
-) -> dict[str, list[Policy | ExternalPolicy]]:
+) -> dict[str, tuple[Policy | ExternalPolicy, ...]]:
     """Return the policies registered on ``metadata``, keyed by table name.
 
     Policies declared with ``Policy.from_relationship`` are resolved first,
@@ -1297,7 +1290,7 @@ def resolved_policies(
             )
             for link_table in by_table
         }
-        link_table_policies: dict[str, list[Policy | ExternalPolicy]] = {}
+        link_table_policies: dict[str, tuple[Policy | ExternalPolicy, ...]] = {}
         for link_table in link_tables:
             stale = {
                 id(p)
@@ -1308,7 +1301,7 @@ def resolved_policies(
             for by_table in new_generated.values():
                 combined.extend(by_table.get(link_table, []))
             check_unique_policy_names(link_table, combined)
-            link_table_policies[link_table] = combined
+            link_table_policies[link_table] = tuple(combined)
         # The relationship policies check that the association tables have
         # policies, so the new ones are put in place while they resolve, and
         # the previous ones restored if anything fails.
@@ -1331,10 +1324,10 @@ def resolved_policies(
                 link_reads,
             )
             resolved = {
-                table_name: [
+                table_name: tuple(
                     p.resolve(mapper) if isinstance(p, RelationshipPolicy) else p
                     for p in policies[table_name]
-                ]
+                )
                 for table_name, mapper in pending.items()
             }
             for table_name, table_policies in resolved.items():
@@ -1348,8 +1341,8 @@ def resolved_policies(
             raise
         # Everything is valid: store the result.
         modes = metadata.info.setdefault("rls_modes", {})
-        for link_table, combined in link_table_policies.items():
-            if combined:
+        for link_table, stored in link_table_policies.items():
+            if stored:
                 modes.setdefault(link_table, DEFAULT_RLS_MODE)
             else:
                 policies.pop(link_table, None)
@@ -1359,20 +1352,7 @@ def resolved_policies(
             functions_by.pop(table_name, None)
         generated_by.update(new_generated)
         functions_by.update(new_functions)
-        snapshots = metadata.info.setdefault(RESOLVED_DECLARATIONS_KEY, {})
-        fingerprints = metadata.info.setdefault(RESOLVED_FINGERPRINTS_KEY, {})
-        for table_name in pending:
-            snapshots[table_name] = tuple(policies[table_name])
-            fingerprints[table_name] = tuple(
-                declaration_fingerprint(p) for p in policies[table_name]
-            )
-        installed_fingerprints = metadata.info.setdefault(
-            INSTALLED_FINGERPRINTS_KEY, {}
-        )
-        for table_name, table_policies in resolved.items():
-            installed_fingerprints[table_name] = tuple(
-                declaration_fingerprint(p) for p in table_policies
-            )
+        metadata.info.setdefault(RESOLVED_MAPPERS_KEY, {}).update(pending)
         policies.update(resolved)
         pending.clear()
     return policies
