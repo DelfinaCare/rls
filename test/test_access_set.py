@@ -192,7 +192,8 @@ class RenderTests(unittest.TestCase):
                 self.assertNotIn(f"AND {SETTING} IS NOT NULL", used.query_sql)
                 self.assertIn(f"WHERE CASE WHEN ({SETTING} IS NOT NULL", used.query_sql)
                 self.assertIn(
-                    "THEN rls_access_set_keys.set_key END IS DISTINCT FROM NULL", used.query_sql
+                    "THEN rls_access_set_keys.set_key END IS DISTINCT FROM NULL",
+                    used.query_sql,
                 )
                 expr = _policy(used).expr
                 self.assertIn(f"OR ({SETTING} IS NOT NULL AND ", expr)
