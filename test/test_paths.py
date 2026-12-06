@@ -378,6 +378,36 @@ class StrategyTests(unittest.TestCase):
         (doc,) = _resolved(base, "doc").values()
         self.assertEqual(_strategies(doc), [access_set.Strategy.view])
 
+    def test_public_policies_prove_policies_for_every_role(self) -> None:
+        """roles=["PUBLIC"] applies to everyone, like no roles."""
+
+        def team_staff_policies() -> list[typing.Any]:
+            return [
+                policy.Policy.from_path(
+                    "staff", condition_arg=STAFF_ID, roles=["PUBLIC"]
+                )
+            ]
+
+        for roles in (None, ["app_user"]):
+            with self.subTest(roles=roles):
+
+                def doc_policies(
+                    roles: list[str] | None = roles,
+                ) -> list[typing.Any]:
+                    return [
+                        policy.Policy.from_path(
+                            "member",
+                            "team",
+                            "staff",
+                            condition_arg=STAFF_ID,
+                            roles=roles,
+                        )
+                    ]
+
+                base = _models(team_staff_policies, doc_policies)
+                (doc,) = _resolved(base, "doc").values()
+                self.assertEqual(_strategies(doc), [access_set.Strategy.view])
+
     def test_policies_for_the_current_user_prove_nothing(self) -> None:
         """TO CURRENT_USER names the role that created each policy, which
         may differ between them, so it covers no other policy's roles."""

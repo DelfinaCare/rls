@@ -642,10 +642,11 @@ class Policy(pydantic.BaseModel):
         ``Policy.from_path("author", condition_arg=owner_id,
         column="owner_id")`` makes a book accessible when
         ``Author.owner_id`` equals the context value ``owner_id``.  With no
-        path, the table's own ``column`` is compared.  Like
-        ``from_relationship(..., condition_arg=...)``, the policy follows the
-        rows on the path, not what the session may see of the tables in
-        between.
+        path, the table's own ``column`` is compared.  The policy grants what
+        the subquery over every table of the path grants, each table read
+        under its own policies (unlike ``from_relationship(...,
+        condition_arg=...)``, which ignores them): a table is only left out,
+        or read through a view, when that cannot change the result.
 
         ``strategy`` (an ``rls.access_set.Strategy``) defaults to choosing one
         from the path (see ``rls.paths``): a comparison on the row itself

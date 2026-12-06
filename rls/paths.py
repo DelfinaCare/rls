@@ -564,7 +564,8 @@ class PathPolicy(policy.RelationshipPolicy):
         applies to.  CURRENT_USER and the like name the role that created
         the policy, which may differ between policies (and migrations), so
         they cover nothing."""
-        if roles is None:
+        if roles is None or any(role.upper() == "PUBLIC" for role in roles):
+            # PUBLIC applies to every role, like no roles.
             return True
         if any(role.upper() in _CONTEXT_ROLES for role in roles):
             return False
