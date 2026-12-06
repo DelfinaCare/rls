@@ -1072,7 +1072,13 @@ def compare(
                 problems.append(f"{where}: lib got {got}, ref only {expected}")
             continue
         if isinstance(got, str):
-            if not isinstance(expected, str):
+            # fz_r3 may also fail where ref_r3 does: a view over a table it
+            # may only read some columns of gives it no keys, so a check
+            # fails (a row level security violation is also 42501).
+            if not isinstance(expected, str) and not (
+                role == "fz_r3"
+                and isinstance(ref_r3[index, role, table, operation], str)
+            ):
                 problems.append(f"{where}: lib failed ({got}), ref got {expected}")
             continue
         if role == "fz_r3":
