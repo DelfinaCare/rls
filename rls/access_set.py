@@ -1,0 +1,593 @@
+"""Access sets: cross-table policy subqueries scoped to the session.
+
+A policy such as "staff can see the rows of their practices' patients" reads
+other tables, and Postgres applies those tables' own policies inside the
+policy's subquery, recursively.  Every statement on the table then plans that
+whole tree, which can take far longer than running the statement.
+
+A ``AccessSet`` declares such a subquery once, as the set of keys the
+session identity (its context values) gives access to, and lets the policy
+test membership with ``access_set.contains(column)``.  Its ``strategy`` decides
+how that is written:
+
+``Strategy.inline``
+    A correlated ``EXISTS`` in the policy itself, as a hand-written policy
+    would be.  No database object.
+``Strategy.function``
+    ``column IN (SELECT <function>())``: the set is computed by a
+    ``STABLE`` SQL function, planned separately from the statement and run
+    once per statement.  Cheap to plan; it materializes the whole set.
+``Strategy.view``
+    ``EXISTS (SELECT 1 FROM <view> WHERE <view>.set_key = column)``: a
+    ``security_barrier`` view the planner inlines, so the access set remains an
+    index probe per row.  The view reads the tables with its owner's
+    privileges, so it only avoids the nested policies if its owner is not
+    subject to them.
+
+See the README ("Access sets") for when to use which.
+"""
+
+import dataclasses
+import enum
+import hashlib
+import json
+import re
+import typing
+from collections import abc
+
+import sqlalchemy
+from sqlalchemy import sql
+from sqlalchemy.ext import compiler as sa_compiler
+from sqlalchemy.sql import elements
+from sqlalchemy.sql import selectable
+from sqlalchemy.sql import visitors
+
+from rls import policy
+
+ACCESS_SET_MARKER = "rls_access_set "
+_OBJECT_PREFIX = "rls_access_set_"
+_HASH_LENGTH = 8
+_NAME_PATTERN = re.compile(r"[a-z_][a-z0-9_]*")
+# The name of the view's single column.  It never meets a column of the
+# policy's table: the policy compares it with a table-qualified column.
+VIEW_KEY_COLUMN = "set_key"
+
+
+class Strategy(str, enum.Enum):
+    inline = "INLINE"
+    function = "FUNCTION"
+    view = "VIEW"
+
+
+class AccessSetKind(str, enum.Enum):
+    function = "FUNCTION"
+    view = "VIEW"
+
+
+def _quote_schema(schema: str) -> str:
+    return policy._IDENTIFIER_PREPARER.quote_schema(schema)
+
+
+def _sql_string(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+@dataclasses.dataclass(frozen=True)
+class AccessSetDDL:
+    """The statements that create and drop an access set's database object.
+
+    ``create`` does not include the ``COMMENT`` that marks the object as
+    managed by this package; ``statements`` does.  The comment stores
+    ``create`` and ``drop``, so a helper found in the database can be dropped
+    and recreated (e.g. by a migration's downgrade) without its declaration.
+    """
+
+    kind: AccessSetKind
+    name: str
+    schema: str | None
+    create: tuple[str, ...]
+    drop: str
+
+    @property
+    def qualified_name(self) -> str:
+        quoted = policy.quote_identifier(self.name)
+        if self.schema is None:
+            return quoted
+        return f"{_quote_schema(self.schema)}.{quoted}"
+
+    @property
+    def comment_target(self) -> str:
+        if self.kind is AccessSetKind.function:
+            return f"FUNCTION {self.qualified_name}()"
+        return f"VIEW {self.qualified_name}"
+
+    @property
+    def comment(self) -> str:
+        return ACCESS_SET_MARKER + json.dumps(
+            {
+                "kind": self.kind.value,
+                "name": self.name,
+                "schema": self.schema,
+                "create": list(self.create),
+                "drop": self.drop,
+            },
+            sort_keys=True,
+        )
+
+    @property
+    def statements(self) -> tuple[str, ...]:
+        comment = f"COMMENT ON {self.comment_target} IS {_sql_string(self.comment)}"
+        return (self.create[0], comment, *self.create[1:])
+
+    def in_schema(self, schema: str) -> AccessSetDDL:
+        """The same helper, qualified with the schema it was found in.
+
+        A helper declared without a schema is created in, and named in its
+        statements by, the connection's current schema; replaying them from
+        another search_path would target another schema.
+        """
+        if self.schema is not None:
+            return self
+        unqualified = policy.quote_identifier(self.name)
+        qualified = AccessSetDDL(self.kind, self.name, schema, ("",), "").qualified_name
+
+        def qualify(statement: str) -> str:
+            return statement.replace(unqualified, qualified)
+
+        return AccessSetDDL(
+            self.kind,
+            self.name,
+            schema,
+            tuple(qualify(statement) for statement in self.create),
+            qualify(self.drop),
+        )
+
+    @classmethod
+    def from_comment(cls, comment: str | None) -> AccessSetDDL | None:
+        """Read the helper described by a comment written by ``comment``."""
+        if comment is None or not comment.startswith(ACCESS_SET_MARKER):
+            return None
+        try:
+            data = json.loads(comment[len(ACCESS_SET_MARKER) :])
+            return cls(
+                kind=AccessSetKind(data["kind"]),
+                name=data["name"],
+                schema=data["schema"],
+                create=tuple(data["create"]),
+                drop=data["drop"],
+            )
+        except ValueError, KeyError, TypeError:
+            return None
+
+
+@dataclasses.dataclass(frozen=True)
+class AccessSet:
+    """A set of keys that the session's context values give access to.
+
+    Build it with ``AccessSet.from_sqla`` and use it in a policy
+    expression with ``contains``.
+    """
+
+    name: str
+    strategy: Strategy
+    query_sql: str
+    key_type: str
+    comparator_names: tuple[str, ...]
+    security_definer: bool = False
+    owner: str | None = None
+    grant_to: tuple[str, ...] = ("PUBLIC",)
+    schema: str | None = None
+    # The query (its key labeled VIEW_KEY_COLUMN), to build the EXISTS of the
+    # inline strategy.
+    # Excluded from comparisons: ``==`` on SQL expressions builds SQL.
+    query: selectable.Select = dataclasses.field(
+        compare=False, repr=False, kw_only=True
+    )
+
+    @classmethod
+    def from_sqla(
+        cls,
+        name: str,
+        query: abc.Callable[..., selectable.Select],
+        condition_args: abc.Sequence[policy.ConditionArg],
+        strategy: Strategy | str = Strategy.function,
+        *,
+        security_definer: bool = False,
+        owner: str | None = None,
+        grant_to: abc.Sequence[str] = ("PUBLIC",),
+        schema: str | None = None,
+    ) -> AccessSet:
+        """Declare an access set.
+
+        ``query`` receives the context values of ``condition_args`` (in
+        order) and returns a ``SELECT`` of exactly one column: the keys the
+        session can access, e.g. the ids of the patients of the current
+        provider's practices.  It must filter on the context values, and
+        should return only what the policies of the tables it reads would
+        let the session see (see the README).  An access set returns no keys
+        while any of its context values is unset.
+
+        ``name`` is a lowercase identifier.  The database object is named
+        ``rls_access_set_<name>_<hash>``, where the hash covers its whole
+        definition, so changing the access set renames it and the policies that
+        use it.
+
+        ``security_definer`` (function strategy only) runs the function with
+        its owner's privileges.  ``owner`` (function and view strategies)
+        makes the given role the helper's owner; the role running the DDL
+        must be a member of it.  ``grant_to`` lists the roles that may
+        execute the function or select from the view: every role that
+        queries a table whose policies use the access set needs it.  ``schema``
+        is the schema of the helper; by default it is created in, and its
+        tables resolved from, the connection's ``search_path``, like the
+        policies.
+        """
+        strategy = Strategy(strategy)
+        if not _NAME_PATTERN.fullmatch(name):
+            raise ValueError(
+                f"Access set name {name!r} must be a lowercase identifier "
+                "(letters, digits and underscores)"
+            )
+        if not condition_args:
+            raise ValueError(
+                f"Access set {name!r} has no condition_args: a session "
+                "access set must be scoped to the session's context values"
+            )
+        if isinstance(grant_to, str):
+            raise TypeError("grant_to must be a sequence of role names, not a string")
+        if not grant_to:
+            raise ValueError(
+                "grant_to must not be empty: every role that queries a table "
+                "whose policies use the access set needs access to it"
+            )
+        if security_definer and strategy is not Strategy.function:
+            raise ValueError("security_definer is only supported by Strategy.function")
+        if owner is not None and strategy is Strategy.inline:
+            raise ValueError("owner is not supported by Strategy.inline")
+        values = [
+            policy._wrap_rls_value_setting(arg.comparator_name, arg.type)
+            for arg in condition_args
+        ]
+        select = query(*values)
+        if not isinstance(select, selectable.Select):
+            raise TypeError(
+                f"The query of access set {name!r} must return a "
+                f"sqlalchemy Select, not {type(select).__name__}"
+            )
+        if len(select.selected_columns) != 1:
+            raise ValueError(
+                f"The query of access set {name!r} must select exactly one "
+                f"column (the key), not {len(select.selected_columns)}"
+            )
+        key = select.selected_columns[0]
+        key_type = key.type
+        if isinstance(key_type, sqlalchemy.types.NullType):
+            raise TypeError(
+                f"The key column of access set {name!r} has no type; "
+                "select a typed column or cast it"
+            )
+        # The access set matches nothing while a context value is unset.  The
+        # check has no column references, so Postgres evaluates it once,
+        # before the rest of the query (a "One-Time Filter"), and skips the
+        # query when it fails.  This also keeps index scans from seeing the
+        # NULL (e.g. GIN rejects some array searches containing NULLs).
+        guards = [value.is_not(None) for value in values]
+        plain = (
+            isinstance(key, sqlalchemy.ColumnClause)
+            and isinstance(key.table, sqlalchemy.TableClause)
+            and _is_plain(select)
+        )
+        select = select.where(*guards)
+        select = select.with_only_columns(
+            key.label(VIEW_KEY_COLUMN), maintain_column_froms=True
+        )
+        if not plain:
+            # The query may aggregate (an aggregate without GROUP BY returns
+            # a row even when WHERE removes every input row), so its result
+            # is checked too.
+            inner = select.subquery("rls_access_set_query")
+            select = sqlalchemy.select(inner.c[VIEW_KEY_COLUMN]).where(*guards)
+        if access_sets_in(select):
+            raise ValueError(
+                f"The query of access set {name!r} uses another session "
+                "access set; nested access sets are not supported. Write the inner "
+                "condition into the query instead."
+            )
+        query_sql = str(
+            select.compile(
+                dialect=policy._POSTGRES_DIALECT,
+                compile_kwargs={"literal_binds": True},
+            )
+        )
+        comparator_names = tuple(
+            dict.fromkeys(arg.comparator_name for arg in condition_args)
+        )
+        return cls(
+            name=name,
+            strategy=strategy,
+            query_sql=query_sql,
+            key_type=key_type.compile(dialect=policy._POSTGRES_DIALECT),
+            comparator_names=comparator_names,
+            security_definer=security_definer,
+            owner=owner,
+            grant_to=tuple(grant_to),
+            schema=schema,
+            query=select,
+        )
+
+    @property
+    def object_name(self) -> str | None:
+        """The name of the database object, or None for ``Strategy.inline``."""
+        if self.strategy is Strategy.inline:
+            return None
+        definition = json.dumps(
+            [
+                self.strategy.value,
+                self.query_sql,
+                self.key_type,
+                self.security_definer,
+                self.owner,
+                sorted(self.grant_to),
+                self.schema,
+            ]
+        )
+        digest = hashlib.sha256(definition.encode()).hexdigest()[:_HASH_LENGTH]
+        keep = policy._MAX_IDENTIFIER_BYTES - _HASH_LENGTH - 1
+        base = f"{_OBJECT_PREFIX}{self.name}".encode()[:keep].decode(errors="ignore")
+        return f"{base}_{digest}"
+
+    @property
+    def ddl(self) -> AccessSetDDL | None:
+        """The statements that create and drop the database object."""
+        name = self.object_name
+        if name is None:
+            return None
+        kind = (
+            AccessSetKind.function
+            if self.strategy is Strategy.function
+            else AccessSetKind.view
+        )
+        skeleton = AccessSetDDL(kind, name, self.schema, ("",), "")
+        target = skeleton.comment_target
+        roles = ", ".join(policy.render_role(role) for role in self.grant_to)
+        if kind is AccessSetKind.function:
+            # A SQL-standard body (BEGIN ATOMIC) is parsed when the function
+            # is created, so its tables and functions are resolved then, as
+            # in views and policies, and not on the caller's search_path.
+            # The search_path is pinned all the same.
+            security = " SECURITY DEFINER" if self.security_definer else ""
+            create = [
+                (
+                    f"CREATE FUNCTION {skeleton.qualified_name}() "
+                    f"RETURNS SETOF {self.key_type} LANGUAGE sql STABLE "
+                    f"PARALLEL SAFE{security} SET search_path = pg_catalog, pg_temp\n"
+                    f"BEGIN ATOMIC\n{self.query_sql};\nEND"
+                ),
+                f"REVOKE ALL ON {target} FROM PUBLIC",
+                _revoke_inherited(kind, skeleton.qualified_name),
+                f"GRANT EXECUTE ON {target} TO {roles}",
+            ]
+            drop = f"DROP FUNCTION IF EXISTS {skeleton.qualified_name}()"
+        else:
+            create = [
+                (
+                    f"CREATE VIEW {skeleton.qualified_name} "
+                    f"({policy.quote_identifier(VIEW_KEY_COLUMN)}) "
+                    f"WITH (security_barrier) AS\n{self.query_sql}"
+                ),
+                _revoke_inherited(kind, skeleton.qualified_name),
+                f"GRANT SELECT ON {skeleton.qualified_name} TO {roles}",
+            ]
+            drop = f"DROP VIEW IF EXISTS {skeleton.qualified_name}"
+        if self.owner is not None:
+            create.append(f"ALTER {target} OWNER TO {policy.render_role(self.owner)}")
+        return AccessSetDDL(kind, name, self.schema, tuple(create), drop)
+
+    def contains(self, column: elements.ColumnElement) -> elements.ColumnElement:
+        """Whether ``column`` (of the policy's table) is one of the keys.
+
+        ``column`` must be bound to the table the policy is on, so that it is
+        rendered qualified with the table's name, e.g.
+        ``sqlalchemy.table("notes", sqlalchemy.column("account_id")).c.account_id``
+        or ``Note.__table__.c.account_id``.  The policy is compiled before it
+        is attached to a table, so an unbound column would not be correlated
+        with the policy's row.
+        """
+        table = getattr(column, "table", None)
+        column_name = getattr(column, "name", None)
+        if not isinstance(table, sqlalchemy.TableClause) or column_name is None:
+            raise ValueError(
+                f"Access set {self.name!r}: contains() needs a column bound "
+                "to the policy's table, e.g. sqlalchemy.table('notes', "
+                "sqlalchemy.column('account_id')).c.account_id"
+            )
+        return _Membership(self._membership(table, column_name, column.type), self)
+
+    def _membership(
+        self,
+        table: sqlalchemy.TableClause,
+        column_name: str,
+        column_type: typing.Any,
+    ) -> elements.ColumnElement:
+        outer = sql.literal_column(
+            f"{policy.quote_table(table.name, table.schema)}."
+            f"{policy.quote_identifier(column_name)}",
+            type_=column_type,
+        )
+        match self.strategy:
+            case Strategy.inline:
+                key = self.query.selected_columns[0]
+                key = getattr(key, "element", key)
+                # The policy's column is qualified with its table's name only,
+                # so any table or alias of that name in the query, whatever
+                # its schema, would capture the reference.
+                names = _from_names(self.query)
+                if (
+                    isinstance(key, sqlalchemy.ColumnClause)
+                    and isinstance(key.table, sqlalchemy.TableClause)
+                    and table.name not in names
+                    and _is_plain(self.query)
+                ):
+                    # The correlated EXISTS a policy would be written with.
+                    return (
+                        self.query.with_only_columns(
+                            sql.literal_column("1"), maintain_column_froms=True
+                        )
+                        .where(key == outer)
+                        .exists()
+                    )
+                # Otherwise a derived table, which costs more to plan: the
+                # policy's column cannot resolve to a table the query reads,
+                # a set-returning key (e.g. unnest()) stays out of WHERE, and
+                # the comparison applies after LIMIT, GROUP BY, DISTINCT...
+                # The alias must not be the policy table's name either.
+                alias = f"{_OBJECT_PREFIX}{self.name}"
+                if alias == table.name:
+                    alias = f"{_OBJECT_PREFIX}q_{self.name}"
+                alias = alias.encode()[: policy._MAX_IDENTIFIER_BYTES].decode(
+                    errors="ignore"
+                )
+                derived = self.query.subquery(alias)
+                return (
+                    sqlalchemy.select(sql.literal_column("1"))
+                    .select_from(derived)
+                    .where(derived.c[VIEW_KEY_COLUMN] == outer)
+                    .exists()
+                )
+            case Strategy.function:
+                ddl = typing.cast(AccessSetDDL, self.ddl)
+                # IN is NULL rather than false when the set or the column
+                # holds NULLs; EXISTS (the other strategies) is false.  The
+                # same answer keeps a negated access set equivalent.
+                return sql.func.coalesce(
+                    outer.in_(
+                        sqlalchemy.select(
+                            sql.literal_column(
+                                f"{ddl.qualified_name}()", type_=column_type
+                            )
+                        )
+                    ),
+                    sql.false(),
+                    type_=sqlalchemy.Boolean,
+                )
+            case Strategy.view:
+                ddl = typing.cast(AccessSetDDL, self.ddl)
+                view = sqlalchemy.table(
+                    ddl.name,
+                    sqlalchemy.column(VIEW_KEY_COLUMN, column_type),
+                    schema=ddl.schema,
+                )
+                return (
+                    sqlalchemy.select(sql.literal_column("1"))
+                    .select_from(view)
+                    .where(view.c[VIEW_KEY_COLUMN] == outer)
+                    .exists()
+                )
+        raise AssertionError(self.strategy)
+
+
+def _from_names(query: selectable.Select) -> set[str]:
+    """The names of every table, alias, subquery and CTE the query uses, at
+    any depth: a reference qualified with one of them resolves to it."""
+    return {
+        element.name
+        for element in visitors.iterate(query)
+        if isinstance(element, selectable.NamedFromClause)
+    }
+
+
+def _is_plain(query: selectable.Select) -> bool:
+    """Whether a condition added to ``query``'s WHERE clause selects the same
+    rows as one applied to its result."""
+    return (
+        query._limit_clause is None
+        and query._offset_clause is None
+        and query._fetch_clause is None
+        and not query._group_by_clauses
+        and query._having_criteria == ()
+        and not query._distinct
+        and not query._distinct_on
+    )
+
+
+def _revoke_inherited(kind: AccessSetKind, qualified_name: str) -> str:
+    """Revoke what the helper got from default privileges (ALTER DEFAULT
+    PRIVILEGES), so that only ``grant_to`` can use it."""
+    if kind is AccessSetKind.function:
+        catalog, acl, owner, cast, object_kind = (
+            "pg_proc",
+            "proacl",
+            "proowner",
+            "regprocedure",
+            "FUNCTION",
+        )
+        literal = _sql_string(f"{qualified_name}()")
+    else:
+        catalog, acl, owner, cast, object_kind = (
+            "pg_class",
+            "relacl",
+            "relowner",
+            "regclass",
+            "TABLE",
+        )
+        literal = _sql_string(qualified_name)
+    return (
+        "DO $rls_revoke$ DECLARE r record; BEGIN "
+        f"FOR r IN SELECT DISTINCT a.grantee FROM {catalog} o, aclexplode(o.{acl}) a "
+        f"WHERE o.oid = {literal}::{cast} AND a.grantee <> o.{owner} LOOP "
+        f"EXECUTE format('REVOKE ALL ON {object_kind} %s FROM %s', "
+        f"{literal}::{cast}, CASE WHEN r.grantee = 0 THEN 'PUBLIC' "
+        "ELSE quote_ident(pg_get_userbyid(r.grantee)) END); "
+        "END LOOP; END $rls_revoke$"
+    )
+
+
+class _Membership(elements.ColumnElement[bool]):
+    """The expression ``AccessSet.contains`` returns: it renders as the
+    access set's membership test and records the access set, so that a policy using
+    it (even when built outside the policy's lambda) creates its helper."""
+
+    __visit_name__ = "rls_access_set_membership"
+    inherit_cache = False
+    _traverse_internals: visitors._TraverseInternalsType = [  # noqa: RUF012
+        ("element", visitors.InternalTraversal.dp_clauseelement)
+    ]
+
+    def __init__(self, element: elements.ColumnElement, access_set: AccessSet) -> None:
+        self.element = element.self_group()
+        self.access_set = access_set
+        self.type = sqlalchemy.Boolean()
+
+
+@sa_compiler.compiles(_Membership)
+def _compile_membership(
+    element: _Membership, compiler: typing.Any, **kw: typing.Any
+) -> str:
+    return compiler.process(element.element, **kw)
+
+
+def access_sets_in(clause: elements.ClauseElement) -> tuple[AccessSet, ...]:
+    """The access sets an expression uses, in order, once each."""
+    return tuple(
+        dict.fromkeys(
+            element.access_set
+            for element in visitors.iterate(clause)
+            if isinstance(element, _Membership)
+        )
+    )
+
+
+def used_access_sets(metadata: sqlalchemy.MetaData) -> list[AccessSet]:
+    """The access sets with a database object used by the policies of ``metadata``."""
+    found: dict[str, AccessSet] = {}
+    for policies in policy.resolved_policies(metadata).values():
+        for p in policies:
+            for used in getattr(p, "access_sets", ()):
+                ddl = used.ddl
+                if ddl is not None:
+                    found.setdefault(ddl.qualified_name, used)
+    return list(found.values())
+
+
+def access_set_ddls(metadata: sqlalchemy.MetaData) -> list[AccessSetDDL]:
+    return [typing.cast(AccessSetDDL, used.ddl) for used in used_access_sets(metadata)]

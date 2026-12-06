@@ -2,6 +2,7 @@ import sqlalchemy
 from sqlalchemy import engine
 from sqlalchemy import orm
 
+from rls import access_set as access_set_module
 from rls import policy as policy_module
 
 
@@ -37,6 +38,8 @@ def create_policies_no_commit(
     # Policies may call these helper functions, so they are created first.
     for function in policy_module.row_visible_functions(Base.metadata):
         connection.execute(sqlalchemy.text(function.create_sql.replace(":", "\\:")))
+    for ddl in access_set_module.access_set_ddls(Base.metadata):
+        create_access_set(connection, ddl)
     for table, rls_settings in all_policies.items():
         if not rls_settings:
             continue
@@ -74,3 +77,33 @@ def create_policies_no_commit(
             connection.execute(
                 policy.render_policy(table_name=tablename, schemaname=schemaname)
             )
+
+
+def create_access_set(
+    connection: engine.Connection, ddl: access_set_module.AccessSetDDL
+) -> None:
+    """Create an access set's database object unless it already exists.
+
+    Its name covers its whole definition, so an existing object of that name
+    is already up to date.  Helpers that are no longer used are not dropped.
+    """
+    # A helper without a schema is created in the current schema; one of
+    # the same name elsewhere on the search_path reads other tables.
+    catalog, namespace, extra = (
+        ("pg_proc", "pronamespace", "proname = :name AND pronargs = 0")
+        if ddl.kind is access_set_module.AccessSetKind.function
+        else ("pg_class", "relnamespace", "relname = :name AND relkind = 'v'")
+    )
+    schema = "current_schema()" if ddl.schema is None else ":schema"
+    exists = connection.execute(
+        sqlalchemy.text(
+            f"SELECT EXISTS (SELECT 1 FROM {catalog} o "
+            f"JOIN pg_namespace n ON n.oid = o.{namespace} "
+            f"WHERE n.nspname = {schema} AND {extra})"
+        ),
+        {"name": ddl.name, "schema": ddl.schema},
+    ).scalar_one()
+    if exists:
+        return
+    for statement in ddl.statements:
+        connection.execute(sqlalchemy.text(statement.replace(":", "\\:")))

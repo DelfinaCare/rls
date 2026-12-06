@@ -101,7 +101,7 @@ class RowVisibleFunction:
     the session can see the row of ``table_name`` whose ``column_name``
     equals the argument.
 
-    It is a plain (``SECURITY INVOKER``) function, so the lookup applies the
+    It is a plain (``SECURITY INVOKER``) function, so the access set applies the
     table's own RLS policies.  Postgres rejects a policy that reads a table
     whose policies read the policy's table back (as an association table and
     the model whose relationship policy reads it do), even when nothing would
@@ -300,6 +300,26 @@ def compile_sqla_expr(
 
     Returns the compiled SQL expression string.
     """
+    return _compile(_build_sqla_expr(expr, condition_args, allow_bypass_rls))
+
+
+def _compile(clause_element: elements.ClauseElement) -> str:
+    # Compile for PostgreSQL: the generic dialect renders some types with
+    # names Postgres does not have or that do not round-trip the value (e.g.
+    # DateTime as DATETIME, Uuid as CHAR(32)).
+    return str(
+        clause_element.compile(
+            dialect=_POSTGRES_DIALECT, compile_kwargs={"literal_binds": True}
+        )
+    )
+
+
+def _build_sqla_expr(
+    expr: typing.Callable[..., elements.ColumnElement],
+    condition_args: list[ConditionArg] | None,
+    allow_bypass_rls: bool = True,
+) -> elements.ColumnElement:
+    """Validate a custom expression and build the policy's expression."""
 
     condition_args_length = len(condition_args) if condition_args is not None else 0
     lambda_args_length = len(inspect.signature(expr).parameters)
@@ -326,15 +346,7 @@ def compile_sqla_expr(
             _wrap_rls_value_setting(BYPASS_RLS_SETTING, sqlalchemy.Boolean),
             clause_element,
         )
-
-    # Compile for PostgreSQL: the generic dialect renders some types with
-    # names Postgres does not have or that do not round-trip the value (e.g.
-    # DateTime as DATETIME, Uuid as CHAR(32)).
-    return str(
-        clause_element.compile(
-            dialect=_POSTGRES_DIALECT, compile_kwargs={"literal_binds": True}
-        )
-    )
+    return clause_element
 
 
 def render_role(role: str) -> str:
@@ -396,7 +408,12 @@ class Policy(pydantic.BaseModel):
 
     ``comparator_names`` are the context fields the policy reads, used to
     validate the context model (see ``rls.register``).
+
+    ``access sets`` are the ``rls.access_set.AccessSet`` objects the expressions
+    use, whose database objects are created with the policy.
     """
+
+    model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
 
     cmd: Command = Command.all
     expr: str
@@ -405,6 +422,8 @@ class Policy(pydantic.BaseModel):
     check_expr: str | None = None
     roles: tuple[str, ...] | None = None
     comparator_names: tuple[str, ...] = ()
+    # rls.access_set.AccessSet, which imports this module.
+    access_sets: tuple[typing.Any, ...] = ()
 
     @pydantic.model_validator(mode="after")
     def _check_policy(self) -> typing.Self:
@@ -443,13 +462,31 @@ class Policy(pydantic.BaseModel):
         policy expressions when storing them, so alembic autogenerate detects
         changes by comparing policy names rather than expressions.
         """
+        from rls import access_set
+
         if isinstance(roles, str):
             raise TypeError("roles must be a sequence of role names, not a string")
-        compiled_expr = compile_sqla_expr(expr, condition_args, allow_bypass_rls)
-        compiled_check_expr = (
-            compile_sqla_expr(check_expr, condition_args, allow_bypass_rls)
+        clause = _build_sqla_expr(expr, condition_args, allow_bypass_rls)
+        check_clause = (
+            _build_sqla_expr(check_expr, condition_args, allow_bypass_rls)
             if check_expr is not None
             else None
+        )
+        compiled_expr = _compile(clause)
+        compiled_check_expr = (
+            _compile(check_clause) if check_clause is not None else None
+        )
+        access_sets = tuple(
+            dict.fromkeys(
+                [
+                    *access_set.access_sets_in(clause),
+                    *(
+                        access_set.access_sets_in(check_clause)
+                        if check_clause is not None
+                        else ()
+                    ),
+                ]
+            )
         )
         roles_tuple = tuple(roles) if roles is not None else None
         if name is None:
@@ -472,7 +509,19 @@ class Policy(pydantic.BaseModel):
             policy_type=policy_type,
             check_expr=compiled_check_expr,
             roles=roles_tuple,
-            comparator_names=tuple(arg.comparator_name for arg in condition_args),
+            comparator_names=tuple(
+                dict.fromkeys(
+                    [
+                        *(arg.comparator_name for arg in condition_args),
+                        *(
+                            name
+                            for used in access_sets
+                            for name in used.comparator_names
+                        ),
+                    ]
+                )
+            ),
+            access_sets=access_sets,
         )
 
     @classmethod

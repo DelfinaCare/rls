@@ -8,6 +8,7 @@ from alembic.autogenerate import api as autogenerate_api
 from alembic.operations import ops as migrate_ops
 from alembic.util import DispatchPriority
 
+from . import access_set
 from . import policy
 
 SUPPRESS_ALEMBIC_GENERATION_ENV_VAR = "RLS_SUPPRESS_ALEMBIC_GENERATION"
@@ -194,6 +195,114 @@ def drop_rls_row_visible_function(
     operations.execute(_escape_colons(operation.to_function().drop_sql))
 
 
+class _AccessSetOp(alembic_operations.MigrateOperation):
+    """Base class of the operations on the database objects (functions and
+    views) of access sets (see ``access_set.AccessSet``).
+
+    They carry the helper's statements, so a migration does not depend on
+    the declarations it was generated from.
+    """
+
+    def __init__(
+        self,
+        kind: str,
+        name: str,
+        create: typing.Sequence[str],
+        drop: str,
+        schemaname: str | None = None,
+    ) -> None:
+        self.kind = kind
+        self.name = name
+        self.create = tuple(create)
+        self.drop = drop
+        self.schemaname = schemaname
+
+    def _kwargs(self) -> dict[str, typing.Any]:
+        return {
+            "kind": self.kind,
+            "name": self.name,
+            "create": self.create,
+            "drop": self.drop,
+            "schemaname": self.schemaname,
+        }
+
+    def to_ddl(self) -> access_set.AccessSetDDL:
+        return access_set.AccessSetDDL(
+            kind=access_set.AccessSetKind(self.kind),
+            name=self.name,
+            schema=self.schemaname,
+            create=self.create,
+            drop=self.drop,
+        )
+
+    @classmethod
+    def from_ddl(cls, ddl: access_set.AccessSetDDL) -> typing.Self:
+        return cls(
+            kind=ddl.kind.value,
+            name=ddl.name,
+            create=ddl.create,
+            drop=ddl.drop,
+            schemaname=ddl.schema,
+        )
+
+
+@alembic_operations.Operations.register_operation("create_rls_access_set")
+class CreateAccessSetOp(_AccessSetOp):
+    """Create the database object of an access set."""
+
+    @classmethod
+    def create_rls_access_set(
+        cls,
+        operations: alembic_operations.Operations,
+        kind: str,
+        name: str,
+        create: typing.Sequence[str],
+        drop: str,
+        **kw: typing.Any,
+    ) -> None:
+        operations.invoke(CreateAccessSetOp(kind, name, create, drop, **kw))
+
+    def reverse(self) -> DropAccessSetOp:
+        return DropAccessSetOp(**self._kwargs())
+
+
+@alembic_operations.Operations.register_operation("drop_rls_access_set")
+class DropAccessSetOp(_AccessSetOp):
+    """Drop the database object of an access set."""
+
+    @classmethod
+    def drop_rls_access_set(
+        cls,
+        operations: alembic_operations.Operations,
+        kind: str,
+        name: str,
+        create: typing.Sequence[str],
+        drop: str,
+        **kw: typing.Any,
+    ) -> None:
+        operations.invoke(DropAccessSetOp(kind, name, create, drop, **kw))
+
+    def reverse(self) -> CreateAccessSetOp:
+        return CreateAccessSetOp(**self._kwargs())
+
+
+@alembic_operations.Operations.implementation_for(CreateAccessSetOp)
+def create_rls_access_set(
+    operations: alembic_operations.Operations,
+    operation: CreateAccessSetOp,
+) -> None:
+    for statement in operation.to_ddl().statements:
+        operations.execute(_escape_colons(statement))
+
+
+@alembic_operations.Operations.implementation_for(DropAccessSetOp)
+def drop_rls_access_set(
+    operations: alembic_operations.Operations,
+    operation: DropAccessSetOp,
+) -> None:
+    operations.execute(_escape_colons(operation.drop))
+
+
 def _qualified_name(tablename: str, schemaname: str | None) -> str:
     return f"{schemaname}.{tablename}" if schemaname is not None else tablename
 
@@ -264,6 +373,24 @@ class RLSOp(typing.Protocol):
         table_name: str,
         column_name: str,
         key_type: str,
+        schemaname: str | None = None,
+    ) -> None: ...
+
+    def create_rls_access_set(
+        self,
+        kind: str,
+        name: str,
+        create: typing.Sequence[str],
+        drop: str,
+        schemaname: str | None = None,
+    ) -> None: ...
+
+    def drop_rls_access_set(
+        self,
+        kind: str,
+        name: str,
+        create: typing.Sequence[str],
+        drop: str,
         schemaname: str | None = None,
     ) -> None: ...
 
@@ -352,6 +479,31 @@ def render_drop_rls_row_visible_function(
 ) -> str:
     _add_rls_imports(autogen_context)
     return _render_function_op("drop_rls_row_visible_function", op)
+
+
+def _render_access_set_op(
+    autogen_context: autogenerate_api.AutogenContext, method: str, op: _AccessSetOp
+) -> str:
+    _add_rls_imports(autogen_context)
+    return (
+        f"typing.cast(alembic_ops.RLSOp, op).{method}(kind={op.kind!r}, "
+        f"name={op.name!r}, create={list(op.create)!r}, drop={op.drop!r}"
+        f"{_render_schemaname(op.schemaname)})"
+    )
+
+
+@autogenerate.renderers.dispatch_for(CreateAccessSetOp)
+def render_create_rls_access_set(
+    autogen_context: autogenerate_api.AutogenContext, op: CreateAccessSetOp
+) -> str:
+    return _render_access_set_op(autogen_context, "create_rls_access_set", op)
+
+
+@autogenerate.renderers.dispatch_for(DropAccessSetOp)
+def render_drop_rls_access_set(
+    autogen_context: autogenerate_api.AutogenContext, op: DropAccessSetOp
+) -> str:
+    return _render_access_set_op(autogen_context, "drop_rls_access_set", op)
 
 
 def _schema_expr(schemaname: str | None) -> typing.Any:
@@ -702,6 +854,14 @@ def _manages_function(
         function.table_name, "table", {"schema_name": function.schemaname}
     ):
         return False
+    return _policies_using_are_in(connection, "pg_proc", oid, metadata_tables)
+
+
+def _policies_using_are_in(
+    connection: sa.Connection, catalog: str, oid: int, metadata_tables: set[str]
+) -> bool:
+    """Whether every policy that uses the object ``oid`` of ``catalog`` is on
+    a table of the metadata."""
     dependents = connection.execute(
         sa.text(
             "SELECT n.nspname, c.relname, n.nspname = current_schema() AS current "
@@ -710,15 +870,124 @@ def _manages_function(
             "JOIN pg_class c ON c.oid = pol.polrelid "
             "JOIN pg_namespace n ON n.oid = c.relnamespace "
             "WHERE d.classid = 'pg_policy'::regclass "
-            "AND d.refclassid = 'pg_proc'::regclass AND d.refobjid = :oid"
+            "AND d.refclassid = CAST(:catalog AS regclass) AND d.refobjid = :oid"
         ),
-        {"oid": oid},
+        {"catalog": catalog, "oid": oid},
     ).all()
     return all(
         f"{row.nspname}.{row.relname}" in metadata_tables
         or (row.current and row.relname in metadata_tables)
         for row in dependents
     )
+
+
+def _access_set_ops(
+    autogen_context: autogenerate_api.AutogenContext,
+    upgrade_ops: migrate_ops.UpgradeOps,
+) -> tuple[list[CreateAccessSetOp], list[DropAccessSetOp], list[DropAccessSetOp]]:
+    """Return the operations that create the database objects of the session
+    access sets the policies use, and that drop the ones no longer used.
+
+    Helper names cover their whole definition, so a helper is either
+    missing, present and up to date, or no longer used.  A helper that is
+    not wanted is dropped only if this migration drops every policy that
+    uses it: the drops in the second list can run as soon as the policies
+    are dropped, those in the third must wait for the tables whose policies
+    use them to be dropped.
+    """
+    metadatas = [m for m in _metadatas(autogen_context) if "rls_policies" in m.info]
+    ddls = [
+        ddl for metadata in metadatas for ddl in access_set.access_set_ddls(metadata)
+    ]
+    connection = autogen_context.connection
+    assert connection is not None, "RLS autogenerate requires a database connection"
+    current_schema: str = connection.execute(
+        sa.text("SELECT current_schema()")
+    ).scalar_one()
+    wanted = {(ddl.schema or current_schema, ddl.name): ddl for ddl in ddls}
+    # Every helper this package made, in any schema: one whose schema no
+    # longer appears in the metadata must still be found to be dropped.
+    existing = connection.execute(
+        sa.text(
+            "SELECT 'pg_proc' AS catalog, p.oid, n.nspname, "
+            "obj_description(p.oid, 'pg_proc') AS comment "
+            "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+            "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') "
+            "AND obj_description(p.oid, 'pg_proc') LIKE :marker "
+            "UNION ALL "
+            "SELECT 'pg_class', c.oid, n.nspname, obj_description(c.oid, 'pg_class') "
+            "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE c.relkind = 'v' "
+            "AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
+            "AND obj_description(c.oid, 'pg_class') LIKE :marker"
+        ),
+        {"marker": f"{access_set.ACCESS_SET_MARKER}%"},
+    ).all()
+    dropped_policies, dropped_tables = _scheduled_drops(upgrade_ops, current_schema)
+    present = set()
+    early: list[DropAccessSetOp] = []
+    late: list[DropAccessSetOp] = []
+    for row in existing:
+        ddl = access_set.AccessSetDDL.from_comment(row.comment)
+        if ddl is None:
+            continue
+        ddl = ddl.in_schema(row.nspname)
+        key = (row.nspname, ddl.name)
+        present.add(key)
+        if key in wanted:
+            continue
+        # Alembic names the default schema None in its filters.
+        schema_name = None if row.nspname == current_schema else row.nspname
+        if not autogen_context.run_name_filters(schema_name, "schema", {}):
+            continue
+        dependents = connection.execute(
+            sa.text(
+                "SELECT n.nspname, c.relname, pol.polname "
+                "FROM pg_depend d "
+                "JOIN pg_policy pol ON pol.oid = d.objid "
+                "JOIN pg_class c ON c.oid = pol.polrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE d.classid = 'pg_policy'::regclass "
+                "AND d.refclassid = CAST(:catalog AS regclass) AND d.refobjid = :oid"
+            ),
+            {"catalog": row.catalog, "oid": row.oid},
+        ).all()
+        if all(tuple(dep) in dropped_policies for dep in dependents):
+            early.append(DropAccessSetOp.from_ddl(ddl))
+        elif all(
+            tuple(dep) in dropped_policies or (dep[0], dep[1]) in dropped_tables
+            for dep in dependents
+        ):
+            late.append(DropAccessSetOp.from_ddl(ddl))
+    creates = [
+        CreateAccessSetOp.from_ddl(ddl)
+        for key, ddl in wanted.items()
+        if key not in present
+    ]
+    return creates, early, late
+
+
+def _scheduled_drops(
+    upgrade_ops: migrate_ops.UpgradeOps, current_schema: str
+) -> tuple[set[tuple[str, str, str]], set[tuple[str, str]]]:
+    """The policies (schema, table, policy) and tables (schema, table) the
+    migration drops."""
+    policies = set()
+    tables = set()
+    for op in upgrade_ops.ops:
+        if isinstance(op, migrate_ops.DropTableOp):
+            tables.add((op.schema or current_schema, op.table_name))
+        elif isinstance(op, migrate_ops.ModifyTableOps):
+            for sub_op in op.ops:
+                if isinstance(sub_op, DropPolicyOp):
+                    policies.add(
+                        (
+                            sub_op.schemaname or current_schema,
+                            sub_op.table_name,
+                            sub_op.policy_name,
+                        )
+                    )
+    return policies, tables
 
 
 @_register_late_schema_comparator
@@ -753,9 +1022,16 @@ def reorder_policy_operations(
     creates_and_drops = _row_visible_function_ops(autogen_context)
     function_creates: list[migrate_ops.MigrateOperation] = [*creates_and_drops[0]]
     function_drops: list[migrate_ops.MigrateOperation] = [*creates_and_drops[1]]
+    # The helpers of access sets also read tables (and Postgres records
+    # that), so unused ones are dropped as soon as the policies that used
+    # them are, before the tables they read may be dropped; or, if some of
+    # those policies go with their table, after the tables are dropped.
+    set_creates, set_drops, late_set_drops = _access_set_ops(
+        autogen_context, upgrade_ops
+    )
     if not changes_schema:
-        top_level[:0] = function_creates
-        top_level.extend(function_drops)
+        top_level[:0] = [*set_creates, *function_creates]
+        top_level.extend([*set_drops, *late_set_drops, *function_drops])
         return
     drops: list[migrate_ops.MigrateOperation] = []
     creates: list[migrate_ops.MigrateOperation] = []
@@ -773,11 +1049,14 @@ def reorder_policy_operations(
                 )
     top_level[:] = (
         drops
+        + list(set_drops)
         + [
             op
             for op in top_level
             if not (isinstance(op, migrate_ops.ModifyTableOps) and not op.ops)
         ]
+        + list(late_set_drops)
+        + list(set_creates)
         + function_creates
         + creates
         + function_drops
