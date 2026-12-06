@@ -55,48 +55,75 @@ SETTING = (
 
 
 class RenderTests(unittest.TestCase):
-    def test_views_refuse_literal_sql(self) -> None:
-        """Literal SQL could read tables the view cannot check the privileges
-        of (its owner's would apply); context values and numbers are fine."""
+    def test_views_check_table_wide_select_on_every_table(self) -> None:
+        sql_ = _access_set(access_set.Strategy.view).query_sql
+        for table in ("members", "staff"):
+            self.assertIn(
+                f"pg_catalog.has_table_privilege(CAST('{table}' AS regclass), "
+                "'SELECT')",
+                sql_,
+            )
+        # Functions and inline read the tables as the session.
+        self.assertNotIn("has_table_privilege", _access_set().query_sql)
+
+    def test_views_refuse_what_they_cannot_check(self) -> None:
+        """A view reads with its owner's privileges; queries whose reads
+        cannot be told are refused (a function accepts them)."""
         queries: dict[str, typing.Callable[[typing.Any], sa.Select]] = {
-            "subquery": lambda provider: sa.select(
-                sa.literal_column("(SELECT id FROM public.secret LIMIT 1)", sa.Integer)
+            "literal": lambda provider: sa.select(
+                sa.literal_column("(SELECT id FROM secret LIMIT 1)", sa.Integer)
             ).where(staff.c.provider_id == provider),
             "superscript": lambda provider: sa.select(
                 sa.literal_column("²", sa.Integer)
             ).where(staff.c.provider_id == provider),
-            "order": lambda provider: (
-                sa.select(members.c.account_id)
-                .where(members.c.team_id == provider)
-                .order_by("team_id")
-                .limit(1)
+            "text": lambda provider: sa.select(staff.c.team_id).where(
+                staff.c.provider_id == provider, sa.text("true")
             ),
-            "from": lambda provider: (
+            "text from": lambda provider: (
                 sa.select(sa.column("id", sa.Integer))
                 .select_from(sa.text("secret"))
                 .where(sa.column("provider_id") == provider)
             ),
+            "order by name": lambda provider: (
+                sa.select(staff.c.team_id)
+                .where(staff.c.provider_id == provider)
+                .order_by("team_id")
+                .limit(1)
+            ),
+            "values": lambda provider: sa.select(
+                sa.values(sa.column("id", sa.Integer), name="v").data([(1,)]).c.id
+            ).where(provider.is_not(None)),
         }
-        for name, query in queries.items():
-            with self.subTest(name):
-                with self.assertRaisesRegex(ValueError, "literal SQL"):
+        for label, query in queries.items():
+            with self.subTest(label):
+                with self.assertRaisesRegex(ValueError, "cannot be checked"):
                     access_set.AccessSet.from_sqla(
-                        name, query, [PROVIDER_ID], access_set.Strategy.view
+                        "refused", query, [PROVIDER_ID], access_set.Strategy.view
                     )
-                # A function reads the tables as the caller.
                 access_set.AccessSet.from_sqla(
-                    name, query, [PROVIDER_ID], access_set.Strategy.function
+                    "refused", query, [PROVIDER_ID], access_set.Strategy.function
                 )
-        access_set.AccessSet.from_sqla(
-            "numbers",
+        # Context values, numbers, functions, aliases, samples and
+        # subqueries are fine.
+        alias = staff.alias("s")
+        sample = members.tablesample(sa.func.bernoulli(100))
+        inner = sa.select(staff.c.team_id).where(staff.c.provider_id == 1).subquery()
+        accepted = access_set.AccessSet.from_sqla(
+            "accepted",
             lambda provider: (
-                sa.select(members.c.account_id)
-                .where(members.c.team_id == provider)
+                sa.select(sa.func.coalesce(sample.c.account_id, 0))
+                .select_from(sample.join(alias, alias.c.team_id == sample.c.team_id))
+                .where(
+                    alias.c.provider_id == provider,
+                    sample.c.team_id.in_(sa.select(inner)),
+                )
                 .limit(sa.literal_column("1"))
             ),
             [PROVIDER_ID],
             access_set.Strategy.view,
         )
+        for table in ("members", "staff"):
+            self.assertIn(f"CAST('{table}' AS regclass)", accepted.query_sql)
 
     def test_owner_names_are_read_whatever_they_contain(self) -> None:
         for owner, rendered in (
@@ -116,20 +143,6 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(tag, "$rls_check_$")
         self.assertTrue(statement.endswith(tag))
         self.assertEqual(statement.count(tag), 2)
-
-    def test_sampled_tables_check_their_columns(self) -> None:
-        """tablesample() wraps the table in a TableSample, not an Alias: its
-        columns are the table's, and need its column privileges."""
-        sample = members.tablesample(sa.func.bernoulli(100))
-        checks = access_set._privileges(
-            sa.select(sample.c.account_id).where(sample.c.team_id == 1)
-        )
-        compiled = [
-            str(c.compile(compile_kwargs={"literal_binds": True})) for c in checks
-        ]
-        self.assertEqual(len(compiled), 2)
-        self.assertTrue(any("'account_id'" in c for c in compiled))
-        self.assertTrue(any("'team_id'" in c for c in compiled))
 
     def test_inline_is_a_correlated_exists(self) -> None:
         expr = _policy(_access_set(access_set.Strategy.inline)).expr

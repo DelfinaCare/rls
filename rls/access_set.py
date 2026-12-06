@@ -466,26 +466,20 @@ class AccessSet:
         # changes nothing else.
         #
         # A view reads its tables with its owner's privileges, so it also
-        # returns nothing to a role that may not select from all of them (as
-        # the inline subquery would fail).  The tables are cast to regclass
+        # returns nothing to a role that may not select from all of them,
+        # table-wide (as the inline subquery would fail; see
+        # _view_privileges).  The tables are cast to regclass
         # when the view is created, so the caller's search_path cannot
         # substitute others.  (A SECURITY DEFINER function cannot check: in
         # it, the current role is its owner; only grant_to limits callers.)
         conditions: list[typing.Any] = [value.is_not(None) for value in values]
-        if strategy is Strategy.view and _opaque(select):
-            raise ValueError(
-                f"The query of access set {name!r} contains literal SQL "
-                "(literal_column or text), which could read tables the view "
-                "cannot check the privileges of; its owner's privileges would "
-                "apply. Use columns of tables, or Strategy.function or inline."
-            )
         if strategy is Strategy.view:
-            # In a scalar subquery, evaluated once per statement.
-            conditions.append(
-                sqlalchemy.select(
-                    sql.and_(sql.true(), *_privileges(select))
-                ).scalar_subquery()
-            )
+            privileges = _view_privileges(name, select)
+            if privileges:
+                # In a scalar subquery, evaluated once per statement.
+                conditions.append(
+                    sqlalchemy.select(sql.and_(*privileges)).scalar_subquery()
+                )
         keys = select.subquery(f"{_OBJECT_PREFIX}keys")
         guarded = sqlalchemy.select(keys.c[VIEW_KEY_COLUMN]).where(
             sql.case((sql.and_(*conditions), keys.c[VIEW_KEY_COLUMN])).is_not(None)
@@ -697,6 +691,16 @@ class AccessSet:
         raise AssertionError(self.strategy)
 
 
+def _from_names(query: selectable.Select) -> set[str]:
+    """The names of every table, alias, subquery and CTE the query uses, at
+    any depth: a reference qualified with one of them resolves to it."""
+    return {
+        element.name
+        for element in visitors.iterate(query)
+        if isinstance(element, selectable.NamedFromClause)
+    }
+
+
 class _RegClass(sqlalchemy.types.UserDefinedType):
     cache_ok = True
 
@@ -706,126 +710,86 @@ class _RegClass(sqlalchemy.types.UserDefinedType):
 
 _REGCLASS = _RegClass()
 
-
-# A number as Postgres reads one (str.isdigit also accepts digits such as
-# "²", which Postgres reads as an identifier).
+# A number as Postgres reads one (str.isdigit also accepts "²", which
+# Postgres reads as an identifier).
 _NUMBER = re.compile(r"[0-9]+")
 
 
-def _opaque(query: selectable.Select) -> bool:
-    """Whether ``query`` contains literal SQL other than a context value or
-    a number: it could read any table."""
-    return any(
-        # Text, and order_by("name") or group_by("name"), resolved by name
-        # when compiled.
-        isinstance(element, elements.TextClause | elements._textual_label_reference)
-        or (
-            isinstance(element, sqlalchemy.ColumnClause)
-            and element.is_literal
-            and not getattr(element, "_rls_setting", False)
-            and not _NUMBER.fullmatch(element.name)
+def _source(selectable_: typing.Any) -> typing.Any:
+    """What an alias, table sample or subquery reads from."""
+    while isinstance(selectable_, selectable.AliasedReturnsRows):
+        selectable_ = selectable_.element
+    return selectable_
+
+
+def _view_privileges(
+    name: str, query: selectable.Select
+) -> list[elements.ColumnElement]:
+    """Checks that the current role may select from every table a view's
+    query reads (table-wide: a column grant is not enough).
+
+    The view reads them with its owner's privileges, so these checks stand
+    in for the ones Postgres would make on the inline subquery.  To keep
+    them complete, the query may only read tables (directly, or through
+    aliases, joins and subqueries); anything whose reads cannot be told is
+    refused: literal SQL other than a context value or a number,
+    ``order_by``/``group_by`` by name, and other sources (a function,
+    ``VALUES``) in its ``FROM``.
+    """
+
+    def refuse(what: str) -> ValueError:
+        return ValueError(
+            f"The query of view access set {name!r} uses {what}, whose reads "
+            "cannot be checked against the session's privileges (the view "
+            "reads with its owner's). Read tables and their columns only, or "
+            "use Strategy.function or inline."
         )
-        for element in visitors.iterate(query)
-    )
 
-
-def _privileges(query: selectable.Select) -> list[elements.ColumnElement]:
-    """Checks that the current role may select what ``query`` reads: each
-    column it uses (with a table-wide or column grant), or any column of a
-    table it reads without using one, as Postgres requires."""
-    tables: dict[tuple[str | None, str], set[str]] = {}
+    tables: set[tuple[str | None, str]] = set()
     for element in visitors.iterate(query):
-        if isinstance(element, sqlalchemy.TableClause):
-            tables.setdefault((element.schema, element.name), set())
-    unbound = False
-    # Tables read as whole rows (table.table_valued()): every column.
-    whole: set[tuple[str | None, str]] = set()
-    for element in visitors.iterate(query):
-        if isinstance(element, elements.TableValuedColumn):
-            source: typing.Any = element.scalar_alias
-            # Aliases, but also table samples and subqueries.
-            while isinstance(source, selectable.AliasedReturnsRows):
-                source = source.element
-            if isinstance(source, sqlalchemy.TableClause):
-                whole.add((source.schema, source.name))
-                tables.setdefault((source.schema, source.name), set())
-            else:
-                unbound = True
-            continue
         if isinstance(element, elements.TextClause):
-            # Opaque SQL could read any column of any table.
-            unbound = True
+            raise refuse("literal SQL (text)")
+        if isinstance(element, elements._textual_label_reference):
+            raise refuse("order_by or group_by by name")
+        if isinstance(element, elements.TableValuedColumn):
+            source = _source(element.scalar_alias)
+            if not isinstance(source, sqlalchemy.TableClause):
+                raise refuse(f"a whole row of {type(source).__name__}")
+            tables.add((source.schema, source.name))
             continue
-        if not isinstance(element, sqlalchemy.ColumnClause):
-            continue
-        table: typing.Any = element.table
-        # Aliases, but also table samples (tablesample()) and subqueries.
-        while isinstance(table, selectable.AliasedReturnsRows):
-            table = table.element
-        if isinstance(table, sqlalchemy.TableClause):
-            tables.setdefault((table.schema, table.name), set()).add(element.name)
-        elif isinstance(table, selectable.SelectBase):
-            # A subquery's column: the columns it selects are checked.
-            pass
-        elif table is not None:
-            # Another source (a function, VALUES): which columns of which
-            # tables it reads cannot be told.
-            unbound = True
-        elif table is None and not (
-            element.is_literal
-            and (
+        if isinstance(element, sqlalchemy.ColumnClause):
+            if element.is_literal and not (
                 getattr(element, "_rls_setting", False)
                 or _NUMBER.fullmatch(element.name)
-            )
-        ):
-            # A column of no known table (sqlalchemy.column("id")), or literal
-            # SQL (sqlalchemy.literal_column("practice_id")) other than a
-            # context value or a number: which table it reads cannot be told,
-            # so every table must grant SELECT on all of its columns.
-            unbound = True
-
-    def regclass(schema: str | None, name: str) -> elements.ColumnElement:
-        return sql.cast(
-            sql.literal(policy.quote_table(name, schema), sqlalchemy.Text()),
-            _REGCLASS,
-        )
-
-    checks: list[elements.ColumnElement] = []
-    for (schema, name), columns in sorted(
-        tables.items(), key=lambda item: (item[0][0] or "", item[0][1])
-    ):
-        if unbound or (schema, name) in whole:
-            checks.append(
-                sql.func.pg_catalog.has_table_privilege(
-                    regclass(schema, name), "SELECT"
-                )
-            )
+            ):
+                raise refuse(f"literal SQL ({element.name!r})")
+            source = _source(element.table)
+            if isinstance(source, sqlalchemy.TableClause):
+                tables.add((source.schema, source.name))
             continue
-        if not columns:
-            checks.append(
-                sql.func.pg_catalog.has_any_column_privilege(
-                    regclass(schema, name), "SELECT"
-                )
-            )
-        checks.extend(
-            sql.func.pg_catalog.has_column_privilege(
-                regclass(schema, name),
-                sql.literal(column, sqlalchemy.Text()),
-                "SELECT",
-            )
-            for column in sorted(columns)
+        if isinstance(element, sqlalchemy.TableClause):
+            tables.add((element.schema, element.name))
+            continue
+        if isinstance(element, selectable.AliasedReturnsRows):
+            source = _source(element)
+            if not isinstance(source, sqlalchemy.TableClause | selectable.SelectBase):
+                raise refuse(f"a {type(source).__name__} in FROM")
+            continue
+        if isinstance(element, selectable.FromClause) and not isinstance(
+            element,
+            selectable.Join | selectable.SelectBase | sql.functions.FunctionElement,
+        ):
+            raise refuse(f"a {type(element).__name__} in FROM")
+    return [
+        sql.func.pg_catalog.has_table_privilege(
+            sql.cast(
+                sql.literal(policy.quote_table(table, schema), sqlalchemy.Text()),
+                _REGCLASS,
+            ),
+            sql.literal("SELECT", sqlalchemy.Text()),
         )
-    return checks
-
-
-def _from_names(query: selectable.Select) -> set[str]:
-    """The names of every table, alias, subquery and CTE the query uses, at
-    any depth: a reference qualified with one of them resolves to it."""
-    return {
-        element.name
-        for element in visitors.iterate(query)
-        if isinstance(element, selectable.NamedFromClause)
-    }
+        for schema, table in sorted(tables, key=lambda t: (t[0] or "", t[1]))
+    ]
 
 
 def _is_plain(query: selectable.Select) -> bool:
