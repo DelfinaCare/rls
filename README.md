@@ -337,7 +337,7 @@ The helpers of policies with the same path are shared, and the policies are reso
 
 #### Access sets
 
-An **access set** is the set of keys that the session's identity (its context values) gives access to: "the ids of the patients of the current provider's practices", "the account this linked account may act for", "the guide of the current patient". Many policies are membership tests against such a set: a note is accessible when its `account_id` is in the provider's patients. An `AccessSet` declares the set once, and a policy tests membership with `access_set.contains(column)`.
+An **access set** is the set of keys that the session's identity (its context values) gives access to: "the ids of the patients of the current provider's practices", "the account this linked account may act for". Many policies are membership tests against such a set: a note is accessible when its `user_id` is in the provider's patients. An `AccessSet` declares the set once, and a policy tests membership with `access_set.contains(column)`.
 
 Declaring the set, instead of writing its subquery into every policy, does two things:
 
@@ -351,7 +351,7 @@ from rls.policy import Command, ConditionArg, Policy
 
 user_practice = sa.table(
     "user_practice",
-    sa.column("account_id", sa.Integer),
+    sa.column("user_id", sa.Integer),
     sa.column("practice_id", sa.Integer),
 )
 provider_practice = sa.table(
@@ -359,13 +359,13 @@ provider_practice = sa.table(
     sa.column("provider_id", sa.Integer),
     sa.column("practice_id", sa.Integer),
 )
-notes = sa.table("notes", sa.column("account_id", sa.Integer))
+notes = sa.table("notes", sa.column("user_id", sa.Integer))
 
 # The patients of the current provider's practices.
 provider_patients = access_set.AccessSet.from_sqla(
     "provider_patients",
     query=lambda provider_id: (
-        sa.select(user_practice.c.account_id)
+        sa.select(user_practice.c.user_id)
         .join(
             provider_practice,
             provider_practice.c.practice_id == user_practice.c.practice_id,
@@ -382,7 +382,7 @@ class Note(Base):
     ...
     __rls_policies__ = [
         Policy.from_sqla(
-            expr=lambda: provider_patients.contains(notes.c.account_id),
+            expr=lambda: provider_patients.contains(notes.c.user_id),
             condition_args=[],
             cmd=Command.all,
             name="provider",
@@ -390,17 +390,17 @@ class Note(Base):
     ]
 ```
 
-`query` receives the context values and returns a `SELECT` of one column. `contains` returns an expression that can be combined like any other (`and_`, `or_`, `not_`, built outside the policy's lambda...); it needs a column bound to the policy's table (here through `sa.table`, or `Note.__table__.c.account_id` where the table exists), so it is rendered qualified with the table's name. A policy records the access sets it uses, and `create_policies_no_commit` and Alembic autogenerate create their database objects before the policies (see the [alembic docs](./alembic.md)). Policies that use no access set are unchanged.
+`query` receives the context values and returns a `SELECT` of one column. `contains` returns an expression that can be combined like any other (`and_`, `or_`, `not_`, built outside the policy's lambda...); it needs a column bound to the policy's table (here through `sa.table`, or `Note.__table__.c.user_id` where the table exists), so it is rendered qualified with the table's name. A policy records the access sets it uses, and `create_policies_no_commit` and Alembic autogenerate create their database objects before the policies (see the [alembic docs](./alembic.md)). Policies that use no access set are unchanged.
 
 The `strategy` decides how the access set is written:
 
 | `Strategy` | Policy | Database object |
 |---|---|---|
-| `inline` | `EXISTS (SELECT 1 FROM <query> ... = notes.account_id)` | none: what you would write by hand |
-| `function` | `coalesce(notes.account_id IN (SELECT rls_access_set_<name>_<hash>()), false)` | `STABLE` SQL function returning the set |
-| `view` | `EXISTS (SELECT 1 FROM rls_access_set_<name>_<hash> WHERE set_key = notes.account_id)` | `security_barrier` view of the set |
+| `inline` | `EXISTS (SELECT 1 FROM <query> ... = notes.user_id)` | none: what you would write by hand |
+| `function` | `coalesce(notes.user_id IN (SELECT rls_access_set_<name>_<hash>()), false)` | `STABLE` SQL function returning the set |
+| `view` | `EXISTS (SELECT 1 FROM rls_access_set_<name>_<hash> WHERE set_key = notes.user_id)` | `security_barrier` view of the set |
 
-- **`function`** computes the set once per statement, in a function planned on its own, so the statement's plan holds one subplan instead of the access set's tree. Planning drops to a fraction of a millisecond. The set is materialized, so its cost grows with its size: it suits sets that are small per session (a linked account's one patient, a patient's guide, a provider's few practices) and loses badly on large ones (a provider who sees 100k patients paid 0.2–1 s on every point access set in the load test). By default it is `SECURITY INVOKER`: the tables it reads apply their policies inside it, as in the inline subquery, for the session's role. (When a statement reads the policy's table through a plain view owned by another role, Postgres evaluates the inline subquery as that view's owner instead, so the two can differ; prefer `security_invoker` views over tables with such policies.) That nested tree is planned when the function runs, once per statement, and cheaply, since it is no longer multiplied by the statement's other policies. `security_definer=True` reads the tables with the function owner's privileges instead (see below): only `grant_to` limits who can call it, since the function cannot check its caller's privileges on the tables (a view returns no keys to a role that may not select the columns it reads).
+- **`function`** computes the set once per statement, in a function planned on its own, so the statement's plan holds one subplan instead of the access set's tree. Planning drops to a fraction of a millisecond. The set is materialized, so its cost grows with its size: it suits sets that are small per session (a linked account's one patient, a provider with a few patients, a provider's few practices) and loses badly on large ones (a provider who sees 100k patients paid 0.2–1 s on every point access set in the load test). By default it is `SECURITY INVOKER`: the tables it reads apply their policies inside it, as in the inline subquery, for the session's role. (When a statement reads the policy's table through a plain view owned by another role, Postgres evaluates the inline subquery as that view's owner instead, so the two can differ; prefer `security_invoker` views over tables with such policies.) That nested tree is planned when the function runs, once per statement, and cheaply, since it is no longer multiplied by the statement's other policies. `security_definer=True` reads the tables with the function owner's privileges instead (see below): only `grant_to` limits who can call it, since the function cannot check its caller's privileges on the tables (a view returns no keys to a role that may not select the columns it reads).
 - **`view`** is inlined by the planner, so the access set stays a correlated index probe and costs the same at any set size. It reads the tables with the view owner's privileges, and only shrinks the plan if the owner is not subject to their policies; otherwise the whole tree is planned again. Planning is a few times that of `function` but a fraction of `inline`.
 - **`inline`** is the policy you would write by hand, plus the unset-value check below. It does not reduce planning, and is useful to compare with the others or to switch an access set back.
 
