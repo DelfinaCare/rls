@@ -5,9 +5,11 @@ policies.  Every way of writing them must let every kind of session read,
 update and insert exactly the same rows as the hand-written policies.
 """
 
+import io
 import re
 import typing
 import unittest
+import warnings
 
 import sqlalchemy as sa
 import testing.postgresql
@@ -21,8 +23,10 @@ from loadtest import access_set_scenario as scenario
 from rls import access_set
 from rls import alembic_ops
 from rls import create_policies
+from rls import paths
 from rls import policy
 from rls import register
+from test import test_paths
 
 SIZES = scenario.Sizes.for_accounts(600)
 INSERT_ACCOUNTS = [1, 67, 77, 80, 81, 82, 100, 300]
@@ -128,13 +132,46 @@ class EquivalenceTests(unittest.TestCase):
         self._apply("definer_function")
         self.assertTrue(all(h[2] for h in self._helpers().values()))
 
-        self._apply("view_rls_owner")
+        self._apply("view")
         helpers = self._helpers()
         self.assertEqual(len(helpers), HELPERS)
-        for kind, owner, _, options in helpers.values():
+        for kind, _, _, options in helpers.values():
             self.assertEqual(kind, "view")
-            self.assertEqual(owner, scenario.ACCESS_SET_RLS_OWNER)
             self.assertEqual(options, ["security_barrier=true"])
+
+    def test_views_must_be_owned_by_a_role_that_bypasses_rls(self) -> None:
+        """A view owned by a role subject to the policies of the tables it
+        reads gives no benefit and evaluates them as that role: creating one
+        fails, unless the role bypasses row level security."""
+        used = access_set.AccessSet.from_sqla(
+            "owned",
+            lambda p: sa.select(scenario.T_PROVIDER_PRACTICE.c.practice_id).where(
+                scenario.T_PROVIDER_PRACTICE.c.provider_id == p
+            ),
+            [scenario.PROVIDER_ID],
+            access_set.Strategy.view,
+            owner=scenario.ACCESS_SET_RLS_OWNER,
+        )
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+        self._apply("baseline")
+        with (
+            self.assertRaisesRegex(access_set.AccessSetOwnerError, "provider_practice"),
+            self.engine.begin() as connection,
+        ):
+            create_policies.create_access_set(connection, ddl)
+        with self.engine.begin() as connection:
+            connection.execute(
+                sa.text(f"ALTER ROLE {scenario.ACCESS_SET_RLS_OWNER} BYPASSRLS")
+            )
+        try:
+            with self.engine.begin() as connection:
+                create_policies.create_access_set(connection, ddl)
+                connection.execute(sa.text(ddl.drop))
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text(f"ALTER ROLE {scenario.ACCESS_SET_RLS_OWNER} NOBYPASSRLS")
+                )
 
     def test_create_policies_can_run_again(self) -> None:
         self._apply("mixed")
@@ -151,13 +188,129 @@ class EquivalenceTests(unittest.TestCase):
             transaction.rollback()
         return sum(bool(re.search(r"SubPlan|InitPlan", line)) for line in plan)
 
+    def test_chosen_views_reject_restrictions_left_in_the_database(self) -> None:
+        """create_policies_no_commit keeps policies that are no longer
+        declared; a view Policy.from_path chose would bypass a restrictive
+        one, so it fails.  Views chosen explicitly are the caller's call."""
+        self._apply("auto")
+        with self.engine.begin() as connection:
+            connection.execute(
+                sa.text(
+                    "CREATE POLICY stale ON provider_practice AS RESTRICTIVE "
+                    "FOR SELECT USING (true)"
+                )
+            )
+        self.addCleanup(self._drop_stale)
+        with (
+            self.assertRaisesRegex(
+                paths.PathAssumptionError, r"provider_practice .*\['stale'\]"
+            ),
+            self.engine.begin() as connection,
+        ):
+            create_policies.create_policies_no_commit(
+                scenario.build("auto"), connection
+            )
+        with self.engine.begin() as connection:
+            create_policies.create_policies_no_commit(
+                scenario.build("view"), connection
+            )
+
+    def test_relied_tables_without_policies_must_not_enable_rls(self) -> None:
+        """A table path policies treat as without row level security (no
+        declared policies) must not have it enabled in the database."""
+        self._apply("auto")
+        with self.engine.begin() as connection:
+            with self.assertRaisesRegex(
+                paths.PathAssumptionError, "practice has row level security"
+            ):
+                paths.check_path_assumptions(
+                    connection, paths.PathAssumptions(tables=(("practice", False),))
+                )
+            # Declared policies explain it.
+            paths.check_path_assumptions(
+                connection, paths.PathAssumptions(tables=(("practice", True),))
+            )
+
+    def test_earlier_versions_of_declared_policies_are_dropped(self) -> None:
+        """An earlier version of a policy (another hash of its definition)
+        could grant what the new one no longer does."""
+        base = scenario.build("auto")
+        declared = typing.cast(
+            policy.Policy, policy.resolved_policies(base.metadata)["note"][0]
+        )
+        earlier = declared.name.rsplit("_", 1)[0] + "_zzzzzzzz"
+        # The same shape, written by hand (no mark): not a version.
+        lookalike = declared.name.rsplit("_", 1)[0] + "_internal"
+        self._apply("auto")
+        with self.engine.begin() as connection:
+            for name in (earlier, lookalike, "kept_by_hand"):
+                connection.execute(
+                    sa.text(f"CREATE POLICY {name} ON note FOR SELECT USING (true)")
+                )
+            # As create_policies_no_commit marked it when it created it.
+            connection.execute(
+                sa.text(
+                    f"COMMENT ON POLICY {earlier} ON note IS "
+                    f"'{create_policies.POLICY_COMMENT}'"
+                )
+            )
+            create_policies.create_policies_no_commit(base, connection)
+            names = set(
+                connection.execute(
+                    sa.text(
+                        "SELECT polname FROM pg_policy WHERE polrelid = 'note'::regclass"
+                    )
+                ).scalars()
+            )
+            for name in (lookalike, "kept_by_hand"):
+                connection.execute(sa.text(f"DROP POLICY {name} ON note"))
+        self.assertNotIn(earlier, names)
+        self.assertIn(lookalike, names)
+        self.assertIn("kept_by_hand", names)
+        self.assertIn(declared.name, names)
+
+    def test_left_out_tables_need_their_foreign_keys_in_the_database(self) -> None:
+        """A path leaves account out of note's policies because of a foreign
+        key; one added NOT VALID in the database could reference a missing
+        account."""
+        self._apply("auto")
+        with self.engine.connect() as connection:
+            constraint = connection.execute(
+                sa.text(
+                    "SELECT conname FROM pg_constraint WHERE contype = 'f' "
+                    "AND conrelid = 'note'::regclass "
+                    "AND confrelid = 'account'::regclass"
+                )
+            ).scalar_one()
+        with (
+            self.assertRaisesRegex(paths.PathAssumptionError, "note.account_id"),
+            self.engine.begin() as connection,
+        ):
+            connection.execute(
+                sa.text(f"ALTER TABLE note DROP CONSTRAINT {constraint}")
+            )
+            connection.execute(
+                sa.text(
+                    f"ALTER TABLE note ADD CONSTRAINT {constraint} FOREIGN KEY "
+                    "(account_id) REFERENCES account (id) NOT VALID"
+                )
+            )
+            create_policies.create_policies_no_commit(
+                scenario.build("auto"), connection
+            )
+
+    def _drop_stale(self) -> None:
+        with self.engine.begin() as connection:
+            connection.execute(
+                sa.text("DROP POLICY IF EXISTS stale ON provider_practice")
+            )
+
     def test_helpers_shrink_the_plan(self) -> None:
-        """The plan, and the planning work, shrinks with a helper whose
-        owner is not subject to RLS; a view owned by a role that is gets
-        the whole tree back."""
+        """The plan, and the planning work, shrinks with helpers, including
+        the ones Policy.from_path chooses."""
         statement = "UPDATE account SET guide_id = guide_id WHERE id = 70"
         counts = {}
-        for variant in ("baseline", "inline", "function", "view", "view_rls_owner"):
+        for variant in ("baseline", "inline", "function", "view", "auto"):
             self._apply(variant)
             counts[variant] = self._subplans(statement)
         self.assertGreater(counts["baseline"], 50)
@@ -165,7 +318,7 @@ class EquivalenceTests(unittest.TestCase):
         self.assertGreaterEqual(counts["inline"], counts["baseline"])
         self.assertLess(counts["function"] * 3, counts["baseline"])
         self.assertLess(counts["view"] * 2, counts["baseline"])
-        self.assertGreater(counts["view_rls_owner"], counts["view"] * 2)
+        self.assertLess(counts["auto"] * 2, counts["baseline"])
 
 
 class GrantTests(unittest.TestCase):
@@ -230,6 +383,269 @@ class GrantTests(unittest.TestCase):
             for grant_to in (["PUBLIC"], [scenario.APP_ROLE]):
                 with self.subTest(strategy=strategy, grant_to=grant_to):
                     self.assertGreater(self._note_count(strategy, grant_to), 0)
+
+    def test_helpers_return_nothing_without_the_tables_privileges(self) -> None:
+        """Views read their tables with the owner's privileges; a role
+        granted the view but not the tables gets nothing, as reading the
+        tables would fail.  (Invoker functions read them as the caller.)"""
+        for strategy, definer, source in ((access_set.Strategy.view, False, "{name}"),):
+            with self.subTest(strategy=strategy):
+                used = access_set.AccessSet.from_sqla(
+                    "privileges",
+                    lambda provider: sa.select(
+                        scenario.T_PROVIDER_PRACTICE.c.practice_id
+                    ).where(scenario.T_PROVIDER_PRACTICE.c.provider_id == provider),
+                    [scenario.PROVIDER_ID],
+                    strategy,
+                    security_definer=definer,
+                )
+                ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+                with self.engine.begin() as connection:
+                    create_policies.create_access_set(connection, ddl)
+                staff = scenario.sessions()["staff"]
+                counts = {}
+                for role in (scenario.APP_ROLE, "access_set_other"):
+                    with self.engine.connect() as connection, connection.begin():
+                        scenario.set_session(connection, staff)
+                        connection.execute(sa.text(f"SET LOCAL ROLE {role}"))
+                        counts[role] = connection.execute(
+                            sa.text(
+                                "SELECT count(*) FROM "
+                                + source.format(name=ddl.qualified_name)
+                            )
+                        ).scalar_one()
+                self.assertGreater(counts[scenario.APP_ROLE], 0)
+                self.assertEqual(counts["access_set_other"], 0)
+
+    def test_column_grants_are_enough_for_views(self) -> None:
+        """A role may select the columns a view uses through column grants,
+        as it could run the inline subquery."""
+        used = access_set.AccessSet.from_sqla(
+            "columns",
+            lambda provider: sa.select(
+                scenario.T_PROVIDER_PRACTICE.c.practice_id
+            ).where(scenario.T_PROVIDER_PRACTICE.c.provider_id == provider),
+            [scenario.PROVIDER_ID],
+            access_set.Strategy.view,
+        )
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+        with self.engine.begin() as connection:
+            create_policies.create_access_set(connection, ddl)
+            connection.execute(
+                sa.text(
+                    "GRANT SELECT (practice_id, provider_id) ON provider_practice "
+                    "TO access_set_other"
+                )
+            )
+        try:
+            with self.engine.connect() as connection, connection.begin():
+                scenario.set_session(connection, scenario.sessions()["staff"])
+                connection.execute(sa.text("SET LOCAL ROLE access_set_other"))
+                count = connection.execute(
+                    sa.text(f"SELECT count(*) FROM {ddl.qualified_name}")
+                ).scalar_one()
+            self.assertGreater(count, 0)
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text("REVOKE ALL ON provider_practice FROM access_set_other")
+                )
+
+    def test_columns_of_no_known_table_need_table_wide_select(self) -> None:
+        """sqlalchemy.column("practice_id") could come from any table the view
+        reads, and a whole row reads every column, so a column grant on the
+        others is not enough; literal SQL
+        could read any table at all, so views refuse it."""
+        table = scenario.T_PROVIDER_PRACTICE
+        queries: dict[str, typing.Callable[[typing.Any], sa.Select]] = {
+            "unbound": lambda provider: (
+                sa.select(sa.column("practice_id", sa.Integer))
+                .select_from(table)
+                .where(table.c.provider_id == provider)
+            ),
+            "literal": lambda provider: (
+                sa.select(sa.literal_column("practice_id", sa.Integer))
+                .select_from(table)
+                .where(table.c.provider_id == provider)
+            ),
+            "whole_row": lambda provider: sa.select(
+                sa.func.to_jsonb(table.table_valued())
+                .op("->>")("practice_id")
+                .cast(sa.Integer)
+            ).where(table.c.provider_id == provider),
+            "text": lambda provider: sa.select(table.c.practice_id).where(
+                table.c.provider_id == provider, sa.text("true")
+            ),
+        }
+        for name, query in queries.items():
+            if name not in ("unbound", "whole_row"):
+                # Literal SQL could read any table: views refuse it.
+                with self.assertRaisesRegex(ValueError, "literal SQL"):
+                    access_set.AccessSet.from_sqla(
+                        name,
+                        query,
+                        [scenario.PROVIDER_ID],
+                        access_set.Strategy.view,
+                    )
+                access_set.AccessSet.from_sqla(
+                    name, query, [scenario.PROVIDER_ID], access_set.Strategy.function
+                )
+                continue
+            with self.subTest(name):
+                used = access_set.AccessSet.from_sqla(
+                    name,
+                    query,
+                    [scenario.PROVIDER_ID],
+                    access_set.Strategy.view,
+                )
+                ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+                with self.engine.begin() as connection:
+                    create_policies.create_access_set(connection, ddl)
+                counts = []
+                try:
+                    for grant in (
+                        (
+                            "GRANT SELECT (provider_id, practice_id) ON "
+                            "provider_practice TO access_set_other"
+                        ),
+                        "GRANT SELECT ON provider_practice TO access_set_other",
+                    ):
+                        with self.engine.begin() as connection:
+                            connection.execute(sa.text(grant))
+                        with self.engine.connect() as connection, connection.begin():
+                            scenario.set_session(
+                                connection, scenario.sessions()["staff"]
+                            )
+                            connection.execute(
+                                sa.text("SET LOCAL ROLE access_set_other")
+                            )
+                            counts.append(
+                                connection.execute(
+                                    sa.text(
+                                        f"SELECT count(*) FROM {ddl.qualified_name}"
+                                    )
+                                ).scalar_one()
+                            )
+                finally:
+                    with self.engine.begin() as connection:
+                        connection.execute(
+                            sa.text(
+                                "REVOKE ALL ON provider_practice FROM access_set_other"
+                            )
+                        )
+                self.assertEqual(counts[0], 0)
+                self.assertGreater(counts[1], 0)
+
+    def test_owner_keywords_are_resolved(self) -> None:
+        """owner="CURRENT_USER" is rendered as the keyword; the object's
+        owner is the role it resolves to."""
+        used = access_set.AccessSet.from_sqla(
+            "keyword_owner",
+            lambda provider: sa.select(
+                scenario.T_PROVIDER_PRACTICE.c.practice_id
+            ).where(scenario.T_PROVIDER_PRACTICE.c.provider_id == provider),
+            [scenario.PROVIDER_ID],
+            access_set.Strategy.view,
+            owner="CURRENT_USER",
+        )
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+        for _ in range(2):
+            with self.engine.begin() as connection:
+                create_policies.create_access_set(connection, ddl)
+        with self.engine.begin() as connection:
+            access_set.check_object_owners(
+                connection, [("VIEW", ddl.qualified_name, "CURRENT_USER")]
+            )
+            with self.assertRaises(access_set.AccessSetOwnerError):
+                access_set.check_object_owners(
+                    connection, [("VIEW", ddl.qualified_name, "access_set_other")]
+                )
+
+    def test_views_that_read_no_tables(self) -> None:
+        used = access_set.AccessSet.from_sqla(
+            "no_tables",
+            lambda provider: sa.select(
+                sa.func.generate_series(provider, provider + 2, type_=sa.Integer)
+            ),
+            [scenario.PROVIDER_ID],
+            access_set.Strategy.view,
+        )
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+        with self.engine.begin() as connection:
+            create_policies.create_access_set(connection, ddl)
+        with self.engine.connect() as connection, connection.begin():
+            scenario.set_session(connection, scenario.sessions()["staff"])
+            count = connection.execute(
+                sa.text(f"SELECT count(*) FROM {ddl.qualified_name}")
+            ).scalar_one()
+        self.assertEqual(count, 3)
+
+    def test_objects_the_current_role_created_are_reused(self) -> None:
+        """A migration role that is not an administrator owns the helpers it
+        creates, and running again reuses them."""
+        used = access_set.AccessSet.from_sqla(
+            "mine",
+            lambda provider: sa.select(
+                scenario.T_PROVIDER_PRACTICE.c.practice_id
+            ).where(scenario.T_PROVIDER_PRACTICE.c.provider_id == provider),
+            [scenario.PROVIDER_ID],
+            access_set.Strategy.function,
+        )
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+        with self.engine.begin() as connection:
+            connection.execute(sa.text("CREATE ROLE access_set_migrator"))
+            connection.execute(
+                sa.text("GRANT CREATE ON SCHEMA public TO access_set_migrator")
+            )
+            connection.execute(
+                sa.text("GRANT SELECT ON provider_practice TO access_set_migrator")
+            )
+        try:
+            for _ in range(2):
+                with self.engine.begin() as connection:
+                    connection.execute(sa.text("SET LOCAL ROLE access_set_migrator"))
+                    create_policies.create_access_set(connection, ddl)
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(sa.text("DROP OWNED BY access_set_migrator"))
+                connection.execute(sa.text("DROP ROLE access_set_migrator"))
+
+    def test_objects_other_roles_created_under_the_name_are_rejected(self) -> None:
+        """Helper names are predictable: a role that may create objects could
+        create one first, returning any keys."""
+        used = access_set.AccessSet.from_sqla(
+            "planted",
+            lambda provider: sa.select(
+                scenario.T_PROVIDER_PRACTICE.c.practice_id
+            ).where(scenario.T_PROVIDER_PRACTICE.c.provider_id == provider),
+            [scenario.PROVIDER_ID],
+            access_set.Strategy.view,
+        )
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+        with self.engine.begin() as connection:
+            connection.execute(
+                sa.text("GRANT CREATE ON SCHEMA public TO access_set_other")
+            )
+            connection.execute(sa.text("SET LOCAL ROLE access_set_other"))
+            connection.execute(
+                sa.text(
+                    f"CREATE VIEW {ddl.qualified_name} (set_key) AS "
+                    "SELECT g FROM generate_series(1, 100) g"
+                )
+            )
+        self.addCleanup(self._drop_planted, ddl)
+        with (
+            self.assertRaisesRegex(access_set.AccessSetOwnerError, "access_set_other"),
+            self.engine.begin() as connection,
+        ):
+            create_policies.create_access_set(connection, ddl)
+
+    def _drop_planted(self, ddl: access_set.AccessSetDDL) -> None:
+        with self.engine.begin() as connection:
+            connection.execute(sa.text(ddl.drop))
+            connection.execute(
+                sa.text("REVOKE CREATE ON SCHEMA public FROM access_set_other")
+            )
 
     def test_other_roles_cannot(self) -> None:
         for strategy in (access_set.Strategy.function, access_set.Strategy.view):
@@ -351,6 +767,101 @@ class PolicyShapeTests(unittest.TestCase):
                 )
                 self.assertEqual(counts, {"unset": 0, "patient": 3})
 
+    def test_selecting_from_the_helper_gives_no_keys_while_unset(self) -> None:
+        """A role granted the helper can call it directly, without the
+        policy's unset-value check; the helper has its own, so even a query
+        that is not strict in the value (coalesce) returns nothing."""
+        sessions = {"unset": {}, "patient": {"account_id": str(scenario.PATIENT)}}
+        account = scenario.T_ACCOUNT.c.id
+        queries = {
+            "not strict": lambda a: sa.select(account).where(
+                account == sa.func.coalesce(a, account)
+            ),
+            "aggregate": lambda a: sa.select(
+                sa.func.coalesce(sa.func.max(account), 1)
+            ).where(account == a),
+        }
+        for strategy in (access_set.Strategy.function, access_set.Strategy.view):
+            for label, query in queries.items():
+                with self.subTest(strategy=strategy, query=label):
+                    used = access_set.AccessSet.from_sqla(
+                        "direct", query, [scenario.ACCOUNT_ID], strategy
+                    )
+                    self._count(
+                        "note", _membership(used, scenario.T_NOTE.c.account_id), {}
+                    )
+                    ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+                    source = (
+                        f"{ddl.qualified_name}()"
+                        if strategy is access_set.Strategy.function
+                        else ddl.qualified_name
+                    )
+                    counts = {}
+                    for name, settings in sessions.items():
+                        with self.engine.connect() as connection, connection.begin():
+                            scenario.set_session(connection, settings)
+                            counts[name] = connection.execute(
+                                sa.text(f"SELECT count(*) FROM {source}")
+                            ).scalar_one()
+                    self.assertEqual(counts, {"unset": 0, "patient": 1})
+
+    def test_left_out_tables_still_need_select_on_their_key(self) -> None:
+        """priv_note -> priv_account leaves priv_account out; the subquery
+        over it would fail for a role that may not select its key, so the
+        policy grants such a role nothing."""
+        account_arg = scenario.ACCOUNT_ID
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class Account(Base):
+            __tablename__ = "priv_account"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_primary_key(account_arg, name="own")
+            ]
+
+        class Note(Base):
+            __tablename__ = "priv_note"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            account_id: orm.Mapped[int] = orm.mapped_column(
+                sa.ForeignKey("priv_account.id")
+            )
+            account: orm.Mapped[Account] = orm.relationship(viewonly=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path("account", condition_arg=account_arg)
+            ]
+
+        with self.engine.begin() as connection:
+            Base.metadata.create_all(connection)
+            connection.execute(sa.text("INSERT INTO priv_account VALUES (1)"))
+            connection.execute(sa.text("INSERT INTO priv_note VALUES (10, 1)"))
+            create_policies.create_policies_no_commit(Base, connection)
+            connection.execute(sa.text("CREATE ROLE note_reader"))
+            connection.execute(sa.text("GRANT SELECT ON priv_note TO note_reader"))
+        try:
+            counts = []
+            for grant in (None, "GRANT SELECT (id) ON priv_account TO note_reader"):
+                if grant:
+                    with self.engine.begin() as connection:
+                        connection.execute(sa.text(grant))
+                with self.engine.connect() as connection, connection.begin():
+                    connection.execute(sa.text("SET LOCAL ROLE note_reader"))
+                    connection.execute(sa.text("SET LOCAL rls.account_id = '1'"))
+                    counts.append(
+                        connection.execute(
+                            sa.text("SELECT count(*) FROM priv_note")
+                        ).scalar_one()
+                    )
+            self.assertEqual(counts, [0, 1])
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(sa.text("DROP OWNED BY note_reader"))
+                connection.execute(sa.text("DROP ROLE note_reader"))
+                Base.metadata.drop_all(connection)
+
     def test_negated_access_sets_agree_with_null_keys(self) -> None:
         """A patient without a guide has the key NULL; NOT contains() must
         allow every provider whatever the strategy."""
@@ -389,6 +900,718 @@ class PolicyShapeTests(unittest.TestCase):
         self.assertEqual(
             results[access_set.Strategy.view], results[access_set.Strategy.inline]
         )
+
+    def _owned_view_base(self, owner: str) -> type[orm.DeclarativeBase]:
+        """provider_practice with its own policy, and note with a policy
+        using a view of it owned by ``owner``."""
+        used = access_set.AccessSet.from_sqla(
+            "owned_practices",
+            lambda p: sa.select(scenario.T_PROVIDER_PRACTICE.c.practice_id).where(
+                scenario.T_PROVIDER_PRACTICE.c.provider_id == p
+            ),
+            [scenario.PROVIDER_ID],
+            access_set.Strategy.view,
+            owner=owner,
+        )
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+        register.table_policies(
+            sa.Table("provider_practice", Base.metadata, sa.Column("provider_id")),
+            [
+                policy.Policy.from_sqla(
+                    expr=lambda p: scenario.T_PROVIDER_PRACTICE.c.provider_id == p,
+                    condition_args=[scenario.PROVIDER_ID],
+                    cmd=policy.Command.all,
+                )
+            ],
+        )
+        register.table_policies(
+            sa.Table("note", Base.metadata, sa.Column("account_id")),
+            [
+                policy.Policy.from_sqla(
+                    expr=_membership(used, scenario.T_NOTE.c.account_id),
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                )
+            ],
+        )
+        return Base
+
+    def test_view_owners_are_checked_once_rls_is_set(self) -> None:
+        """create_policies_no_commit enables and forces RLS after creating the
+        helpers: their owners are checked against the final settings."""
+        with self.engine.begin() as connection:
+            scenario.drop_policies(connection)
+            connection.execute(
+                sa.text(
+                    "ALTER TABLE provider_practice NO FORCE ROW LEVEL SECURITY, "
+                    "DISABLE ROW LEVEL SECURITY"
+                )
+            )
+        with (
+            self.assertRaisesRegex(access_set.AccessSetOwnerError, "provider_practice"),
+            self.engine.begin() as connection,
+        ):
+            create_policies.create_policies_no_commit(
+                self._owned_view_base(scenario.ACCESS_SET_RLS_OWNER), connection
+            )
+
+    def test_owning_the_tables_through_a_role_counts(self) -> None:
+        """A view owner that inherits the role owning the tables it reads
+        bypasses their RLS when it is not forced."""
+        with self.engine.begin() as connection:
+            scenario.drop_policies(connection)
+            connection.execute(sa.text("CREATE ROLE access_set_table_owner"))
+            connection.execute(
+                sa.text("CREATE ROLE access_set_member IN ROLE access_set_table_owner")
+            )
+            connection.execute(
+                sa.text("GRANT CREATE ON SCHEMA public TO access_set_member")
+            )
+            connection.execute(
+                sa.text("ALTER TABLE provider_practice OWNER TO access_set_table_owner")
+            )
+        try:
+            base = self._owned_view_base("access_set_member")
+            base.metadata.info["rls_modes"]["provider_practice"] = policy.RlsMode.enable
+            with self.engine.begin() as connection:
+                create_policies.create_policies_no_commit(base, connection)
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text("ALTER TABLE provider_practice FORCE ROW LEVEL SECURITY")
+                )
+                with self.assertRaises(access_set.AccessSetOwnerError):
+                    create_policies.create_policies_no_commit(
+                        self._owned_view_base("access_set_member"), connection
+                    )
+        finally:
+            with self.engine.begin() as connection:
+                scenario.drop_policies(connection)
+                connection.execute(
+                    sa.text("ALTER TABLE provider_practice OWNER TO CURRENT_USER")
+                )
+                connection.execute(sa.text("DROP OWNED BY access_set_member"))
+                connection.execute(sa.text("DROP ROLE access_set_member"))
+                connection.execute(sa.text("DROP ROLE access_set_table_owner"))
+
+    def test_helpers_no_policy_uses_are_dropped(self) -> None:
+        """doc's staff policy reads a view until team_staff gets a
+        restrictive policy, then auto writes it inline: the view, still
+        granted and bypassing row level security, must not stay behind."""
+        base = test_paths._models()
+        staff = test_paths._resolved(base, "doc")["staff"]
+        ddl = typing.cast(access_set.AccessSetDDL, staff.access_sets[0].ddl)
+        self.assertIs(ddl.kind, access_set.AccessSetKind.view)
+
+        def team_staff_policies() -> list[typing.Any]:
+            return [
+                policy.Policy.from_path(
+                    "staff", condition_arg=test_paths.STAFF_ID, name="own"
+                ),
+                policy.Policy.from_sqla(
+                    expr=lambda: sa.false(),
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                    policy_type=policy.PolicyType.restrictive,
+                    name="none",
+                ),
+            ]
+
+        flipped = test_paths._models(team_staff_policies=team_staff_policies)
+
+        def exists() -> bool:
+            with self.engine.connect() as connection:
+                return connection.execute(
+                    sa.text("SELECT to_regclass(:name) IS NOT NULL"),
+                    {"name": ddl.qualified_name},
+                ).scalar_one()
+
+        try:
+            with self.engine.begin() as connection:
+                base.metadata.create_all(connection)
+                create_policies.create_policies_no_commit(base, connection)
+            self.assertTrue(exists())
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", paths.PathPolicyWarning)
+                with self.engine.begin() as connection:
+                    create_policies.create_policies_no_commit(flipped, connection)
+            self.assertFalse(exists())
+        finally:
+            with self.engine.begin() as connection:
+                tables = ", ".join(base.metadata.tables)
+                connection.execute(sa.text(f"DROP TABLE {tables} CASCADE"))
+
+    def test_policies_named_as_is_have_no_earlier_versions(self) -> None:
+        """A policy given the name "tenant_access" must not make a policy
+        named "tenant_12345678" look like an earlier version of it."""
+        declared = policy.Policy.from_sqla(
+            expr=sa.true, condition_args=[], cmd=policy.Command.select
+        ).model_copy(update={"name": "tenant_access"})
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+        register.table_policies(
+            sa.Table("named_as_is", Base.metadata, sa.Column("id", sa.Integer)),
+            [declared],
+        )
+        try:
+            with self.engine.begin() as connection:
+                Base.metadata.create_all(connection)
+                connection.execute(
+                    sa.text(
+                        "CREATE POLICY tenant_12345678 ON named_as_is AS "
+                        "RESTRICTIVE FOR SELECT USING (id > 0)"
+                    )
+                )
+                create_policies.create_policies_no_commit(Base, connection)
+                names = (
+                    connection.execute(
+                        sa.text(
+                            "SELECT polname FROM pg_policy WHERE "
+                            "polrelid = 'named_as_is'::regclass ORDER BY 1"
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            self.assertEqual(names, ["tenant_12345678", "tenant_access"])
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(sa.text("DROP TABLE named_as_is"))
+
+    def test_helpers_in_schemas_no_longer_declared_are_dropped(self) -> None:
+        """A retired helper may live in a schema nothing declares any more."""
+        used = access_set.AccessSet.from_sqla(
+            "retired",
+            lambda provider: sa.select(
+                scenario.T_PROVIDER_PRACTICE.c.practice_id
+            ).where(scenario.T_PROVIDER_PRACTICE.c.provider_id == provider),
+            [scenario.PROVIDER_ID],
+            access_set.Strategy.view,
+            schema="retired_helpers",
+        )
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+        with self.engine.begin() as connection:
+            connection.execute(sa.text("CREATE SCHEMA IF NOT EXISTS retired_helpers"))
+            create_policies.create_access_set(connection, ddl)
+        base = test_paths._models()
+        try:
+            with self.engine.begin() as connection:
+                base.metadata.create_all(connection)
+                create_policies.create_policies_no_commit(base, connection)
+                self.assertIsNone(
+                    connection.execute(
+                        sa.text("SELECT to_regclass(:name)"),
+                        {"name": ddl.qualified_name},
+                    ).scalar_one()
+                )
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text(f"DROP TABLE {', '.join(base.metadata.tables)} CASCADE")
+                )
+                connection.execute(sa.text("DROP SCHEMA retired_helpers CASCADE"))
+
+    def test_one_key_paths_match_inline_through_views(self) -> None:
+        """Postgres evaluates the inline subquery as the owner of a view the
+        table is read through, while a function runs as the session: an
+        unprovable one-key path must be written inline."""
+        guide = policy.ConditionArg(comparator_name="guide_id", type=sa.Integer)
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class Patient(Base):
+            __tablename__ = "fv_patient"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            guide_id: orm.Mapped[int] = orm.mapped_column(unique=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_sqla(
+                    expr=lambda: sa.true(),
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                    roles=["fv_clinician"],
+                    name="clinicians",
+                )
+            ]
+
+        class Note(Base):
+            __tablename__ = "fv_note"
+            id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+            patient_id: orm.Mapped[int] = orm.mapped_column(
+                sa.ForeignKey("fv_patient.id")
+            )
+            patient: orm.Mapped[Patient] = orm.relationship(viewonly=True)
+            __rls_policies__: typing.ClassVar = [
+                policy.Policy.from_path(
+                    "patient",
+                    condition_arg=guide,
+                    column="guide_id",
+                    cmd=policy.Command.select,
+                    name="guide",
+                )
+            ]
+
+        try:
+            with self.engine.begin() as connection:
+                for statement in (
+                    "CREATE ROLE fv_clinician",
+                    "CREATE ROLE fv_reporter",
+                ):
+                    connection.execute(sa.text(statement))
+                Base.metadata.create_all(connection)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", paths.PathPolicyWarning)
+                    create_policies.create_policies_no_commit(Base, connection)
+                for statement in (
+                    "INSERT INTO fv_patient VALUES (1, 7)",
+                    "INSERT INTO fv_note VALUES (100, 1)",
+                    "GRANT SELECT ON fv_patient, fv_note TO fv_clinician, fv_reporter",
+                    "CREATE VIEW fv_note_v AS SELECT * FROM fv_note",
+                    "ALTER VIEW fv_note_v OWNER TO fv_reporter",
+                    "GRANT SELECT ON fv_note_v TO fv_clinician",
+                ):
+                    connection.execute(sa.text(statement))
+            seen = {}
+            for source in ("fv_note", "fv_note_v"):
+                with self.engine.connect() as connection, connection.begin():
+                    connection.execute(sa.text("SET LOCAL ROLE fv_clinician"))
+                    connection.execute(sa.text("SET LOCAL rls.guide_id = '7'"))
+                    seen[source] = (
+                        connection.execute(sa.text(f"SELECT id FROM {source}"))
+                        .scalars()
+                        .all()
+                    )
+            # As inline: through the view, patient is read as fv_reporter,
+            # whose policies grant nothing.
+            self.assertEqual(seen, {"fv_note": [100], "fv_note_v": []})
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text("DROP TABLE IF EXISTS fv_note, fv_patient CASCADE")
+                )
+                for role in ("fv_clinician", "fv_reporter"):
+                    connection.execute(
+                        sa.text(
+                            f"DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE "
+                            f"rolname = '{role}') THEN DROP OWNED BY {role}; "
+                            f"DROP ROLE {role}; END IF; END $$"
+                        )
+                    )
+
+    def test_left_out_tables_need_their_key_enforced_on_every_row(self) -> None:
+        """member's paths leave team out by member.team_id; with its RI
+        triggers disabled (or only firing for replication), rows can point
+        at missing teams although the key reads as validated."""
+        base = test_paths._models()
+        assumptions = paths.path_assumptions(base.metadata)
+        self.assertIn(("member", "team_id", "team", "id"), assumptions.keys)
+        try:
+            with self.engine.begin() as connection:
+                base.metadata.create_all(connection)
+                create_policies.create_policies_no_commit(base, connection)
+            for change, undo in (
+                (
+                    "ALTER TABLE team DISABLE TRIGGER ALL",
+                    "ALTER TABLE team ENABLE TRIGGER ALL",
+                ),
+                (
+                    "ALTER TABLE member DISABLE TRIGGER ALL",
+                    "ALTER TABLE member ENABLE TRIGGER ALL",
+                ),
+                (
+                    'ALTER TABLE member ENABLE REPLICA TRIGGER "{trigger}"',
+                    'ALTER TABLE member ENABLE TRIGGER "{trigger}"',
+                ),
+                # Its rows, which a query of member returns, are not checked.
+                (
+                    "CREATE TABLE member_child () INHERITS (member)",
+                    "DROP TABLE member_child",
+                ),
+            ):
+                with self.subTest(change), self.engine.begin() as connection:
+                    # An RI trigger checking member.team_id.
+                    trigger = connection.execute(
+                        sa.text(
+                            "SELECT tg.tgname FROM pg_trigger tg JOIN pg_constraint k "
+                            "ON k.oid = tg.tgconstraint WHERE tg.tgrelid = "
+                            "'member'::regclass AND k.confrelid = 'team'::regclass "
+                            "ORDER BY 1 LIMIT 1"
+                        )
+                    ).scalar_one()
+                    change, undo = (
+                        change.format(trigger=trigger),
+                        undo.format(trigger=trigger),
+                    )
+                    connection.execute(sa.text(change))
+                    with self.assertRaisesRegex(
+                        paths.PathAssumptionError, "foreign key"
+                    ):
+                        paths.check_path_assumptions(connection, assumptions)
+                    connection.execute(sa.text(undo))
+                    paths.check_path_assumptions(connection, assumptions)
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text(f"DROP TABLE {', '.join(base.metadata.tables)} CASCADE")
+                )
+
+    def test_renamed_path_policies_do_not_outlive_their_proof(self) -> None:
+        """Deploy 1 writes doc's staff path as a view; deploy 2 renames the
+        policy; deploy 3 restricts team_staff. The old policy, no longer
+        declared, must not keep showing docs through its view."""
+
+        def models(doc_name: str, restricted: bool) -> type[orm.DeclarativeBase]:
+            def team_staff_policies() -> list[typing.Any]:
+                declared: list[typing.Any] = [
+                    policy.Policy.from_path(
+                        "staff", condition_arg=test_paths.STAFF_ID, name="own"
+                    )
+                ]
+                if restricted:
+                    declared.append(
+                        policy.Policy.from_sqla(
+                            expr=lambda: sa.false(),
+                            condition_args=[],
+                            cmd=policy.Command.select,
+                            policy_type=policy.PolicyType.restrictive,
+                            name="none",
+                        )
+                    )
+                return declared
+
+            def doc_policies() -> list[typing.Any]:
+                return [
+                    policy.Policy.from_path(
+                        "member",
+                        "team",
+                        "staff",
+                        condition_arg=test_paths.STAFF_ID,
+                        name=doc_name,
+                    )
+                ]
+
+            return test_paths._models(team_staff_policies, doc_policies)
+
+        first = models("staff", False)
+        try:
+            with self.engine.begin() as connection:
+                first.metadata.create_all(connection)
+                for statement in (
+                    "INSERT INTO staff VALUES (1)",
+                    "INSERT INTO team VALUES (10)",
+                    "INSERT INTO team_staff VALUES (10, 1)",
+                    "INSERT INTO member VALUES (100, 10, 1), (101, 10, 1)",
+                    "INSERT INTO doc VALUES (1000, 100), (1001, 101)",
+                    "CREATE ROLE path_renamed",
+                    (
+                        "GRANT SELECT ON staff, team, team_staff, member, doc "
+                        "TO path_renamed"
+                    ),
+                ):
+                    connection.execute(sa.text(statement))
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", paths.PathPolicyWarning)
+                for base in (
+                    first,
+                    models("by_staff", False),
+                    models("by_staff", True),
+                ):
+                    with self.engine.begin() as connection:
+                        create_policies.create_policies_no_commit(base, connection)
+            with self.engine.connect() as connection, connection.begin():
+                connection.execute(sa.text("SET LOCAL ROLE path_renamed"))
+                connection.execute(sa.text("SET LOCAL rls.staff_id = '1'"))
+                docs = connection.execute(sa.text("SELECT id FROM doc")).all()
+            self.assertEqual(docs, [])
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text(f"DROP TABLE {', '.join(first.metadata.tables)} CASCADE")
+                )
+                connection.execute(
+                    sa.text(
+                        "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE "
+                        "rolname = 'path_renamed') THEN DROP OWNED BY path_renamed; "
+                        "DROP ROLE path_renamed; END IF; END $$"
+                    )
+                )
+
+    def test_path_policies_kept_in_the_database_are_still_checked(self) -> None:
+        """A path policy left installed (restrictive and renamed, or on
+        tables no longer in the models) still relies on its proof, which its
+        comment stores: a later restriction on its path is refused."""
+
+        def models(
+            doc_name: str, restricted: bool = False
+        ) -> type[orm.DeclarativeBase]:
+            def team_staff_policies() -> list[typing.Any]:
+                declared: list[typing.Any] = [
+                    policy.Policy.from_path(
+                        "staff", condition_arg=test_paths.STAFF_ID, name="own"
+                    )
+                ]
+                if restricted:
+                    declared.append(
+                        policy.Policy.from_sqla(
+                            expr=lambda: sa.false(),
+                            condition_args=[],
+                            cmd=policy.Command.select,
+                            policy_type=policy.PolicyType.restrictive,
+                            name="none",
+                        )
+                    )
+                return declared
+
+            def doc_policies() -> list[typing.Any]:
+                return [
+                    policy.Policy.from_path(
+                        "member", condition_arg=test_paths.MEMBER_ID, name="m"
+                    ),
+                    policy.Policy.from_path(
+                        "member",
+                        "team",
+                        "staff",
+                        condition_arg=test_paths.STAFF_ID,
+                        policy_type=policy.PolicyType.restrictive,
+                        name=doc_name,
+                    ),
+                ]
+
+            return test_paths._models(team_staff_policies, doc_policies)
+
+        class Other(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Other)
+        sa.Table("kept_other", Other.metadata, sa.Column("id", sa.Integer))
+
+        first = models("staff")
+        tables = ", ".join(first.metadata.tables)
+        for scenario_name in ("renamed restrictive", "removed from the models"):
+            with self.subTest(scenario_name):
+                try:
+                    with self.engine.begin() as connection:
+                        first.metadata.create_all(connection)
+                        create_policies.create_policies_no_commit(first, connection)
+                    if scenario_name == "renamed restrictive":
+                        with self.engine.begin() as connection:
+                            create_policies.create_policies_no_commit(
+                                models("by_staff"), connection
+                            )
+                        later, restrict = models("by_staff", restricted=True), None
+                    else:
+                        later = Other
+                        restrict = (
+                            "CREATE POLICY none ON team_staff AS RESTRICTIVE "
+                            "FOR SELECT USING (false)"
+                        )
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", paths.PathPolicyWarning)
+                        with self.engine.begin() as connection:
+                            Other.metadata.create_all(connection)
+                            if restrict:
+                                connection.execute(sa.text(restrict))
+                            with self.assertRaisesRegex(
+                                paths.PathAssumptionError, "staff_"
+                            ):
+                                create_policies.create_policies_no_commit(
+                                    later, connection
+                                )
+                finally:
+                    with self.engine.begin() as connection:
+                        connection.execute(
+                            sa.text(
+                                f"DROP TABLE IF EXISTS {tables}, kept_other CASCADE"
+                            )
+                        )
+
+    def test_helpers_check_the_tables_their_path_left_out(self) -> None:
+        """doc's staff view leaves team and staff out; a role granted the view
+        reads it directly only if it may select their keys, as the subquery
+        over every table would require."""
+        base = test_paths._models()
+        ddl = typing.cast(
+            access_set.AccessSetDDL,
+            test_paths._resolved(base, "doc")["staff"].access_sets[0].ddl,
+        )
+        try:
+            with self.engine.begin() as connection:
+                base.metadata.create_all(connection)
+                create_policies.create_policies_no_commit(base, connection)
+                for statement in (
+                    "INSERT INTO staff VALUES (1)",
+                    "INSERT INTO team VALUES (10)",
+                    "INSERT INTO team_staff VALUES (10, 1)",
+                    "INSERT INTO member VALUES (100, 10, 1)",
+                    "CREATE ROLE path_reader",
+                    "GRANT SELECT ON member, team_staff, team TO path_reader",
+                ):
+                    connection.execute(sa.text(statement))
+            keys = []
+            for grant in (None, "GRANT SELECT (id) ON staff TO path_reader"):
+                if grant:
+                    with self.engine.begin() as connection:
+                        connection.execute(sa.text(grant))
+                with self.engine.connect() as connection, connection.begin():
+                    connection.execute(sa.text("SET LOCAL ROLE path_reader"))
+                    connection.execute(sa.text("SET LOCAL rls.staff_id = '1'"))
+                    keys.append(
+                        connection.execute(
+                            sa.text(f"SELECT set_key FROM {ddl.qualified_name}")
+                        )
+                        .scalars()
+                        .all()
+                    )
+            self.assertEqual(keys, [[], [100]])
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text(f"DROP TABLE {', '.join(base.metadata.tables)} CASCADE")
+                )
+                connection.execute(
+                    sa.text(
+                        "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE "
+                        "rolname = 'path_reader') THEN DROP OWNED BY path_reader; "
+                        "DROP ROLE path_reader; END IF; END $$"
+                    )
+                )
+
+    def test_the_policies_proving_a_path_must_be_installed(self) -> None:
+        """doc's staff view relies on team_staff's own policy to show the
+        session every team_staff row it reads; without it in the database as
+        declared (a migration that excluded the table, an ALTER POLICY), the
+        check refuses."""
+        base = test_paths._models()
+        with self.engine.begin() as connection:
+            connection.execute(
+                sa.text(
+                    "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE "
+                    "rolname = 'path_nobody') THEN CREATE ROLE path_nobody; "
+                    "END IF; END $$"
+                )
+            )
+        assumptions = paths.path_assumptions(base.metadata)
+        proving = {table: name for table, name, _ in assumptions.policies}
+        self.assertTrue(proving["team_staff"].startswith("own_"))
+        try:
+            with self.engine.begin() as connection:
+                base.metadata.create_all(connection)
+                create_policies.create_policies_no_commit(base, connection)
+            own = proving["team_staff"]
+            for change in (
+                # Altered: the same name, another expression or roles.
+                f'ALTER POLICY "{own}" ON team_staff USING (false)',
+                f'ALTER POLICY "{own}" ON team_staff TO path_nobody',
+                f'DROP POLICY "{own}" ON team_staff',
+            ):
+                with self.subTest(change), self.engine.connect() as connection:
+                    with connection.begin():
+                        # As installed, it proves the path.
+                        paths.check_path_assumptions(connection, assumptions)
+                    with connection.begin():
+                        connection.execute(sa.text(change))
+                        with self.assertRaisesRegex(
+                            paths.PathAssumptionError, "team_staff"
+                        ):
+                            paths.check_path_assumptions(connection, assumptions)
+                        connection.rollback()
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text(f"DROP TABLE {', '.join(base.metadata.tables)} CASCADE")
+                )
+
+    def test_offline_migrations_check_in_the_script(self) -> None:
+        """alembic upgrade --sql cannot check the database: the script does,
+        raising if what path policies rely on does not hold."""
+        buffer = io.StringIO()
+        context = migration.MigrationContext.configure(
+            dialect_name="postgresql",
+            opts={"as_sql": True, "output_buffer": buffer},
+        )
+        operations = typing.cast(
+            alembic_ops.RLSOp, alembic_operations.Operations(context)
+        )
+        operations.check_rls_access_set_owners(
+            [],
+            tables=[("off_parent", False)],
+            keys=[("off_child", "parent_id", "off_parent", "id")],
+            policies=[
+                (
+                    "off_parent",
+                    "proof",
+                    (
+                        f"CREATE POLICY {paths.proof_check_name('proof')} ON off_parent AS "
+                        "PERMISSIVE FOR SELECT TO PUBLIC USING (true)"
+                    ),
+                )
+            ],
+        )
+        statements = [s for s in buffer.getvalue().split(";\n") if s.strip()]
+        self.assertEqual(len(statements), 4)
+        with self.engine.begin() as connection:
+            connection.execute(sa.text("CREATE TABLE off_parent (id int PRIMARY KEY)"))
+            connection.execute(
+                sa.text(
+                    "CREATE TABLE off_child (id int PRIMARY KEY, parent_id int "
+                    "CONSTRAINT off_fk REFERENCES off_parent (id))"
+                )
+            )
+            connection.execute(
+                sa.text("CREATE POLICY proof ON off_parent FOR SELECT USING (true)")
+            )
+        try:
+
+            def run() -> None:
+                with self.engine.begin() as connection:
+                    for statement in statements:
+                        connection.exec_driver_sql(statement)
+
+            run()
+            for change, undo, message in (
+                (
+                    "ALTER TABLE off_child ALTER CONSTRAINT off_fk DEFERRABLE",
+                    "ALTER TABLE off_child ALTER CONSTRAINT off_fk NOT DEFERRABLE",
+                    "no validated, non-deferrable foreign key",
+                ),
+                (
+                    "ALTER TABLE off_parent ENABLE ROW LEVEL SECURITY",
+                    "ALTER TABLE off_parent DISABLE ROW LEVEL SECURITY",
+                    "no declared policies",
+                ),
+                (
+                    (
+                        "CREATE POLICY hide ON off_parent AS RESTRICTIVE FOR SELECT "
+                        "USING (false)"
+                    ),
+                    "DROP POLICY hide ON off_parent",
+                    "restrictive policies",
+                ),
+                (
+                    "DROP POLICY proof ON off_parent",
+                    "CREATE POLICY proof ON off_parent FOR SELECT USING (true)",
+                    "does not have",
+                ),
+            ):
+                with self.subTest(change):
+                    with self.engine.begin() as connection:
+                        connection.execute(sa.text(change))
+                    with self.assertRaisesRegex(sa.exc.DBAPIError, message):
+                        run()
+                    with self.engine.begin() as connection:
+                        connection.execute(sa.text(undo))
+                    run()
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(sa.text("DROP TABLE off_child, off_parent"))
 
     def test_helpers_are_created_in_the_current_schema(self) -> None:
         """A helper of the same name elsewhere on the search_path (which
@@ -593,6 +1816,154 @@ class AlembicTests(unittest.TestCase):
         self._run(ops)
         self.assertEqual(len(self._helpers_schema()), 1)
 
+    def test_migrations_check_what_path_policies_rely_on(self) -> None:
+        """A migration ends by checking the access set objects' owners and
+        the path policies' assumptions: Alembic does not validate foreign
+        keys, and trusts objects it finds under the helpers' names."""
+        with self.engine.begin() as connection:
+            scenario.apply_variant(connection, "baseline")
+            scenario.drop_policies(connection)
+        ops = self._autogenerate(scenario.build("auto"))
+        check = ops[-1]
+        self.assertIsInstance(check, alembic_ops.CheckAccessSetOwnersOp)
+        self.assertIn(("note", "account_id", "account", "id"), check.keys)
+        self.assertIn(("practice", True), check.tables)
+        self.assertEqual({kind for kind, _, _ in check.objects}, {"FUNCTION", "VIEW"})
+        self._run(ops)
+        # The rendered migration carries all of it.
+        rendered = autogenerate.render_python_code(
+            alembic_ops_module.UpgradeOps(ops=[check])
+        )
+        self.assertIn("keys=[[", rendered)
+        self.assertIn("['note', 'account_id', 'account', 'id']", rendered)
+        with self.engine.connect() as connection:
+            constraint = connection.execute(
+                sa.text(
+                    "SELECT conname FROM pg_constraint WHERE contype = 'f' "
+                    "AND conrelid = 'note'::regclass "
+                    "AND confrelid = 'account'::regclass"
+                )
+            ).scalar_one()
+        with (
+            self.assertRaisesRegex(paths.PathAssumptionError, "note.account_id"),
+            self.engine.begin() as connection,
+        ):
+            connection.execute(
+                sa.text(f"ALTER TABLE note DROP CONSTRAINT {constraint}")
+            )
+            connection.execute(
+                sa.text(
+                    f"ALTER TABLE note ADD CONSTRAINT {constraint} FOREIGN KEY "
+                    "(account_id) REFERENCES account (id) NOT VALID"
+                )
+            )
+            alembic_operations.Operations(
+                migration.MigrationContext.configure(connection)
+            ).invoke(check)
+        # An object another role created under a helper's name is rejected.
+        with self.engine.begin() as connection:
+            connection.execute(sa.text("CREATE ROLE alembic_other"))
+            connection.execute(
+                sa.text("GRANT CREATE ON SCHEMA public TO alembic_other")
+            )
+            connection.execute(sa.text("SET LOCAL ROLE alembic_other"))
+            connection.execute(sa.text("CREATE VIEW planted (set_key) AS SELECT 1"))
+        try:
+            with (
+                self.assertRaisesRegex(access_set.AccessSetOwnerError, "planted"),
+                self.engine.begin() as connection,
+            ):
+                alembic_operations.Operations(
+                    migration.MigrationContext.configure(connection)
+                ).invoke(
+                    alembic_ops.CheckAccessSetOwnersOp((), [("VIEW", "planted", None)])
+                )
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(sa.text("DROP VIEW planted"))
+                connection.execute(sa.text("DROP OWNED BY alembic_other"))
+                connection.execute(sa.text("DROP ROLE alembic_other"))
+            with self.engine.begin() as connection:
+                scenario.drop_policies(connection)
+
+    def test_migrations_store_and_check_what_path_policies_assume(self) -> None:
+        """Migrations write each path policy's assumptions into its comment,
+        and every migration's check verifies all of them, even one whose
+        metadata no longer declares the policy (an excluded table, say)."""
+        with self.engine.begin() as connection:
+            scenario.apply_variant(connection, "baseline")
+            scenario.drop_policies(connection)
+        ops = self._autogenerate(scenario.build("auto"))
+        check = ops[-1]
+        self.assertIsInstance(check, alembic_ops.CheckAccessSetOwnersOp)
+        self.assertTrue(any(table == "note" for table, _, _ in check.comments))
+        self._run(ops)
+        with self.engine.connect() as connection:
+            marked = connection.execute(
+                sa.text(
+                    "SELECT count(*) FROM pg_policy p "
+                    "WHERE p.polrelid = 'note'::regclass "
+                    "AND starts_with(obj_description(p.oid, 'pg_policy'), :marker)"
+                ),
+                {"marker": paths.PATH_POLICY_COMMENT},
+            ).scalar_one()
+        self.assertGreater(marked, 0)
+        with (
+            self.assertRaisesRegex(paths.PathAssumptionError, "later_restriction"),
+            self.engine.begin() as connection,
+        ):
+            # note's paths (and others) leave account out; a later migration that declares
+            # nothing about them still refuses a restriction on account.
+            connection.execute(
+                sa.text(
+                    "CREATE POLICY later_restriction ON account AS RESTRICTIVE "
+                    "FOR SELECT USING (true)"
+                )
+            )
+            alembic_operations.Operations(
+                migration.MigrationContext.configure(connection)
+            ).invoke(alembic_ops.CheckAccessSetOwnersOp(()))
+
+    def test_downgrades_restore_path_policies_with_their_comments(self) -> None:
+        """A migration that drops a path policy keeps its comment, so that
+        its downgrade recreates the policy still checked."""
+        with self.engine.begin() as connection:
+            scenario.apply_variant(connection, "baseline")
+            scenario.drop_policies(connection)
+        self._run(self._autogenerate(scenario.build("auto")))
+        later = self._autogenerate(scenario.build("baseline"))
+        drops = [
+            op
+            for op in later
+            if isinstance(op, alembic_ops.DropPolicyOp) and op.comment is not None
+        ]
+        self.assertTrue(drops)
+        self.assertTrue(
+            all(
+                (op.comment or "").startswith(paths.PATH_POLICY_COMMENT) for op in drops
+            )
+        )
+        self._run(later)
+        # One that needs no helper (the downgrade would recreate those too).
+        dropped = next(op for op in drops if "rls_access_set" not in op.expr)
+        restored = dropped.reverse()
+        self.assertEqual(restored.comment, dropped.comment)
+        self._run([restored])
+        with self.engine.connect() as connection:
+            comment = connection.execute(
+                sa.text(
+                    "SELECT obj_description(p.oid, 'pg_policy') FROM pg_policy p "
+                    "WHERE p.polname = :name"
+                ),
+                {"name": restored.policy_name},
+            ).scalar_one()
+        self.assertEqual(comment, dropped.comment)
+        # Rendered into the migration, for the downgrade.
+        rendered = autogenerate.render_python_code(
+            alembic_ops_module.UpgradeOps(ops=[restored])
+        )
+        self.assertIn("comment=", rendered)
+
     def test_round_trip(self) -> None:
         with self.engine.begin() as connection:
             scenario.apply_variant(connection, "baseline")
@@ -632,6 +2003,8 @@ class AlembicTests(unittest.TestCase):
             kinds,
             [("CreateAccessSetOp", "VIEW"), ("DropAccessSetOp", "FUNCTION")],
         )
+        # The view owners are checked last, once RLS is set.
+        self.assertIsInstance(ops[-1], alembic_ops.CheckAccessSetOwnersOp)
         drop_index = next(
             i for i, op in enumerate(ops) if isinstance(op, alembic_ops.DropAccessSetOp)
         )

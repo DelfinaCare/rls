@@ -103,6 +103,7 @@ def table_policies(
 def base_wrapper(
     Base: type[orm.DeclarativeMeta | orm.DeclarativeBase],
     context_model: type[pydantic.BaseModel] | None = None,
+    access_set_owner: str | None = None,
 ) -> type[orm.DeclarativeMeta | orm.DeclarativeBase]:
     """Register ``Base`` with the RLS alembic integration.
 
@@ -117,9 +118,18 @@ def base_wrapper(
     If ``context_model`` (the pydantic model used as the session context) is
     given, the policies of every model, including ones mapped later, are
     checked to only read fields of it; see ``validate_context``.
+
+    ``access_set_owner`` names the role that owns the views ``Policy.from_path``
+    chooses; by default they belong to the role that creates them, which
+    must then bypass row level security (an administrator).
     """
     # Register the alembic operations
     from rls import alembic_ops as _  # noqa: F401
+    from rls import paths
+
+    if access_set_owner is not None:
+        # The owner of the views that Policy.from_path chooses.
+        Base.metadata.info[paths.ACCESS_SET_OWNER_KEY] = access_set_owner
 
     Base.metadata.info.setdefault("rls_policies", {})
     Base.metadata.info.setdefault("rls_modes", {})
@@ -173,6 +183,21 @@ def base_wrapper_hook(mapper: orm.Mapper, class_: orm.DeclarativeMeta) -> None:
     if context_model is not None:
         _check_context_fields(table_name, rls_policies, context_model)
     class_.metadata.info["rls_policies"][table_name] = rls_policies
+    # Kept as declared: resolving replaces the entries above, and path
+    # policies mapped later read the declarations of the tables they cross.
+    # The list itself, not a copy, so that policies added to it later count.
+    from rls import paths
+
+    class_.metadata.info.setdefault(paths.DECLARED_POLICIES_KEY, {})[table_name] = (
+        rls_policies
+    )
+    # Their paths follow this mapper's relationships; if another class (of
+    # any registry on this metadata) also declares the table's policies,
+    # neither can be relied on to prove a path.
+    declaring = class_.metadata.info.setdefault(paths.DECLARING_MAPPERS_KEY, {})
+    declaring[table_name] = (
+        mapper if declaring.get(table_name, mapper) is mapper else None
+    )
     # Policies derived from relationships can only be built once the mappers
     # are configured; policy.resolved_policies does that when they are used.
     pending = class_.metadata.info.setdefault(policy.RELATIONSHIP_MAPPERS_KEY, {})
@@ -180,6 +205,13 @@ def base_wrapper_hook(mapper: orm.Mapper, class_: orm.DeclarativeMeta) -> None:
         pending[table_name] = mapper
     else:
         pending.pop(table_name, None)
+        # Installed as declared, no longer as last resolved.
+        for key in (
+            policy.RESOLVED_DECLARATIONS_KEY,
+            policy.RESOLVED_FINGERPRINTS_KEY,
+            policy.INSTALLED_FINGERPRINTS_KEY,
+        ):
+            class_.metadata.info.get(key, {}).pop(table_name, None)
     class_.metadata.info.setdefault("rls_modes", {})[table_name] = policy.RlsMode(
         getattr(class_, "__rls_mode__", policy.DEFAULT_RLS_MODE)
     )

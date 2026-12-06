@@ -51,6 +51,15 @@ sessions that can see both the article and the tag):
     ``fk = ANY ((SELECT rls_accessible_<x>_ids()))``: a ``STABLE SECURITY
     DEFINER`` function returning the accessible ids, evaluated once per
     query as an InitPlan.
+``path``
+    The rules declared with ``Policy.from_path(..., column="account_id")``,
+    which follow the relationships to the owning ``account_id`` and choose
+    a ``security_barrier`` view for each (the tables in between are proven
+    to allow those rows by their own path policies).  ``article_tags`` reads
+    links with ``from_path("tag")`` and keeps the generated write policies.
+``path_inline``
+    The same paths with ``strategy=Strategy.inline``: a correlated
+    ``EXISTS`` over the path's tables, which applies their policies.
 
 Every variant checks ``bypass_rls`` the way generated policies do (first,
 except in ``legacy``).  Results of each query are compared between variants, so a variant
@@ -89,6 +98,7 @@ import sqlalchemy
 from sqlalchemy import orm
 from sqlalchemy import sql
 
+from rls import access_set
 from rls import create_policies
 from rls import policy
 from rls import register
@@ -112,6 +122,8 @@ VARIANTS = (
     "in_subquery",
     "definer_per_row",
     "definer_array",
+    "path",
+    "path_inline",
 )
 BENCH_TABLES = ("books", "chapters", "articles", "article_tags")
 # Their owner policy only changes with the ``legacy`` variant.
@@ -192,6 +204,100 @@ class Article(Base):
     __rls_policies__: typing.ClassVar = [
         policy.Policy.from_relationship("tags", link_policies=True)
     ]
+
+
+# The same tables with the rules declared as paths to an account_id column:
+# the ``path`` variant lets Policy.from_path choose (views), ``path_inline``
+# writes the same paths inline.
+def _link_write_policies() -> list[policy.Policy]:
+    """The generated write policies of article_tags (both rows visible)."""
+    return [
+        p
+        for p in typing.cast(
+            list[policy.Policy], policy.resolved_policies(Base.metadata)["article_tags"]
+        )
+        if p.cmd is not policy.Command.select
+    ]
+
+
+def _path_base(strategy: access_set.Strategy | None) -> type[orm.DeclarativeBase]:
+    class PathBase(orm.DeclarativeBase):
+        pass
+
+    register.base_wrapper(PathBase)
+
+    def path(*names: str, cmd: policy.Command = policy.Command.all) -> typing.Any:
+        return policy.Policy.from_path(
+            *names,
+            condition_arg=ACCOUNT_ID,
+            column="account_id",
+            cmd=cmd,
+            strategy=strategy,
+        )
+
+    class PathAuthor(PathBase):
+        __tablename__ = "authors"
+        id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+        account_id: orm.Mapped[int] = orm.mapped_column(index=True)
+        __rls_policies__: typing.ClassVar = [path()]
+
+    class PathBook(PathBase):
+        __tablename__ = "books"
+        id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+        author_id: orm.Mapped[int] = orm.mapped_column(
+            sqlalchemy.ForeignKey("authors.id"), index=True
+        )
+        author: orm.Mapped[PathAuthor] = orm.relationship(viewonly=True)
+        __rls_policies__: typing.ClassVar = [path("author")]
+
+    class PathChapter(PathBase):
+        __tablename__ = "chapters"
+        id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+        book_id: orm.Mapped[int] = orm.mapped_column(
+            sqlalchemy.ForeignKey("books.id"), index=True
+        )
+        book: orm.Mapped[PathBook] = orm.relationship(viewonly=True)
+        __rls_policies__: typing.ClassVar = [path("book", "author")]
+
+    class PathTag(PathBase):
+        __tablename__ = "tags"
+        id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+        account_id: orm.Mapped[int] = orm.mapped_column(index=True)
+        __rls_policies__: typing.ClassVar = [path()]
+
+    class PathArticleTag(PathBase):
+        __tablename__ = "article_tags"
+        article_id: orm.Mapped[int] = orm.mapped_column(
+            sqlalchemy.ForeignKey("articles.id"), primary_key=True
+        )
+        tag_id: orm.Mapped[int] = orm.mapped_column(
+            sqlalchemy.ForeignKey("tags.id"), primary_key=True
+        )
+        tag: orm.Mapped[PathTag] = orm.relationship(viewonly=True)
+        # Links are read with their tag, as generated, but declared as a path.
+        __rls_policies__: typing.ClassVar = [
+            path("tag", cmd=policy.Command.select),
+            *_link_write_policies(),
+        ]
+
+    class PathArticle(PathBase):
+        __tablename__ = "articles"
+        id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+        tags: orm.Mapped[list[PathTag]] = orm.relationship(
+            secondary="article_tags", viewonly=True
+        )
+        __rls_policies__: typing.ClassVar = [path("tags")]
+
+    models = (PathAuthor, PathBook, PathChapter, PathTag, PathArticleTag, PathArticle)
+    # Every table whose policies the variants replace.
+    assert {m.__tablename__ for m in models} == {*BENCH_TABLES, *OWNER_TABLES}
+    return PathBase
+
+
+PATH_BASES = {
+    "path": _path_base(None),
+    "path_inline": _path_base(access_set.Strategy.inline),
+}
 
 
 # Helper functions of the SECURITY DEFINER variants.  They are owned by the
@@ -291,6 +397,19 @@ def _variant_exprs() -> dict[str, dict[str, Exprs | None]]:
         },
         "legacy": {table: legacy(table) for table in BENCH_TABLES + OWNER_TABLES},
         "generated": {table: generated(table) for table in BENCH_TABLES},
+        **{
+            variant: {
+                table: {
+                    p.cmd.value.upper(): p.expr
+                    for p in typing.cast(
+                        list[policy.Policy],
+                        policy.resolved_policies(base.metadata)[table],
+                    )
+                }
+                for table in BENCH_TABLES + OWNER_TABLES
+            }
+            for variant, base in PATH_BASES.items()
+        },
         "in_subquery": {
             "books": all_("author_id IN (SELECT id FROM authors)"),
             "chapters": all_("book_id IN (SELECT id FROM books)"),
@@ -329,7 +448,7 @@ def _variant_exprs() -> dict[str, dict[str, Exprs | None]]:
     }
     for variant, tables in exprs.items():
         # Generated policies already contain the bypass clause.
-        if variant not in ("generated", "legacy"):
+        if variant not in ("generated", "legacy", *PATH_BASES):
             for table, by_command in tables.items():
                 if by_command is not None:
                     tables[table] = {
@@ -422,6 +541,9 @@ def _set_variant(connection: sqlalchemy.Connection, variant: str) -> bool:
     """Replace the policies of the benchmarked tables.  Returns False if the
     variant does not apply to every table."""
     exprs = _variant_exprs()[variant]
+    if variant in PATH_BASES:
+        for ddl in access_set.access_set_ddls(PATH_BASES[variant].metadata):
+            create_policies.create_access_set(connection, ddl)
     for table in BENCH_TABLES + OWNER_TABLES:
         names: list[str] = list(
             connection.execute(

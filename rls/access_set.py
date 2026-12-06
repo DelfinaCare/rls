@@ -53,6 +53,183 @@ _NAME_PATTERN = re.compile(r"[a-z_][a-z0-9_]*")
 VIEW_KEY_COLUMN = "set_key"
 
 
+class AccessSetOwnerError(RuntimeError):
+    """A view helper's owner is subject to the row level security of a table
+    the view reads."""
+
+
+# The tables a view reads whose policies its owner is subject to: the owner
+# is not a superuser, has no BYPASSRLS, and does not own the table, directly
+# or through an inherited role membership (or owns it with FORCE ROW LEVEL
+# SECURITY).
+_VIEW_OWNER_CHECK = (
+    "SELECT DISTINCT c.oid::regclass::text FROM pg_class v "
+    "JOIN pg_rewrite r ON r.ev_class = v.oid "
+    "JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid "
+    "AND d.refclassid = 'pg_class'::regclass "
+    "JOIN pg_class c ON c.oid = d.refobjid AND c.oid <> v.oid "
+    "JOIN pg_roles o ON o.oid = v.relowner "
+    "WHERE v.oid = CAST(:view AS regclass) AND c.relrowsecurity "
+    "AND NOT (o.rolsuper OR o.rolbypassrls "
+    "OR (pg_has_role(o.oid, c.relowner, 'USAGE') AND NOT c.relforcerowsecurity)) "
+    "ORDER BY 1"
+)
+
+
+def check_object_owner(connection: sqlalchemy.Connection, ddl: AccessSetDDL) -> None:
+    """Raise ``AccessSetOwnerError`` unless the existing object ``ddl``
+    creates is owned by its ``owner``, or, without one, by an administrator
+    (a superuser or a role with BYPASSRLS) or the current role, which would
+    have created it.
+
+    Object names are predictable, so another role allowed to create objects
+    in the schema could otherwise create one first, returning any keys.
+    """
+    check_object_owners(
+        connection, [(ddl.kind.value, ddl.qualified_name, _owner_name(ddl))]
+    )
+
+
+def check_object_owners(
+    connection: sqlalchemy.Connection,
+    objects: abc.Sequence[tuple[str, str, str | None]],
+) -> None:
+    """``check_object_owner`` for existing objects given as (kind, qualified
+    name, owner as rendered in ``OWNER TO``, or None); objects that do not
+    exist are skipped."""
+    for kind, qualified_name, expected in objects:
+        name, sql, params = _object_owner_query(kind, qualified_name, expected)
+        row = connection.execute(sqlalchemy.text(sql), params).one_or_none()
+        if row is None:
+            continue
+        owner, ok = row
+        if ok:
+            continue
+        raise AccessSetOwnerError(
+            f"The existing access set object {name} is owned by {owner!r}, "
+            + (
+                f"not {expected}"
+                if expected is not None
+                else "which is neither an administrator nor the current role"
+            )
+            + ", so this package did not create it. Drop it as an administrator."
+        )
+
+
+def _object_owner_query(
+    kind: str, qualified_name: str, expected: str | None
+) -> tuple[str, str, dict[str, str]]:
+    """The object's name as Postgres resolves it, and a query of its owner
+    and whether that owner is trusted (no row if it does not exist)."""
+    if AccessSetKind(kind) is AccessSetKind.function:
+        catalog, column, cast = "pg_proc", "proowner", "regprocedure"
+        name = f"{qualified_name}()"
+    else:
+        catalog, column, cast = "pg_class", "relowner", "regclass"
+        name = qualified_name
+    params = {"name": name}
+    if expected is None:
+        trusted = "r.rolsuper OR r.rolbypassrls OR r.rolname = current_user"
+    elif expected.upper() in ("CURRENT_USER", "CURRENT_ROLE", "SESSION_USER"):
+        # A keyword, resolved by Postgres as in OWNER TO.
+        trusted = f"r.rolname = {expected.lower()}"
+    else:
+        trusted = "r.rolname = :expected"
+        params["expected"] = (
+            expected[1:-1].replace('""', '"') if expected.startswith('"') else expected
+        )
+    sql = (
+        f"SELECT r.rolname, {trusted} "
+        f"FROM {catalog} o JOIN pg_roles r ON r.oid = o.{column} "
+        f"WHERE o.oid = to_{cast}(:name)"
+    )
+    return name, sql, params
+
+
+def owner_violations(
+    views: abc.Sequence[str],
+    objects: abc.Sequence[tuple[str, str, str | None]],
+) -> list[tuple[str, dict[str, str], str]]:
+    """What ``check_object_owners`` and ``check_view_owners`` check, as
+    (query returning true if the check fails, its parameters, message), for
+    migrations rendered as SQL, which cannot run them."""
+    checks = []
+    for kind, qualified_name, expected in objects:
+        name, sql, params = _object_owner_query(kind, qualified_name, expected)
+        checks.append(
+            (
+                (
+                    f"SELECT EXISTS (SELECT 1 FROM ({sql}) q (owner, trusted) "
+                    "WHERE NOT q.trusted)"
+                ),
+                params,
+                (
+                    f"The access set object {name} is owned by a role this package "
+                    "does not trust (see rls.access_set.check_object_owner)."
+                ),
+            )
+        )
+    for view in views:
+        checks.append(
+            (
+                f"SELECT EXISTS ({_VIEW_OWNER_CHECK})",
+                {"view": view},
+                (
+                    f"The owner of access set view {view} is subject to the row "
+                    "level security of a table it reads (see "
+                    "rls.access_set.check_view_owner)."
+                ),
+            )
+        )
+    return checks
+
+
+def _owner_name(ddl: AccessSetDDL) -> str | None:
+    """The role ``ddl``'s ``ALTER ... OWNER TO`` statement names, as rendered
+    there (quoted if needed, or a keyword such as CURRENT_USER): what follows
+    the known prefix, whatever the (quoted) role name contains."""
+    prefix = f"ALTER {ddl.comment_target} OWNER TO "
+    for statement in ddl.create:
+        if statement.startswith(prefix):
+            return statement[len(prefix) :]
+    return None
+
+
+def check_view_owner(connection: sqlalchemy.Connection, ddl: AccessSetDDL) -> None:
+    """Raise ``AccessSetOwnerError`` if the view ``ddl`` created is owned by a
+    role subject to the policies of the tables it reads.
+
+    Run it once the tables have their final row level security settings.
+
+    Such a view gives no planning benefit (Postgres plans those policies
+    again) and evaluates them as its owner rather than as the session's
+    role.  This package assumes migrations run as an administrator, or that
+    ``owner`` names a role with BYPASSRLS.
+    """
+    if ddl.kind is AccessSetKind.view:
+        check_view_owners(connection, [ddl.qualified_name])
+
+
+def check_view_owners(
+    connection: sqlalchemy.Connection, views: abc.Sequence[str]
+) -> None:
+    """``check_view_owner`` for the views named (qualified, quoted)."""
+    for view in views:
+        tables = (
+            connection.execute(sqlalchemy.text(_VIEW_OWNER_CHECK), {"view": view})
+            .scalars()
+            .all()
+        )
+        if not tables:
+            continue
+        raise AccessSetOwnerError(
+            f"The owner of access set view {view} is subject "
+            f"to the row level security of {tables}. Create it as an "
+            "administrator (a superuser or a role with BYPASSRLS), or pass an "
+            "owner that bypasses row level security."
+        )
+
+
 class Strategy(str, enum.Enum):
     inline = "INLINE"
     function = "FUNCTION"
@@ -183,6 +360,9 @@ class AccessSet:
     query: selectable.Select = dataclasses.field(
         compare=False, repr=False, kw_only=True
     )
+    condition_args: tuple[policy.ConditionArg, ...] = dataclasses.field(
+        default=(), compare=False, repr=False, kw_only=True
+    )
 
     @classmethod
     def from_sqla(
@@ -205,7 +385,7 @@ class AccessSet:
         provider's practices.  It must filter on the context values, and
         should return only what the policies of the tables it reads would
         let the session see (see the README).  An access set returns no keys
-        while any of its context values is unset.
+        while any of its context values is unset (``contains`` is then false).
 
         ``name`` is a lowercase identifier.  The database object is named
         ``rls_access_set_<name>_<hash>``, where the hash covers its whole
@@ -266,35 +446,52 @@ class AccessSet:
                 f"The key column of access set {name!r} has no type; "
                 "select a typed column or cast it"
             )
-        # The access set matches nothing while a context value is unset.  The
-        # check has no column references, so Postgres evaluates it once,
-        # before the rest of the query (a "One-Time Filter"), and skips the
-        # query when it fails.  This also keeps index scans from seeing the
-        # NULL (e.g. GIN rejects some array searches containing NULLs).
-        guards = [value.is_not(None) for value in values]
-        plain = (
-            isinstance(key, sqlalchemy.ColumnClause)
-            and isinstance(key.table, sqlalchemy.TableClause)
-            and _is_plain(select)
-        )
-        select = select.where(*guards)
         select = select.with_only_columns(
             key.label(VIEW_KEY_COLUMN), maintain_column_froms=True
         )
-        if not plain:
-            # The query may aggregate (an aggregate without GROUP BY returns
-            # a row even when WHERE removes every input row), so its result
-            # is checked too.
-            inner = select.subquery("rls_access_set_query")
-            select = sqlalchemy.select(inner.c[VIEW_KEY_COLUMN]).where(*guards)
         if access_sets_in(select):
             raise ValueError(
                 f"The query of access set {name!r} uses another session "
                 "access set; nested access sets are not supported. Write the inner "
                 "condition into the query instead."
             )
+        # The database object returns no keys while a context value is
+        # unset, so that a role selecting from it directly gets nothing even
+        # from a query that is not strict in the value (e.g. one using
+        # coalesce()).  The check references the key: a condition without
+        # column references in a query that joins several tables makes
+        # Postgres plan the joins far longer (20x for 8 tables), while this
+        # one costs nothing, and Postgres still flattens the derived table.
+        # A NULL key never matches a membership test, so dropping NULL keys
+        # changes nothing else.
+        #
+        # A view reads its tables with its owner's privileges, so it also
+        # returns nothing to a role that may not select from all of them (as
+        # the inline subquery would fail).  The tables are cast to regclass
+        # when the view is created, so the caller's search_path cannot
+        # substitute others.  (A SECURITY DEFINER function cannot check: in
+        # it, the current role is its owner; only grant_to limits callers.)
+        conditions: list[typing.Any] = [value.is_not(None) for value in values]
+        if strategy is Strategy.view and _opaque(select):
+            raise ValueError(
+                f"The query of access set {name!r} contains literal SQL "
+                "(literal_column or text), which could read tables the view "
+                "cannot check the privileges of; its owner's privileges would "
+                "apply. Use columns of tables, or Strategy.function or inline."
+            )
+        if strategy is Strategy.view:
+            # In a scalar subquery, evaluated once per statement.
+            conditions.append(
+                sqlalchemy.select(
+                    sql.and_(sql.true(), *_privileges(select))
+                ).scalar_subquery()
+            )
+        keys = select.subquery(f"{_OBJECT_PREFIX}keys")
+        guarded = sqlalchemy.select(keys.c[VIEW_KEY_COLUMN]).where(
+            sql.case((sql.and_(*conditions), keys.c[VIEW_KEY_COLUMN])).is_not(None)
+        )
         query_sql = str(
-            select.compile(
+            guarded.compile(
                 dialect=policy._POSTGRES_DIALECT,
                 compile_kwargs={"literal_binds": True},
             )
@@ -313,6 +510,7 @@ class AccessSet:
             grant_to=tuple(grant_to),
             schema=schema,
             query=select,
+            condition_args=tuple(condition_args),
         )
 
     @property
@@ -401,7 +599,20 @@ class AccessSet:
                 "to the policy's table, e.g. sqlalchemy.table('notes', "
                 "sqlalchemy.column('account_id')).c.account_id"
             )
-        return _Membership(self._membership(table, column_name, column.type), self)
+        # The access set matches nothing while a context value is unset.  The
+        # check comes first in an AND, so Postgres skips the access set when it
+        # fails, and index scans in it never see the NULL (GIN rejects some
+        # array searches containing NULLs); it also covers queries that
+        # return rows from no input rows (an aggregate without GROUP BY).
+        # It is part of the policy rather than of the access set's query: a
+        # condition without column references in a query that joins several
+        # tables makes Postgres plan the joins far longer (20x for 8 tables).
+        guards = [
+            policy._wrap_rls_value_setting(arg.comparator_name, arg.type).is_not(None)
+            for arg in self.condition_args
+        ]
+        membership = self._membership(table, column_name, column.type)
+        return _Membership(sql.and_(*guards, membership), self)
 
     def _membership(
         self,
@@ -484,6 +695,127 @@ class AccessSet:
                     .exists()
                 )
         raise AssertionError(self.strategy)
+
+
+class _RegClass(sqlalchemy.types.UserDefinedType):
+    cache_ok = True
+
+    def get_col_spec(self, **kw: typing.Any) -> str:
+        return "regclass"
+
+
+_REGCLASS = _RegClass()
+
+
+# A number as Postgres reads one (str.isdigit also accepts digits such as
+# "²", which Postgres reads as an identifier).
+_NUMBER = re.compile(r"[0-9]+")
+
+
+def _opaque(query: selectable.Select) -> bool:
+    """Whether ``query`` contains literal SQL other than a context value or
+    a number: it could read any table."""
+    return any(
+        # Text, and order_by("name") or group_by("name"), resolved by name
+        # when compiled.
+        isinstance(element, elements.TextClause | elements._textual_label_reference)
+        or (
+            isinstance(element, sqlalchemy.ColumnClause)
+            and element.is_literal
+            and not getattr(element, "_rls_setting", False)
+            and not _NUMBER.fullmatch(element.name)
+        )
+        for element in visitors.iterate(query)
+    )
+
+
+def _privileges(query: selectable.Select) -> list[elements.ColumnElement]:
+    """Checks that the current role may select what ``query`` reads: each
+    column it uses (with a table-wide or column grant), or any column of a
+    table it reads without using one, as Postgres requires."""
+    tables: dict[tuple[str | None, str], set[str]] = {}
+    for element in visitors.iterate(query):
+        if isinstance(element, sqlalchemy.TableClause):
+            tables.setdefault((element.schema, element.name), set())
+    unbound = False
+    # Tables read as whole rows (table.table_valued()): every column.
+    whole: set[tuple[str | None, str]] = set()
+    for element in visitors.iterate(query):
+        if isinstance(element, elements.TableValuedColumn):
+            source: typing.Any = element.scalar_alias
+            # Aliases, but also table samples and subqueries.
+            while isinstance(source, selectable.AliasedReturnsRows):
+                source = source.element
+            if isinstance(source, sqlalchemy.TableClause):
+                whole.add((source.schema, source.name))
+                tables.setdefault((source.schema, source.name), set())
+            else:
+                unbound = True
+            continue
+        if isinstance(element, elements.TextClause):
+            # Opaque SQL could read any column of any table.
+            unbound = True
+            continue
+        if not isinstance(element, sqlalchemy.ColumnClause):
+            continue
+        table: typing.Any = element.table
+        # Aliases, but also table samples (tablesample()) and subqueries.
+        while isinstance(table, selectable.AliasedReturnsRows):
+            table = table.element
+        if isinstance(table, sqlalchemy.TableClause):
+            tables.setdefault((table.schema, table.name), set()).add(element.name)
+        elif isinstance(table, selectable.SelectBase):
+            # A subquery's column: the columns it selects are checked.
+            pass
+        elif table is not None:
+            # Another source (a function, VALUES): which columns of which
+            # tables it reads cannot be told.
+            unbound = True
+        elif table is None and not (
+            element.is_literal
+            and (
+                getattr(element, "_rls_setting", False)
+                or _NUMBER.fullmatch(element.name)
+            )
+        ):
+            # A column of no known table (sqlalchemy.column("id")), or literal
+            # SQL (sqlalchemy.literal_column("practice_id")) other than a
+            # context value or a number: which table it reads cannot be told,
+            # so every table must grant SELECT on all of its columns.
+            unbound = True
+
+    def regclass(schema: str | None, name: str) -> elements.ColumnElement:
+        return sql.cast(
+            sql.literal(policy.quote_table(name, schema), sqlalchemy.Text()),
+            _REGCLASS,
+        )
+
+    checks: list[elements.ColumnElement] = []
+    for (schema, name), columns in sorted(
+        tables.items(), key=lambda item: (item[0][0] or "", item[0][1])
+    ):
+        if unbound or (schema, name) in whole:
+            checks.append(
+                sql.func.pg_catalog.has_table_privilege(
+                    regclass(schema, name), "SELECT"
+                )
+            )
+            continue
+        if not columns:
+            checks.append(
+                sql.func.pg_catalog.has_any_column_privilege(
+                    regclass(schema, name), "SELECT"
+                )
+            )
+        checks.extend(
+            sql.func.pg_catalog.has_column_privilege(
+                regclass(schema, name),
+                sql.literal(column, sqlalchemy.Text()),
+                "SELECT",
+            )
+            for column in sorted(columns)
+        )
+    return checks
 
 
 def _from_names(query: selectable.Select) -> set[str]:

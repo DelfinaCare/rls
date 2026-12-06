@@ -55,6 +55,82 @@ SETTING = (
 
 
 class RenderTests(unittest.TestCase):
+    def test_views_refuse_literal_sql(self) -> None:
+        """Literal SQL could read tables the view cannot check the privileges
+        of (its owner's would apply); context values and numbers are fine."""
+        queries: dict[str, typing.Callable[[typing.Any], sa.Select]] = {
+            "subquery": lambda provider: sa.select(
+                sa.literal_column("(SELECT id FROM public.secret LIMIT 1)", sa.Integer)
+            ).where(staff.c.provider_id == provider),
+            "superscript": lambda provider: sa.select(
+                sa.literal_column("²", sa.Integer)
+            ).where(staff.c.provider_id == provider),
+            "order": lambda provider: (
+                sa.select(members.c.account_id)
+                .where(members.c.team_id == provider)
+                .order_by("team_id")
+                .limit(1)
+            ),
+            "from": lambda provider: (
+                sa.select(sa.column("id", sa.Integer))
+                .select_from(sa.text("secret"))
+                .where(sa.column("provider_id") == provider)
+            ),
+        }
+        for name, query in queries.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(ValueError, "literal SQL"):
+                    access_set.AccessSet.from_sqla(
+                        name, query, [PROVIDER_ID], access_set.Strategy.view
+                    )
+                # A function reads the tables as the caller.
+                access_set.AccessSet.from_sqla(
+                    name, query, [PROVIDER_ID], access_set.Strategy.function
+                )
+        access_set.AccessSet.from_sqla(
+            "numbers",
+            lambda provider: (
+                sa.select(members.c.account_id)
+                .where(members.c.team_id == provider)
+                .limit(sa.literal_column("1"))
+            ),
+            [PROVIDER_ID],
+            access_set.Strategy.view,
+        )
+
+    def test_owner_names_are_read_whatever_they_contain(self) -> None:
+        for owner, rendered in (
+            ("weird OWNER TO x", '"weird OWNER TO x"'),
+            ("CURRENT_USER", "CURRENT_USER"),
+            ("plain", "plain"),
+        ):
+            used = _access_set(access_set.Strategy.view, owner=owner)
+            ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+            self.assertEqual(access_set._owner_name(ddl), rendered)
+
+    def test_offline_checks_quote_with_a_tag_their_body_lacks(self) -> None:
+        statement = alembic_ops._raise_if(
+            "SELECT false", {}, "never", before="SELECT '$rls_check$'"
+        )
+        tag = statement.split(" ", 2)[1]
+        self.assertEqual(tag, "$rls_check_$")
+        self.assertTrue(statement.endswith(tag))
+        self.assertEqual(statement.count(tag), 2)
+
+    def test_sampled_tables_check_their_columns(self) -> None:
+        """tablesample() wraps the table in a TableSample, not an Alias: its
+        columns are the table's, and need its column privileges."""
+        sample = members.tablesample(sa.func.bernoulli(100))
+        checks = access_set._privileges(
+            sa.select(sample.c.account_id).where(sample.c.team_id == 1)
+        )
+        compiled = [
+            str(c.compile(compile_kwargs={"literal_binds": True})) for c in checks
+        ]
+        self.assertEqual(len(compiled), 2)
+        self.assertTrue(any("'account_id'" in c for c in compiled))
+        self.assertTrue(any("'team_id'" in c for c in compiled))
+
     def test_inline_is_a_correlated_exists(self) -> None:
         expr = _policy(_access_set(access_set.Strategy.inline)).expr
         self.assertIn(
@@ -62,11 +138,7 @@ class RenderTests(unittest.TestCase):
             "members.team_id \nWHERE staff.provider_id = ",
             expr,
         )
-        self.assertTrue(
-            expr.endswith(
-                f"{SETTING} IS NOT NULL AND members.account_id = notes.account_id))"
-            )
-        )
+        self.assertTrue(expr.endswith("AND members.account_id = notes.account_id)))"))
 
     def test_inline_uses_a_derived_table_when_needed(self) -> None:
         """When the key is not a column, or the access set reads a table with the
@@ -95,23 +167,22 @@ class RenderTests(unittest.TestCase):
                 sql_text = str(used.contains(column).compile())
                 self.assertIn(f") AS {alias} \nWHERE {alias}.set_key = ", sql_text)
 
-    def test_queries_that_may_aggregate_check_their_result(self) -> None:
-        """An aggregate without GROUP BY returns a row even when the unset
-        check removes every input row, so such queries check the result
-        too; plain queries are left as they are."""
-        aggregate = access_set.AccessSet.from_sqla(
-            "aggregate",
-            lambda p: sa.select(
-                sa.func.coalesce(sa.func.max(members.c.account_id), 1)
-            ).where(members.c.team_id == p),
-            [PROVIDER_ID],
-        )
-        self.assertIn(
-            "FROM (SELECT coalesce(max(members.account_id), 1)", aggregate.query_sql
-        )
-        self.assertIn(") AS rls_access_set_query", aggregate.query_sql)
-        self.assertEqual(aggregate.query_sql.count(f"{SETTING} IS NOT NULL"), 2)
-        self.assertNotIn("rls_access_set_query", _access_set().query_sql)
+    def test_the_unset_check_is_part_of_the_policy(self) -> None:
+        """contains() is false while a context value is unset, and the check
+        comes first, so the access set does not run.  The database object
+        checks too, for roles that select from it directly, but through its
+        key: a condition without column references (in a query joining
+        several tables) would make Postgres plan the joins far longer."""
+        for strategy in access_set.Strategy:
+            with self.subTest(strategy):
+                used = _access_set(strategy)
+                self.assertNotIn(f"AND {SETTING} IS NOT NULL", used.query_sql)
+                self.assertIn(f"WHERE CASE WHEN ({SETTING} IS NOT NULL", used.query_sql)
+                self.assertIn(
+                    "THEN rls_access_set_keys.set_key END IS NOT NULL", used.query_sql
+                )
+                expr = _policy(used).expr
+                self.assertIn(f"OR ({SETTING} IS NOT NULL AND ", expr)
 
     def test_inline_keeps_limits_groups_and_distinct_outside(self) -> None:
         """A condition pushed into a query with LIMIT, OFFSET, GROUP BY,
@@ -183,7 +254,8 @@ class RenderTests(unittest.TestCase):
         used = _access_set()
         self.assertTrue(
             _policy(used).expr.endswith(
-                f"OR coalesce(notes.account_id IN (SELECT {used.object_name}()), false)"
+                f"IS NOT NULL AND coalesce(notes.account_id IN "
+                f"(SELECT {used.object_name}()), false))"
             )
         )
 
@@ -253,7 +325,8 @@ class PolicyIntegrationTests(unittest.TestCase):
             cmd=policy.Command.select,
         )
         self.assertEqual(p.access_sets, (used, other))
-        self.assertIn("AND NOT (EXISTS (SELECT 1", p.expr)
+        self.assertIn(" AND NOT (", p.expr)
+        self.assertIn("IS NOT NULL AND (EXISTS (SELECT 1", p.expr)
 
     def test_changing_the_access_set_renames_the_helper_and_policy(self) -> None:
         base = _access_set()
@@ -350,7 +423,8 @@ class DDLTests(unittest.TestCase):
             create.startswith(
                 f"CREATE FUNCTION {ddl.name}() RETURNS SETOF INTEGER LANGUAGE sql "
                 "STABLE PARALLEL SAFE SET search_path = pg_catalog, pg_temp\n"
-                "BEGIN ATOMIC\nSELECT members.account_id AS set_key"
+                "BEGIN ATOMIC\nSELECT rls_access_set_keys.set_key \n"
+                "FROM (SELECT members.account_id AS set_key"
             )
         )
         self.assertNotIn("SECURITY DEFINER", create)
@@ -393,7 +467,8 @@ class DDLTests(unittest.TestCase):
         self.assertTrue(
             ddl.create[0].startswith(
                 f"CREATE VIEW {ddl.name} (set_key) WITH (security_barrier) AS\n"
-                "SELECT members.account_id AS set_key"
+                "SELECT rls_access_set_keys.set_key \n"
+                "FROM (SELECT members.account_id AS set_key"
             )
         )
         self.assertIn(f"'{ddl.name}'::regclass", ddl.create[1])

@@ -45,6 +45,29 @@ _ROLE_KEYWORDS = frozenset({"PUBLIC", "CURRENT_ROLE", "CURRENT_USER", "SESSION_U
 # have unresolved ``RelationshipPolicy`` entries to their mapper.
 _POLICIES_KEY = "rls_policies"
 RELATIONSHIP_MAPPERS_KEY = "rls_relationship_mappers"
+# ``MetaData.info`` key: the declarations each resolved table had when it was
+# resolved.  Policies declared on it later are not installed (resolving only
+# happens once), so path proofs must not rely on them.
+RESOLVED_DECLARATIONS_KEY = "rls_resolved_declarations"
+# ``MetaData.info`` key: ``declaration_fingerprint`` of each of them then.
+RESOLVED_FINGERPRINTS_KEY = "rls_resolved_fingerprints"
+# ``MetaData.info`` key: ``declaration_fingerprint`` of each policy resolving
+# made of them (what is installed), to detect it being replaced or edited.
+INSTALLED_FINGERPRINTS_KEY = "rls_installed_fingerprints"
+
+
+def declaration_fingerprint(p: typing.Any) -> str:
+    """What a declared policy means, as text: its fields, and its context
+    value as rendered in SQL (a SQLAlchemy type can be changed in place,
+    e.g. ``DateTime.timezone``)."""
+    arg = getattr(p, "condition_arg", None)
+    rendered = (
+        None
+        if arg is None
+        else str(_wrap_rls_value_setting(arg.comparator_name, arg.type))
+    )
+    fields = p.model_dump(exclude={"condition_arg"}) if hasattr(p, "model_dump") else p
+    return repr((type(p).__name__, fields, rendered))
 
 
 class Command(str, enum.Enum):
@@ -245,7 +268,9 @@ class ConditionArg(pydantic.BaseModel):
     ``timestamptz`` or ``Enum(MyEnum, name="my_enum")`` for a native enum).
     """
 
-    model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+    # Frozen: policies, access sets and path proofs compile the setting a
+    # context value names; renaming it afterwards would make them disagree.
+    model_config = pydantic.ConfigDict(arbitrary_types_allowed=True, frozen=True)
 
     comparator_name: str
     type: type[sql.sqltypes.TypeEngine] | sql.sqltypes.TypeEngine
@@ -288,7 +313,11 @@ def _wrap_rls_value_setting(
         # the subquery already has costs nothing.
         type_name = value.type.compile(dialect=_POSTGRES_DIALECT)
         subquery = f"CAST({subquery} AS {type_name})"
-    return sql.literal_column(subquery, type_=value.type)
+    column = sql.literal_column(subquery, type_=value.type)
+    # It reads no table: access set helpers need no privilege for it (an
+    # attribute, so that copies SQLAlchemy makes of the column keep it).
+    column._rls_setting = True  # type: ignore[attr-defined]
+    return column
 
 
 def compile_sqla_expr(
@@ -355,6 +384,15 @@ def render_role(role: str) -> str:
     if role.upper() in _ROLE_KEYWORDS:
         return role.upper()
     return quote_identifier(role)
+
+
+def _is_hashed_name(p: Policy) -> bool:
+    """Whether ``p``'s name ends with the hash of its definition (as
+    ``from_sqla`` names policies), rather than being given as is."""
+    base, sep, _ = p.name.rpartition("_")
+    return bool(sep) and p.name == _hashed_policy_name(
+        base, p.policy_type, p.cmd, p.expr, p.check_expr, p.roles
+    )
 
 
 def _hashed_policy_name(
@@ -584,6 +622,89 @@ class Policy(pydantic.BaseModel):
             policy_type=policy_type,
             roles=tuple(roles) if roles is not None else None,
             link_policies=link_policies,
+        )
+
+    @classmethod
+    def from_path(
+        cls,
+        *path: str,
+        condition_arg: ConditionArg,
+        column: str | None = None,
+        cmd: Command = Command.all,
+        name: str | None = None,
+        strategy: typing.Any = None,
+        allow_bypass_rls: bool = True,
+        policy_type: PolicyType = PolicyType.permissive,
+        roles: abc.Sequence[str] | None = None,
+    ) -> RelationshipPolicy:
+        """Declare a policy that follows a path of relationships to the row
+        whose primary key is a context value.
+
+        ``Policy.from_path("account", "practices", "staff",
+        condition_arg=staff_id)`` on ``Note`` makes a note accessible when its
+        account belongs to a practice whose staff includes the staff member
+        whose id is the context value ``staff_id``.
+        Each name is a relationship of the model the previous one leads to.
+        The last model's primary key is compared with the context value, or
+        its ``column`` if given: on ``Book``, whose ``author`` relationship
+        leads to ``Author``, which has an ``owner_id`` column,
+        ``Policy.from_path("author", condition_arg=owner_id,
+        column="owner_id")`` makes a book accessible when
+        ``Author.owner_id`` equals the context value ``owner_id``.  With no
+        path, the table's own ``column`` is compared.  Like
+        ``from_relationship(..., condition_arg=...)``, the policy follows the
+        rows on the path, not what the session may see of the tables in
+        between.
+
+        ``strategy`` (an ``rls.access_set.Strategy``) defaults to choosing one
+        from the path (see ``rls.paths``): a comparison on the row itself
+        when the path needs no other table, a function when it yields at
+        most one key per session, a view when it can be larger and the
+        tables it reads are provably no more permissive than their own
+        policies, and otherwise the inline subquery, with a
+        ``rls.paths.PathPolicyWarning``.  A strategy given explicitly is used
+        without that proof: ``Strategy.view`` reads the tables of the path
+        without their policies, whatever they are.  The other arguments
+        behave as in ``from_relationship``; ``name`` defaults to
+        ``<policy_type>_<path>_<comparator name>_<cmd>``.
+        """
+        from rls import paths
+
+        if isinstance(roles, str):
+            raise TypeError("roles must be a sequence of role names, not a string")
+        return paths.PathPolicy(
+            relationship=".".join(path) or "<primary key>",
+            path=tuple(path),
+            strategy=strategy,
+            column=column,
+            cmd=cmd,
+            condition_arg=condition_arg,
+            base_name=name,
+            allow_bypass_rls=allow_bypass_rls,
+            policy_type=policy_type,
+            roles=tuple(roles) if roles is not None else None,
+        )
+
+    @classmethod
+    def from_primary_key(
+        cls,
+        condition_arg: ConditionArg,
+        cmd: Command = Command.all,
+        name: str | None = None,
+        allow_bypass_rls: bool = True,
+        policy_type: PolicyType = PolicyType.permissive,
+        roles: abc.Sequence[str] | None = None,
+    ) -> RelationshipPolicy:
+        """Declare a policy that makes the row whose (single-column) primary
+        key is the context value accessible: ``Policy.from_path()`` with an
+        empty path."""
+        return cls.from_path(
+            condition_arg=condition_arg,
+            cmd=cmd,
+            name=name,
+            allow_bypass_rls=allow_bypass_rls,
+            policy_type=policy_type,
+            roles=roles,
         )
 
     def render_policy(
@@ -1238,6 +1359,20 @@ def resolved_policies(
             functions_by.pop(table_name, None)
         generated_by.update(new_generated)
         functions_by.update(new_functions)
+        snapshots = metadata.info.setdefault(RESOLVED_DECLARATIONS_KEY, {})
+        fingerprints = metadata.info.setdefault(RESOLVED_FINGERPRINTS_KEY, {})
+        for table_name in pending:
+            snapshots[table_name] = tuple(policies[table_name])
+            fingerprints[table_name] = tuple(
+                declaration_fingerprint(p) for p in policies[table_name]
+            )
+        installed_fingerprints = metadata.info.setdefault(
+            INSTALLED_FINGERPRINTS_KEY, {}
+        )
+        for table_name, table_policies in resolved.items():
+            installed_fingerprints[table_name] = tuple(
+                declaration_fingerprint(p) for p in table_policies
+            )
         policies.update(resolved)
         pending.clear()
     return policies

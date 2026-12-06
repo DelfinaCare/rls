@@ -5,7 +5,8 @@ policy of each kind costs, and how it compares with other ways of writing
 the same rule), the [number of policies](#number-of-policies) (how the
 cost grows with the number of policies, chain depth and tables) and
 [access sets](#access-sets) (planning cost of nested cross-table
-policies, and the helpers that avoid it).
+policies, and the helpers that avoid it). Each also runs the policies
+declared with `Policy.from_path`, see [path policies](#path-policies).
 
 # Relationship policies
 
@@ -753,3 +754,207 @@ executions on a connection, but not the execution start-up), PostgreSQL
 versions other than 18, and JIT (off here; the planner's estimates for
 these policies can turn it on for cheap scans, see [Things to
 watch](#things-to-watch)).
+
+# Path policies
+
+`Policy.from_path` chooses how to write a policy from its relationships
+(see the [README](../README.md#policyfrom_path-and-policyfrom_primary_key)).
+Each load test has a variant declared that way, compared with the existing
+variants on the same data:
+
+```bash
+python -m loadtest.access_sets --variants baseline function view mixed auto auto_inline
+python -m loadtest.relationship_policies --scale 1 --accounts 1000 --repeats 5 --sample-accounts 5 --planning --variants none generated path path_inline
+python -m loadtest.policy_count --parts chain --depths 0 1 2 4 6 8
+```
+
+PostgreSQL 18.7, 2 vCPUs, JIT off unless stated. Every path variant
+returned the same rows as the variant it is compared with (the load tests'
+own checks), and the access set unit tests check the same for `auto`.
+
+## Care platform schema (`access_sets.py`, variant `auto`)
+
+The relationship rules (owner, staff of the patient's practices, linked
+account read, assigned guide) declared with `from_path` /
+`from_primary_key`; linked account write permissions and account chains,
+which are not paths, are function access sets as in `mixed`. `auto` chooses:
+row comparisons for the owner rules, functions for the linked account and
+the guide (one key per session), and one shared view for the patients of
+the provider's practices (`user_practice ⋈ provider_practice`, proven exact
+by those tables' own path policies). That is `mixed`, the hand-picked
+variant, and it performs like it.
+
+Planning + execution in ms at 100,000 accounts:
+
+| query | session | baseline | function | view | mixed | auto |
+|---|---|---|---|---|---|---|
+| `UPDATE account` (1 row) | staff | 9.57 + 2.25 | 0.30 + 4.56 | 1.87 + 0.35 | 1.33 + 0.29 | 1.43 + 0.33 |
+| | big_staff | 9.47 + 2.51 | 0.31 + **785** | 1.80 + 0.43 | 1.32 + 0.37 | 1.42 + 0.43 |
+| | linked | 9.47 + 2.29 | 0.30 + 0.45 | 1.81 + 0.35 | 1.34 + 0.51 | 1.35 + 0.55 |
+| `SELECT provider` (1 row) | patient | 5.75 + 1.04 | 0.10 + 0.11 | 0.15 + 0.05 | 0.09 + 0.11 | 0.13 + 0.18 |
+| `note` ⋈ `account` ⋈ `provider` | staff | 11.44 + 2.29 | 0.56 + 2.46 | 1.30 + 0.22 | 0.93 + 0.18 | 1.01 + 0.22 |
+| | big_staff | 11.61 + 2.46 | 0.49 + **378** | 1.29 + 0.28 | 0.98 + 0.27 | 1.05 + 0.30 |
+| `UPDATE note` (1 row) | staff | 13.59 + 3.15 | 0.46 + 5.21 | 2.37 + 0.45 | 1.83 + 0.40 | 1.84 + 0.43 |
+| | big_staff | 14.18 + 3.58 | 0.46 + **953** | 2.65 + 0.62 | 1.82 + 0.54 | 1.84 + 0.57 |
+| median of all | | 7.78 + 2.17 | 0.24 + 0.34 | 0.90 + 0.18 | 0.67 + 0.19 | 0.76 + 0.23 |
+
+At 10,000 accounts (with the row check, scans included) the medians are
+3.79 + 2.39 ms (`baseline`), 0.39 + 0.30 (`mixed`) and 0.38 + 0.26
+(`auto`).
+
+The helpers perform as in [access sets](#access-sets): moving the
+unset-value check into the policy (see below) changed little for access sets
+that join two or three tables.
+
+## Relationship policies (`relationship_policies.py`, variant `path`)
+
+`books`, `chapters` and `articles` follow their relationships to the
+`account_id` of `authors` and `tags` (`column="account_id"`), and choose a
+view each; `article_tags` reads links with `from_path("tag")` and keeps the
+generated write policies. 1,000 accounts, 5 accounts × 5 runs, median ms,
+JIT on (as in the tables above):
+
+| query | generated | path | planning: generated | planning: path |
+|---|---|---|---|---|
+| books.point | 0.06 | 0.06 | 0.14 | 0.15 |
+| books.page | 12.86 | 10.84 | 0.18 | 0.18 |
+| chapters.count | 242 | 161 | 0.26 | 0.41 |
+| chapters.point | 0.09 | 0.07 | 0.24 | 0.39 |
+| chapters.page | 42.70 | 15.63 | 0.28 | 0.41 |
+| chapters.join_page | 44.92 | 17.12 | 0.63 | 0.75 |
+| chapters.update_one | 0.19 | 0.15 | 0.43 | 0.63 |
+| articles.count | 37.57 | 23.38 | 0.54 | 0.42 |
+| articles.page | 8.88 | 4.90 | 0.54 | 0.41 |
+| articles.update_all | 58.84 | 39.38 | 1.01 | 0.69 |
+| article_tags.count | 41.42 | 50.34 | 0.15 | 0.17 |
+| article_tags.selectin | 2.46 | 1.37 | 0.36 | 0.35 |
+| article_tags.insert_batch | 8.41 | 6.16 | | |
+
+With one or two levels of relationships there is little planning to save:
+paths plan within 0.2 ms of `from_relationship` (a two-table view for
+chapters costs a little more than the nested `EXISTS`), and run the same or
+faster, most on scans and pages, where the view's join replaces a hashed
+subplan per level.
+
+## Chain of relationship policies (`policy_count.py`, style `path`)
+
+`level_<k>` follows `parent` k times to `level_0.account_id`: one view per
+level that joins the tables below it. 200,000 rows per table (20,000 in
+`level_0`), the account sees 1/1,000, median ms:
+
+| depth | count: generated | count: path | point: generated | point: path | point planning: generated | point planning: path |
+|---|---|---|---|---|---|---|
+| 1 | 19.94 | 22.42 | 0.04 | 0.05 | 0.12 | 0.14 |
+| 2 | 57.53 | 23.86 | 0.07 | 0.06 | 0.21 | 0.36 |
+| 4 | 130 | 26.31 | 0.22 | 0.09 | 0.87 | 0.90 |
+| 6 | 214 | 25.74 | 0.79 | 0.11 | 3.65 | 1.94 |
+| 8 | 298 | 28.65 | 4.04 | 0.13 | 17.00 | 3.26 |
+
+The nested `EXISTS` of `from_relationship` plan and run longer with every
+level; a path's view plans like an ordinary join and runs as one chain of
+index probes. A `function` strategy for the same chain plans in 0.09 ms but
+plans its body when it runs: 82 ms per point access set at depth 8.
+
+## Automatic or inline
+
+Each path variant also runs with `strategy=Strategy.inline`: the same
+declarations, written as the correlated `EXISTS` a hand-written policy would
+be (`auto_inline` in `access_sets.py`, `path_inline` in the other two).
+That isolates what the automatic choice buys, and shows that it never costs
+anything. Every inline variant returns the same rows too.
+
+Care platform schema, 100,000 accounts, planning + execution in ms:
+
+| query | session | baseline (hand-written) | auto | auto_inline |
+|---|---|---|---|---|
+| `UPDATE account` (1 row) | staff | 10.32 + 2.40 | 1.35 + 0.30 | 6.39 + 1.51 |
+| | big_staff | 9.54 + 2.67 | 1.32 + 0.37 | 6.37 + 1.89 |
+| `SELECT provider` (1 row) | patient | 5.77 + 1.01 | 0.09 + 0.12 | 5.47 + 0.99 |
+| `SELECT note` (1 row) | patient | 2.51 + 0.49 | 0.46 + 1.22 | 2.83 + 1.83 |
+| `note` ⋈ `account` ⋈ `provider` | staff | 11.53 + 2.29 | 0.99 + 0.20 | 11.88 + 2.30 |
+| `UPDATE note` (1 row) | staff | 12.25 + 2.85 | 1.86 + 0.45 | 10.36 + 2.36 |
+| median of all | | 7.63 + 2.23 | 0.73 + 0.22 | 5.87 + 1.47 |
+
+At 10,000 accounts (with scans): 3.86 + 2.46 (baseline), 0.39 + 0.30
+(auto), 3.88 + 1.86 (auto_inline); scans are faster in both path variants
+than in the baseline, whose account chain policy checks every row against
+every chain.
+
+Chain of relationship policies (`policy_count.py`), median ms:
+
+| depth | point planning: generated | path | path_inline | point: generated | path | path_inline | count: generated | path | path_inline |
+|---|---|---|---|---|---|---|---|---|---|
+| 2 | 0.22 | 0.36 | 0.57 | 0.08 | 0.06 | 0.11 | 58.21 | 23.09 | 24.94 |
+| 4 | 0.81 | 0.99 | 6.10 | 0.21 | 0.09 | 0.86 | 139 | 24.63 | 27.79 |
+| 6 | 3.46 | 1.80 | 62.11 | 0.76 | 0.12 | 10.30 | 211 | 25.34 | 52.43 |
+| 8 | 18.10 | 3.35 | 639 | 4.15 | 0.14 | 194 | 281 | 27.46 | 403 |
+
+Written inline, every level of a path reads all the tables below it with
+their policies, and each of those policies does the same, so a deep path
+is far worse inline than `from_relationship`'s single-step `EXISTS`; the
+automatic choice turns it into one view per level.
+
+Relationship policies (`relationship_policies.py`), median ms (planning in
+the last three columns):
+
+| query | generated | path | path_inline | generated | path | path_inline |
+|---|---|---|---|---|---|---|
+| books.point | 0.06 | 0.08 | 0.06 | 0.14 | 0.23 | 0.16 |
+| books.count | 20.69 | 23.06 | 23.60 | 0.15 | 0.17 | 0.19 |
+| chapters.point | 0.08 | 0.06 | 0.11 | 0.23 | 0.36 | 0.60 |
+| chapters.page | 42.15 | 16.06 | 16.07 | 0.27 | 0.41 | 0.65 |
+| chapters.update_one | 0.18 | 0.21 | 0.27 | 0.42 | 0.75 | 1.22 |
+| articles.point | 0.09 | 0.07 | 0.12 | 0.51 | 0.39 | 0.61 |
+| articles.update_all | 52.57 | 40.77 | 42.65 | 0.92 | 0.69 | 1.15 |
+| article_tags.insert_batch | 8.09 | 6.19 | 10.23 | 0.20 | 0.21 | 0.24 |
+
+In this run, the one-hop view (`books.point`: 0.23 against 0.16 ms) was the
+only place the automatic choice planned slower than inline. A path that reads
+a single table whose policies only compare its own columns is therefore now
+written inline: `books` (authors' policy is `account_id = <value>`) plans in
+0.17 ms (0.15 inline in the same run, with the same policy). Every other row,
+and the care-platform schema's choices, are unchanged, and so is the chain of
+relationship policies (point planning 0.39, 0.93 and 3.55 ms at depths 2, 4
+and 8). The automatic choice runs as fast as inline or faster. For one or two
+relationships, both cost up to 0.3 ms more to plan than `from_relationship`,
+and scans and pages run faster.
+
+## Declaring with the new APIs costs nothing
+
+`policy_count.py` now declares its owner policies (`owner_<n> = <account>`,
+`account_id = <account>`) with `Policy.from_path(..., column=...)`, which
+resolves them to the same comparisons. Before and after, on the same
+machine (median ms; 500 tables in the second table):
+
+| | from_sqla | from_path |
+|---|---|---|
+| count, 50 permissive policies (`generated`) | 147 | 149 |
+| point, 50 permissive policies | 0.76 | 0.83 |
+| insert 1,000, 50 restrictive policies | 7.71 | 7.97 |
+| declare and resolve 500 tables | 1,426 | 1,340 |
+| `create_policies_no_commit` | 2,200 | 1,989 |
+| autogenerate, no changes | 2,983 | 2,820 |
+| first query / second query | 0.669 / 0.423 | 0.686 / 0.430 |
+
+## The unset-value check
+
+The first version of the access sets put the check for unset context
+values (`<value> IS NOT NULL`) into each helper's query. A condition without
+column references in a query that joins several tables made Postgres plan
+the joins far longer: 21 ms instead of 1.2 ms for a view joining eight
+tables (70 ms instead of 3 ms inside a policy), and 64 ms for the depth 8
+point access set above. The check now sits in the policy (`<value> IS NOT NULL
+AND <membership>`), which costs nothing, and still keeps the access set from running
+while the value is unset. For the two- and three-table access sets of the care
+platform schema the difference is small (view: 1.5 → 1.4 ms planning for
+the one-row `UPDATE` at 10,000 accounts).
+
+The function or view still checks the value itself, for roles that select
+from it directly, but through its key: `CASE WHEN <value> IS NOT NULL THEN
+key END IS NOT NULL` on the key of the (flattened) query. A condition that
+references a column does not slow the join planning. For an eight-table
+view used in a membership test, planning is 2.5 ms both with and without it
+(29 ms with a bare `<value> IS NOT NULL`), execution is unchanged, and the
+plan keeps all eight index scans. While the value is unset, the view returns
+no keys even for a query that is not strict in the value. Without the check,
+`... = coalesce(<value>, staff_id)` returned all 10,000.
