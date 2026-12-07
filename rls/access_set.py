@@ -376,6 +376,11 @@ class AccessSet:
     condition_args: tuple[policy.ConditionArg, ...] = dataclasses.field(
         default=(), compare=False, repr=False, kw_only=True
     )
+    # For a view, the check that the session may read every table it reads
+    # (None if it reads none), which the policy also makes (see _membership).
+    privilege_check: elements.ColumnElement | None = dataclasses.field(
+        default=None, compare=False, repr=False, kw_only=True
+    )
 
     @classmethod
     def from_sqla(
@@ -556,6 +561,7 @@ class AccessSet:
             parallel_safe=parallel_safe,
             query=select,
             condition_args=tuple(condition_args),
+            privilege_check=privilege_check,
         )
 
     @property
@@ -751,11 +757,23 @@ class AccessSet:
                     sqlalchemy.column(VIEW_KEY_COLUMN, column_type),
                     schema=ddl.schema,
                 )
-                return (
+                member = (
                     sqlalchemy.select(sql.literal_column("1"))
                     .select_from(view)
                     .where(view.c[VIEW_KEY_COLUMN] == outer)
                     .exists()
+                )
+                if self.privilege_check is None:
+                    return member
+                # The view checks too, but Postgres skips a view whose query
+                # it proves empty (WHERE false, an empty IN), and the view
+                # then returns no keys, which NOT contains() turns into every
+                # row.  So the policy checks first, in a CASE (whose order
+                # Postgres keeps), and raises as the inline subquery would.
+                return _or_raise(
+                    self.privilege_check,
+                    f"permission denied for the tables access set {self.name} reads",
+                    then=member,
                 )
         raise AssertionError(self.strategy)
 
