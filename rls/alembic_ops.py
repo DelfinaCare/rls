@@ -219,29 +219,34 @@ def drop_rls_row_visible_function(
 
 class _AccessSetOp(alembic_operations.MigrateOperation):
     """Base class of the operations on the database objects (functions and
-    views) of access sets (see ``access_set.AccessSet``).
+    views) of access sets (see ``access_set.AccessSet``): one operation per
+    kind of object, so a migration reads as what it creates or drops.
 
     They carry the helper's statements, so a migration does not depend on
     the declarations it was generated from.
     """
 
+    KIND: typing.ClassVar[access_set.AccessSetKind]
+    OP_NAME: typing.ClassVar[str]
+
     def __init__(
         self,
-        kind: str,
         name: str,
         create: typing.Sequence[str],
         drop: str,
         schemaname: str | None = None,
     ) -> None:
-        self.kind = kind
         self.name = name
         self.create = tuple(create)
         self.drop = drop
         self.schemaname = schemaname
 
+    @property
+    def kind(self) -> str:
+        return self.KIND.value
+
     def _kwargs(self) -> dict[str, typing.Any]:
         return {
-            "kind": self.kind,
             "name": self.name,
             "create": self.create,
             "drop": self.drop,
@@ -250,72 +255,126 @@ class _AccessSetOp(alembic_operations.MigrateOperation):
 
     def to_ddl(self) -> access_set.AccessSetDDL:
         return access_set.AccessSetDDL(
-            kind=access_set.AccessSetKind(self.kind),
+            kind=self.KIND,
             name=self.name,
             schema=self.schemaname,
             create=self.create,
             drop=self.drop,
         )
 
-    @classmethod
-    def from_ddl(cls, ddl: access_set.AccessSetDDL) -> typing.Self:
-        return cls(
-            kind=ddl.kind.value,
-            name=ddl.name,
-            create=ddl.create,
-            drop=ddl.drop,
-            schemaname=ddl.schema,
-        )
-
-
-@alembic_operations.Operations.register_operation("create_rls_access_set")
-class CreateAccessSetOp(_AccessSetOp):
-    """Create the database object of an access set."""
-
-    @classmethod
-    def create_rls_access_set(
-        cls,
-        operations: alembic_operations.Operations,
-        kind: str,
-        name: str,
-        create: typing.Sequence[str],
-        drop: str,
-        **kw: typing.Any,
-    ) -> None:
-        operations.invoke(CreateAccessSetOp(kind, name, create, drop, **kw))
-
     def to_diff_tuple(self) -> tuple:
-        return ("create_rls_access_set", self.kind, self.schemaname, self.name)
+        return (self.OP_NAME, self.schemaname, self.name)
+
+
+class CreateAccessSetOp(_AccessSetOp):
+    """Create the database object of an access set (see the subclasses)."""
+
+    @staticmethod
+    def from_ddl(ddl: access_set.AccessSetDDL) -> CreateAccessSetOp:
+        return _CREATE_OPS[ddl.kind](ddl.name, ddl.create, ddl.drop, ddl.schema)
 
     def reverse(self) -> DropAccessSetOp:
-        return DropAccessSetOp(**self._kwargs())
+        return _DROP_OPS[self.KIND](**self._kwargs())
 
 
-@alembic_operations.Operations.register_operation("drop_rls_access_set")
 class DropAccessSetOp(_AccessSetOp):
-    """Drop the database object of an access set."""
+    """Drop the database object of an access set (see the subclasses)."""
+
+    @staticmethod
+    def from_ddl(ddl: access_set.AccessSetDDL) -> DropAccessSetOp:
+        return _DROP_OPS[ddl.kind](ddl.name, ddl.create, ddl.drop, ddl.schema)
+
+    def reverse(self) -> CreateAccessSetOp:
+        return _CREATE_OPS[self.KIND](**self._kwargs())
+
+
+@alembic_operations.Operations.register_operation("create_rls_access_set_function")
+class CreateAccessSetFunctionOp(CreateAccessSetOp):
+    """Create the function of an access set."""
+
+    KIND = access_set.AccessSetKind.function
+    OP_NAME = "create_rls_access_set_function"
 
     @classmethod
-    def drop_rls_access_set(
+    def create_rls_access_set_function(
         cls,
         operations: alembic_operations.Operations,
-        kind: str,
         name: str,
         create: typing.Sequence[str],
         drop: str,
         **kw: typing.Any,
     ) -> None:
-        operations.invoke(DropAccessSetOp(kind, name, create, drop, **kw))
-
-    def to_diff_tuple(self) -> tuple:
-        return ("drop_rls_access_set", self.kind, self.schemaname, self.name)
-
-    def reverse(self) -> CreateAccessSetOp:
-        return CreateAccessSetOp(**self._kwargs())
+        operations.invoke(cls(name, create, drop, **kw))
 
 
-@alembic_operations.Operations.implementation_for(CreateAccessSetOp)
-def create_rls_access_set(
+@alembic_operations.Operations.register_operation("create_rls_access_set_view")
+class CreateAccessSetViewOp(CreateAccessSetOp):
+    """Create the view of an access set."""
+
+    KIND = access_set.AccessSetKind.view
+    OP_NAME = "create_rls_access_set_view"
+
+    @classmethod
+    def create_rls_access_set_view(
+        cls,
+        operations: alembic_operations.Operations,
+        name: str,
+        create: typing.Sequence[str],
+        drop: str,
+        **kw: typing.Any,
+    ) -> None:
+        operations.invoke(cls(name, create, drop, **kw))
+
+
+@alembic_operations.Operations.register_operation("drop_rls_access_set_function")
+class DropAccessSetFunctionOp(DropAccessSetOp):
+    """Drop the function of an access set."""
+
+    KIND = access_set.AccessSetKind.function
+    OP_NAME = "drop_rls_access_set_function"
+
+    @classmethod
+    def drop_rls_access_set_function(
+        cls,
+        operations: alembic_operations.Operations,
+        name: str,
+        create: typing.Sequence[str],
+        drop: str,
+        **kw: typing.Any,
+    ) -> None:
+        operations.invoke(cls(name, create, drop, **kw))
+
+
+@alembic_operations.Operations.register_operation("drop_rls_access_set_view")
+class DropAccessSetViewOp(DropAccessSetOp):
+    """Drop the view of an access set."""
+
+    KIND = access_set.AccessSetKind.view
+    OP_NAME = "drop_rls_access_set_view"
+
+    @classmethod
+    def drop_rls_access_set_view(
+        cls,
+        operations: alembic_operations.Operations,
+        name: str,
+        create: typing.Sequence[str],
+        drop: str,
+        **kw: typing.Any,
+    ) -> None:
+        operations.invoke(cls(name, create, drop, **kw))
+
+
+_CREATE_OPS: dict[access_set.AccessSetKind, type[CreateAccessSetOp]] = {
+    access_set.AccessSetKind.function: CreateAccessSetFunctionOp,
+    access_set.AccessSetKind.view: CreateAccessSetViewOp,
+}
+_DROP_OPS: dict[access_set.AccessSetKind, type[DropAccessSetOp]] = {
+    access_set.AccessSetKind.function: DropAccessSetFunctionOp,
+    access_set.AccessSetKind.view: DropAccessSetViewOp,
+}
+
+
+def _create_access_set(
     operations: alembic_operations.Operations,
     operation: CreateAccessSetOp,
 ) -> None:
@@ -323,12 +382,17 @@ def create_rls_access_set(
         operations.execute(_escape_colons(statement))
 
 
-@alembic_operations.Operations.implementation_for(DropAccessSetOp)
-def drop_rls_access_set(
+def _drop_access_set(
     operations: alembic_operations.Operations,
     operation: DropAccessSetOp,
 ) -> None:
     operations.execute(_escape_colons(operation.drop))
+
+
+for _create_op in _CREATE_OPS.values():
+    alembic_operations.Operations.implementation_for(_create_op)(_create_access_set)
+for _drop_op in _DROP_OPS.values():
+    alembic_operations.Operations.implementation_for(_drop_op)(_drop_access_set)
 
 
 def _qualified_name(tablename: str, schemaname: str | None) -> str:
@@ -404,18 +468,32 @@ class RLSOp(typing.Protocol):
         schemaname: str | None = None,
     ) -> None: ...
 
-    def create_rls_access_set(
+    def create_rls_access_set_function(
         self,
-        kind: str,
         name: str,
         create: typing.Sequence[str],
         drop: str,
         schemaname: str | None = None,
     ) -> None: ...
 
-    def drop_rls_access_set(
+    def create_rls_access_set_view(
         self,
-        kind: str,
+        name: str,
+        create: typing.Sequence[str],
+        drop: str,
+        schemaname: str | None = None,
+    ) -> None: ...
+
+    def drop_rls_access_set_function(
+        self,
+        name: str,
+        create: typing.Sequence[str],
+        drop: str,
+        schemaname: str | None = None,
+    ) -> None: ...
+
+    def drop_rls_access_set_view(
+        self,
         name: str,
         create: typing.Sequence[str],
         drop: str,
@@ -510,28 +588,18 @@ def render_drop_rls_row_visible_function(
 
 
 def _render_access_set_op(
-    autogen_context: autogenerate_api.AutogenContext, method: str, op: _AccessSetOp
+    autogen_context: autogenerate_api.AutogenContext, op: _AccessSetOp
 ) -> str:
     _add_rls_imports(autogen_context)
     return (
-        f"typing.cast(alembic_ops.RLSOp, op).{method}(kind={op.kind!r}, "
+        f"typing.cast(alembic_ops.RLSOp, op).{op.OP_NAME}("
         f"name={op.name!r}, create={list(op.create)!r}, drop={op.drop!r}"
         f"{_render_schemaname(op.schemaname)})"
     )
 
 
-@autogenerate.renderers.dispatch_for(CreateAccessSetOp)
-def render_create_rls_access_set(
-    autogen_context: autogenerate_api.AutogenContext, op: CreateAccessSetOp
-) -> str:
-    return _render_access_set_op(autogen_context, "create_rls_access_set", op)
-
-
-@autogenerate.renderers.dispatch_for(DropAccessSetOp)
-def render_drop_rls_access_set(
-    autogen_context: autogenerate_api.AutogenContext, op: DropAccessSetOp
-) -> str:
-    return _render_access_set_op(autogen_context, "drop_rls_access_set", op)
+for _access_set_op in (*_CREATE_OPS.values(), *_DROP_OPS.values()):
+    autogenerate.renderers.dispatch_for(_access_set_op)(_render_access_set_op)
 
 
 def _schema_expr(schemaname: str | None) -> typing.Any:

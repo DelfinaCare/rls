@@ -604,7 +604,9 @@ class AlembicTests(unittest.TestCase):
         # in the metadata uses any more, goes once the policy is dropped.
         ops = self._lk_ops(self._lk_base({"lk_note_b": False}))
         names = [type(op).__name__ for op in ops]
-        self.assertEqual(names, ["DropPolicyOp", "DropAccessSetOp", "DropTableOp"])
+        self.assertEqual(
+            names, ["DropPolicyOp", "DropAccessSetFunctionOp", "DropTableOp"]
+        )
         self._run(ops)
         self.assertEqual(self._helpers_schema(), [])
 
@@ -617,7 +619,7 @@ class AlembicTests(unittest.TestCase):
             self._lk_base({"lk_note_e": False}, helper_schema=None),
             default_schema_only=True,
         )
-        self.assertIn("DropAccessSetOp", [type(op).__name__ for op in ops])
+        self.assertTrue(any(isinstance(op, alembic_ops.DropAccessSetOp) for op in ops))
         self._run(ops)
 
     def test_helpers_still_used_by_other_policies_are_kept(self) -> None:
@@ -635,7 +637,7 @@ class AlembicTests(unittest.TestCase):
 
         ops = self._lk_ops(self._lk_base({"lk_note_c": False}))
         self.assertIn("DropPolicyOp", [type(op).__name__ for op in ops])
-        self.assertNotIn("DropAccessSetOp", [type(op).__name__ for op in ops])
+        self.assertFalse(any(isinstance(op, alembic_ops.DropAccessSetOp) for op in ops))
         self._run(ops)
         self.assertEqual(len(self._helpers_schema()), 1)
 
@@ -656,7 +658,7 @@ class AlembicTests(unittest.TestCase):
                 for diff in autogenerate.compare_metadata(context, base.metadata)
                 if isinstance(diff, tuple)
             }
-        self.assertLessEqual({"create_rls_access_set", "create_policy"}, diffs)
+        self.assertLessEqual({"create_rls_access_set_view", "create_policy"}, diffs)
 
     def test_round_trip(self) -> None:
         with self.engine.begin() as connection:
@@ -695,7 +697,10 @@ class AlembicTests(unittest.TestCase):
         ]
         self.assertEqual(
             kinds,
-            [("CreateAccessSetOp", "VIEW"), ("DropAccessSetOp", "FUNCTION")],
+            [
+                ("CreateAccessSetViewOp", "VIEW"),
+                ("DropAccessSetFunctionOp", "FUNCTION"),
+            ],
         )
         drop_index = next(
             i for i, op in enumerate(ops) if isinstance(op, alembic_ops.DropAccessSetOp)

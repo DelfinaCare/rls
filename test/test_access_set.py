@@ -666,24 +666,45 @@ class ValidationTests(unittest.TestCase):
 
 class AlembicRenderTests(unittest.TestCase):
     def test_render_create_and_drop(self) -> None:
-        ddl = typing.cast(access_set.AccessSetDDL, _access_set(schema="s").ddl)
-        create = alembic_ops.CreateAccessSetOp.from_ddl(ddl)
-        drop = create.reverse()
-        self.assertIsInstance(drop, alembic_ops.DropAccessSetOp)
-        self.assertEqual(drop.to_ddl(), ddl)
-        self.assertEqual(drop.reverse().to_ddl(), ddl)
-        rendered = autogenerate.render_python_code(
-            alembic_ops_module.UpgradeOps(ops=[create, drop])
-        )
-        self.assertIn(
-            "typing.cast(alembic_ops.RLSOp, op).create_rls_access_set("
-            f"kind='FUNCTION', name={ddl.name!r}, create={list(ddl.create)!r}, "
-            f"drop={ddl.drop!r}, schemaname='s')",
-            rendered,
-        )
-        self.assertIn(
-            "typing.cast(alembic_ops.RLSOp, op).drop_rls_access_set(", rendered
-        )
+        """One operation per kind of helper, without a kind argument."""
+        for strategy, kind_op, kind in (
+            (
+                access_set.Strategy.function,
+                "function",
+                alembic_ops.CreateAccessSetFunctionOp,
+            ),
+            (access_set.Strategy.view, "view", alembic_ops.CreateAccessSetViewOp),
+        ):
+            with self.subTest(kind_op):
+                ddl = typing.cast(
+                    access_set.AccessSetDDL, _access_set(strategy, schema="s").ddl
+                )
+                create = alembic_ops.CreateAccessSetOp.from_ddl(ddl)
+                self.assertIsInstance(create, kind)
+                drop = create.reverse()
+                self.assertIsInstance(drop, alembic_ops.DropAccessSetOp)
+                self.assertEqual(drop.KIND, ddl.kind)
+                self.assertEqual(drop.to_ddl(), ddl)
+                self.assertEqual(drop.reverse().to_ddl(), ddl)
+                self.assertEqual(
+                    create.to_diff_tuple(),
+                    (f"create_rls_access_set_{kind_op}", "s", ddl.name),
+                )
+                rendered = autogenerate.render_python_code(
+                    alembic_ops_module.UpgradeOps(ops=[create, drop])
+                )
+                self.assertIn(
+                    "typing.cast(alembic_ops.RLSOp, op)."
+                    f"create_rls_access_set_{kind_op}("
+                    f"name={ddl.name!r}, create={list(ddl.create)!r}, "
+                    f"drop={ddl.drop!r}, schemaname='s')",
+                    rendered,
+                )
+                self.assertIn(
+                    f"typing.cast(alembic_ops.RLSOp, op).drop_rls_access_set_{kind_op}(",
+                    rendered,
+                )
+                self.assertNotIn("kind=", rendered)
 
 
 if __name__ == "__main__":
