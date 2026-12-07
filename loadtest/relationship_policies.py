@@ -51,6 +51,14 @@ sessions that can see both the article and the tag):
     ``fk = ANY ((SELECT rls_accessible_<x>_ids()))``: a ``STABLE SECURITY
     DEFINER`` function returning the accessible ids, evaluated once per
     query as an InitPlan.
+``path_inline`` and ``path_auto``
+    The same rules declared with ``Policy.from_path`` (every table following
+    its relationships to ``authors.account_id`` or ``tags.account_id``),
+    written ``inline`` and with ``auto``: books and chapters read their
+    proven tables through views (created by the superuser admin, so they
+    bypass the policies of the tables they read).  ``article_tags`` keeps
+    the generated link policies; it has no mapped class to declare path
+    policies on, so ``articles`` stays inline in both.
 
 Every variant checks ``bypass_rls`` the way generated policies do (first,
 except in ``legacy``).  Results of each query are compared between variants, so a variant
@@ -77,12 +85,14 @@ It starts a throwaway Postgres with ``testing.postgresql`` unless
 import argparse
 import contextlib
 import dataclasses
+import functools
 import hashlib
 import json
 import statistics
 import sys
 import time
 import typing
+import warnings
 from collections import abc
 
 import sqlalchemy
@@ -90,6 +100,7 @@ from sqlalchemy import orm
 from sqlalchemy import sql
 
 from rls import create_policies
+from rls import paths
 from rls import policy
 from rls import register
 
@@ -112,6 +123,8 @@ VARIANTS = (
     "in_subquery",
     "definer_per_row",
     "definer_array",
+    "path_inline",
+    "path_auto",
 )
 BENCH_TABLES = ("books", "chapters", "articles", "article_tags")
 # Their owner policy only changes with the ``legacy`` variant.
@@ -192,6 +205,87 @@ class Article(Base):
     __rls_policies__: typing.ClassVar = [
         policy.Policy.from_relationship("tags", link_policies=True)
     ]
+
+
+@functools.cache
+def _path_policies(
+    strategy: str,
+) -> tuple[dict[str, list[policy.Policy]], tuple[paths.PathView, ...]]:
+    """The policies of the tables declared with ``Policy.from_path``, and the
+    views they read."""
+
+    class PathBase(orm.DeclarativeBase):
+        pass
+
+    register.base_wrapper(PathBase)
+    links = sqlalchemy.Table(
+        "article_tags",
+        PathBase.metadata,
+        sqlalchemy.Column(
+            "article_id", sqlalchemy.ForeignKey("articles.id"), primary_key=True
+        ),
+        sqlalchemy.Column("tag_id", sqlalchemy.ForeignKey("tags.id"), primary_key=True),
+    )
+    # Only so that paths may follow it: the variant keeps the generated link
+    # policies of article_tags.
+    register.table_policies(
+        links,
+        [
+            policy.Policy.from_sqla(
+                expr=lambda: sql.true(), condition_args=[], cmd=policy.Command.all
+            )
+        ],
+    )
+
+    def path(*names: str) -> policy.DeferredPolicy:
+        return policy.Policy.from_path(
+            *names, condition_arg=ACCOUNT_ID, column="account_id", strategy=strategy
+        )
+
+    def model(name: str, **namespace: typing.Any) -> typing.Any:
+        namespace["id"] = orm.mapped_column(sqlalchemy.Integer, primary_key=True)
+        return type(f"Path{name.title()}", (PathBase,), namespace)
+
+    author = model(
+        "authors",
+        __tablename__="authors",
+        account_id=orm.mapped_column(sqlalchemy.Integer),
+        __rls_policies__=[path()],
+    )
+    book = model(
+        "books",
+        __tablename__="books",
+        author_id=orm.mapped_column(sqlalchemy.ForeignKey("authors.id")),
+        author=orm.relationship(author),
+        __rls_policies__=[path("author")],
+    )
+    model(
+        "chapters",
+        __tablename__="chapters",
+        book_id=orm.mapped_column(sqlalchemy.ForeignKey("books.id")),
+        book=orm.relationship(book),
+        __rls_policies__=[path("book", "author")],
+    )
+    tag = model(
+        "tags",
+        __tablename__="tags",
+        account_id=orm.mapped_column(sqlalchemy.Integer),
+        __rls_policies__=[path()],
+    )
+    model(
+        "articles",
+        __tablename__="articles",
+        tags=orm.relationship(tag, secondary=links),
+        __rls_policies__=[path("tags")],
+    )
+    with warnings.catch_warnings():
+        # articles is inline: article_tags is not proven.
+        warnings.simplefilter("ignore", paths.PathPolicyWarning)
+        resolved = policy.resolved_policies(PathBase.metadata)
+    return (
+        typing.cast(dict[str, list[policy.Policy]], resolved),
+        tuple(paths.path_views(PathBase.metadata)),
+    )
 
 
 # Helper functions of the SECURITY DEFINER variants.  They are owned by the
@@ -281,8 +375,21 @@ def _variant_exprs() -> dict[str, dict[str, Exprs | None]]:
     # articles reads article_tags, and Postgres rejects the cycle), so the
     # in_subquery variant keeps the generated function for that side.
     (article_function,) = policy.row_visible_functions(Base.metadata)
+
+    def path(strategy: str) -> dict[str, Exprs | None]:
+        resolved_paths, _ = _path_policies(strategy)
+        tables: dict[str, Exprs | None] = {
+            table: {p.cmd.value.upper(): p.expr for p in resolved_paths[table]}
+            for table in BENCH_TABLES + OWNER_TABLES
+            if table != "article_tags"
+        }
+        tables["article_tags"] = generated("article_tags")
+        return tables
+
     exprs: dict[str, dict[str, Exprs | None]] = {
         "none": dict.fromkeys(BENCH_TABLES, all_("true")),
+        "path_inline": path("inline"),
+        "path_auto": path("auto"),
         "denormalized": {
             "books": all_(f"account_id = {CTX}"),
             "chapters": all_(f"account_id = {CTX}"),
@@ -329,7 +436,7 @@ def _variant_exprs() -> dict[str, dict[str, Exprs | None]]:
     }
     for variant, tables in exprs.items():
         # Generated policies already contain the bypass clause.
-        if variant not in ("generated", "legacy"):
+        if variant not in ("generated", "legacy", "path_inline", "path_auto"):
             for table, by_command in tables.items():
                 if by_command is not None:
                     tables[table] = {
@@ -422,6 +529,15 @@ def _set_variant(connection: sqlalchemy.Connection, variant: str) -> bool:
     """Replace the policies of the benchmarked tables.  Returns False if the
     variant does not apply to every table."""
     exprs = _variant_exprs()[variant]
+    if variant.startswith("path_"):
+        for view in _path_policies(variant.removeprefix("path_"))[1]:
+            exists = connection.execute(
+                sqlalchemy.text("SELECT to_regclass(:name) IS NOT NULL"),
+                {"name": view.name},
+            ).scalar_one()
+            if not exists:
+                for statement in view.create_sql:
+                    connection.execute(sqlalchemy.text(statement))
     for table in BENCH_TABLES + OWNER_TABLES:
         names: list[str] = list(
             connection.execute(
