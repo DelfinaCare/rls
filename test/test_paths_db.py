@@ -2,7 +2,9 @@
 read, update and insert exactly the rows ``Strategy.inline`` (the subquery
 over every table of the path, each under its own policies) does."""
 
+import faulthandler
 import itertools
+import sys
 import typing
 import unittest
 import warnings
@@ -28,6 +30,11 @@ _APP = "path_app"
 _MIGRATOR = "path_migrator"
 _INSERT_ACCOUNTS = (*range(1, 8), None, 99)
 
+# Waits fail instead of hanging the suite: a lock wait raises an error that
+# names the statement, and a stuck test dumps every thread's stack.
+_CONNECT_ARGS = {"options": "-c lock_timeout=30s -c statement_timeout=120s"}
+_MODULE_TIMEOUT = 900
+
 _postgresql: testing.postgresql.Postgresql
 _admin_url: sqlalchemy.URL
 _database_names = itertools.count()
@@ -35,6 +42,7 @@ _database_names = itertools.count()
 
 def setUpModule() -> None:
     global _postgresql, _admin_url
+    faulthandler.dump_traceback_later(_MODULE_TIMEOUT, exit=True, file=sys.stderr)
     _postgresql = testing.postgresql.Postgresql(
         postgres_args="-h 127.0.0.1 -F -c logging_collector=off"
     )
@@ -53,6 +61,7 @@ def setUpModule() -> None:
 
 
 def tearDownModule() -> None:
+    faulthandler.cancel_dump_traceback_later()
     _postgresql.stop()
 
 
@@ -63,9 +72,12 @@ def _new_database() -> tuple[sqlalchemy.Engine, sqlalchemy.Engine]:
     with engine.connect() as connection:
         connection.execute(sqlalchemy.text(f"CREATE DATABASE {name}"))
     engine.dispose()
-    admin = sqlalchemy.create_engine(_admin_url.set(database=name))
+    admin = sqlalchemy.create_engine(
+        _admin_url.set(database=name), connect_args=_CONNECT_ARGS
+    )
     app = sqlalchemy.create_engine(
-        _admin_url.set(database=name, username=_APP, password=_APP)
+        _admin_url.set(database=name, username=_APP, password=_APP),
+        connect_args=_CONNECT_ARGS,
     )
     with admin.begin() as connection:
         connection.execute(
