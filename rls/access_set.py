@@ -301,14 +301,18 @@ class AccessSet:
             # as the inline subquery would (in one statement-wide check, like
             # the unset check).  Returning no keys instead would let NOT
             # contains() grant every row.
+            # The check comes first in one CASE, whose order Postgres keeps:
+            # in an AND, a failed unset check could skip it, and the view
+            # would return no keys after all.
             privileges = _view_privileges(name, select)
             if privileges:
-                guards.append(
+                guards = [
                     _or_raise(
                         sqlalchemy.select(sql.and_(*privileges)).scalar_subquery(),
                         f"permission denied for the tables access set {name} reads",
+                        then=sql.and_(*guards),
                     )
-                )
+                ]
         plain = (
             isinstance(key, sqlalchemy.ColumnClause)
             and isinstance(key.table, sqlalchemy.TableClause)
@@ -531,9 +535,14 @@ class AccessSet:
         raise AssertionError(self.strategy)
 
 
-def _or_raise(check: elements.ColumnElement, message: str) -> elements.ColumnElement:
-    """True if ``check`` is true; raises an error (an invalid integer that
-    reads ``message`` and the current role) if it is false.
+def _or_raise(
+    check: elements.ColumnElement,
+    message: str,
+    then: elements.ColumnElement | None = None,
+) -> elements.ColumnElement:
+    """``then`` (true by default) if ``check`` is true; raises an error (an
+    invalid integer that reads ``message`` and the current role) if it is
+    false.
 
     Plain SQL has no RAISE.  The cast reads ``current_user``, so Postgres
     cannot fold it at plan time, and CASE only evaluates it when ``check``
@@ -545,7 +554,9 @@ def _or_raise(check: elements.ColumnElement, message: str) -> elements.ColumnEle
         + sql.cast(sql.func.current_user(), sqlalchemy.Text()),
         sqlalchemy.Integer(),
     )
-    return sql.case((check, sql.true()), else_=failure == 0)
+    return sql.case(
+        (check, then if then is not None else sql.true()), else_=failure == 0
+    )
 
 
 def _truncated(name: str) -> str:
