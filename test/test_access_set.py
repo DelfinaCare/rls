@@ -303,6 +303,27 @@ class RenderTests(unittest.TestCase):
         sql_text = str(reads.contains(policy_table.c.k).compile())
         self.assertIn(") AS rls_access_set_reads_long \nWHERE ", sql_text)
 
+    def test_functions_are_parallel_restricted_unless_declared_safe(self) -> None:
+        """Postgres trusts the label, and a query may call functions that
+        are not parallel safe."""
+        default = typing.cast(access_set.AccessSetDDL, _access_set().ddl)
+        self.assertIn(" PARALLEL RESTRICTED ", default.create[0])
+        safe = typing.cast(access_set.AccessSetDDL, _access_set(parallel_safe=True).ddl)
+        self.assertIn(" PARALLEL SAFE ", safe.create[0])
+        self.assertNotEqual(default.name, safe.name)
+        with self.assertRaisesRegex(ValueError, "parallel_safe"):
+            _access_set(access_set.Strategy.view, parallel_safe=True)
+
+    def test_views_check_usage_on_the_schemas_they_read(self) -> None:
+        sql_text = _access_set(access_set.Strategy.view).query_sql
+        for table in ("members", "staff"):
+            self.assertIn(
+                "pg_catalog.has_schema_privilege((SELECT pg_catalog.pg_class.relnamespace "
+                "\nFROM pg_catalog.pg_class \nWHERE pg_catalog.pg_class.oid = "
+                f"CAST('{table}' AS regclass)), 'USAGE')",
+                sql_text,
+            )
+
     def test_function_is_an_in_subquery(self) -> None:
         used = _access_set()
         self.assertTrue(
@@ -473,7 +494,7 @@ class DDLTests(unittest.TestCase):
         self.assertTrue(
             create.startswith(
                 f"CREATE FUNCTION {ddl.name}() RETURNS SETOF INTEGER LANGUAGE sql "
-                "STABLE PARALLEL SAFE SET search_path = pg_catalog, pg_temp\n"
+                "STABLE PARALLEL RESTRICTED SET search_path = pg_catalog, pg_temp\n"
                 "BEGIN ATOMIC\nSELECT members.account_id AS set_key"
             )
         )
@@ -498,7 +519,7 @@ class DDLTests(unittest.TestCase):
         )
         name = f'"Helpers".{ddl.name}'
         self.assertIn(
-            "STABLE PARALLEL SAFE SECURITY DEFINER SET search_path", ddl.create[0]
+            "STABLE PARALLEL RESTRICTED SECURITY DEFINER SET search_path", ddl.create[0]
         )
         self.assertEqual(
             ddl.create[1:2] + ddl.create[3:],

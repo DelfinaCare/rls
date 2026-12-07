@@ -271,6 +271,54 @@ class GrantTests(unittest.TestCase):
         self.assertEqual(counts[:2], [0, 0])
         self.assertGreater(counts[2], 0)
 
+    def test_views_need_usage_on_the_schemas_of_their_tables(self) -> None:
+        """SELECT on a table is not enough to read it without USAGE on its
+        schema; the inline subquery would fail, so the view gives nothing."""
+        hidden = sa.table(
+            "hidden_keys",
+            sa.column("owner", sa.Integer),
+            sa.column("k", sa.Integer),
+            schema="hidden_schema",
+        )
+        used = access_set.AccessSet.from_sqla(
+            "in_hidden_schema",
+            lambda provider: sa.select(hidden.c.k).where(hidden.c.owner == provider),
+            [scenario.PROVIDER_ID],
+            access_set.Strategy.view,
+        )
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+        with self.engine.begin() as connection:
+            for statement in (
+                "CREATE SCHEMA hidden_schema",
+                "CREATE TABLE hidden_schema.hidden_keys (owner int, k int)",
+                f"INSERT INTO hidden_schema.hidden_keys VALUES ({scenario.STAFF}, 1)",
+                "GRANT SELECT ON hidden_schema.hidden_keys TO access_set_other",
+            ):
+                connection.execute(sa.text(statement))
+            create_policies.create_access_set(connection, ddl)
+        counts = []
+        try:
+            for grant in (
+                None,
+                "GRANT USAGE ON SCHEMA hidden_schema TO access_set_other",
+            ):
+                with self.engine.begin() as connection:
+                    if grant:
+                        connection.execute(sa.text(grant))
+                with self.engine.connect() as connection, connection.begin():
+                    scenario.set_session(connection, scenario.sessions()["staff"])
+                    connection.execute(sa.text("SET LOCAL ROLE access_set_other"))
+                    counts.append(
+                        connection.execute(
+                            sa.text(f"SELECT count(*) FROM {ddl.qualified_name}")
+                        ).scalar_one()
+                    )
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(sa.text(ddl.drop))
+                connection.execute(sa.text("DROP SCHEMA hidden_schema CASCADE"))
+        self.assertEqual(counts, [0, 1])
+
     def test_granted_roles_can_use_the_helper(self) -> None:
         for strategy in (access_set.Strategy.function, access_set.Strategy.view):
             for grant_to in (["PUBLIC"], [scenario.APP_ROLE]):
