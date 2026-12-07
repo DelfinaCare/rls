@@ -639,6 +639,25 @@ class AlembicTests(unittest.TestCase):
         self._run(ops)
         self.assertEqual(len(self._helpers_schema()), 1)
 
+    def test_compare_metadata_reports_access_set_operations(self) -> None:
+        """alembic check (and compare_metadata) turns every operation into a
+        diff tuple; the RLS ones must have one, or it raises instead of
+        reporting the pending changes."""
+        with self.engine.begin() as connection:
+            scenario.apply_variant(connection, "baseline")
+            scenario.drop_policies(connection)
+        base = scenario.build("view")
+        with self.engine.connect() as connection:
+            context = migration.MigrationContext.configure(
+                connection, opts={"target_metadata": base.metadata}
+            )
+            diffs = {
+                diff[0]
+                for diff in autogenerate.compare_metadata(context, base.metadata)
+                if isinstance(diff, tuple)
+            }
+        self.assertLessEqual({"create_rls_access_set", "create_policy"}, diffs)
+
     def test_round_trip(self) -> None:
         with self.engine.begin() as connection:
             scenario.apply_variant(connection, "baseline")
