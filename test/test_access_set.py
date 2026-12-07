@@ -442,7 +442,11 @@ class PolicyIntegrationTests(unittest.TestCase):
             cmd=policy.Command.select,
         )
         self.assertEqual(p.access_sets, (used, other))
-        self.assertIn("AND NOT (EXISTS (SELECT 1", p.expr)
+        # A view's membership checks the session's privileges first.
+        self.assertIn(
+            "AND NOT CASE WHEN (SELECT pg_catalog.has_table_privilege(", p.expr
+        )
+        self.assertIn("THEN EXISTS (SELECT 1", p.expr)
 
     def test_changing_the_access_set_renames_the_helper_and_policy(self) -> None:
         base = _access_set()

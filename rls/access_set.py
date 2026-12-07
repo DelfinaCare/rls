@@ -196,6 +196,11 @@ class AccessSet:
     query: selectable.Select = dataclasses.field(
         compare=False, repr=False, kw_only=True
     )
+    # For a view, the check that the session may read every table it reads
+    # (None if it reads none), which the policy also makes (see _membership).
+    privilege_check: elements.ColumnElement | None = dataclasses.field(
+        default=None, compare=False, repr=False, kw_only=True
+    )
 
     @classmethod
     def from_sqla(
@@ -295,6 +300,7 @@ class AccessSet:
         # query when it fails.  This also keeps index scans from seeing the
         # NULL (e.g. GIN rejects some array searches containing NULLs).
         guards: list[typing.Any] = [value.is_not(None) for value in values]
+        privilege_check: elements.ColumnElement | None = None
         if strategy is Strategy.view:
             # A view reads its tables with its owner's privileges, so for a
             # role that may not select from all of them it raises an error,
@@ -306,9 +312,12 @@ class AccessSet:
             # would return no keys after all.
             privileges = _view_privileges(name, select)
             if privileges:
+                privilege_check = sqlalchemy.select(
+                    sql.and_(*privileges)
+                ).scalar_subquery()
                 guards = [
                     _or_raise(
-                        sqlalchemy.select(sql.and_(*privileges)).scalar_subquery(),
+                        privilege_check,
                         f"permission denied for the tables access set {name} reads",
                         then=sql.and_(*guards),
                     )
@@ -355,6 +364,7 @@ class AccessSet:
             schema=schema,
             parallel_safe=parallel_safe,
             query=select,
+            privilege_check=privilege_check,
         )
 
     @property
@@ -526,11 +536,23 @@ class AccessSet:
                     sqlalchemy.column(VIEW_KEY_COLUMN, column_type),
                     schema=ddl.schema,
                 )
-                return (
+                member = (
                     sqlalchemy.select(sql.literal_column("1"))
                     .select_from(view)
                     .where(view.c[VIEW_KEY_COLUMN] == outer)
                     .exists()
+                )
+                if self.privilege_check is None:
+                    return member
+                # The view checks too, but Postgres skips a view whose query
+                # it proves empty (WHERE false, an empty IN), and the view
+                # then returns no keys, which NOT contains() turns into every
+                # row.  So the policy checks first, in a CASE (whose order
+                # Postgres keeps), and raises as the inline subquery would.
+                return _or_raise(
+                    self.privilege_check,
+                    f"permission denied for the tables access set {self.name} reads",
+                    then=member,
                 )
         raise AssertionError(self.strategy)
 

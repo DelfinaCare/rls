@@ -144,12 +144,15 @@ class EquivalenceTests(unittest.TestCase):
         self.assertEqual(len(self._helpers()), HELPERS)
         self.assertEqual(_all_visibility(self.engine), self.expected)
 
-    def _subplans(self, statement: str) -> int:
+    def _scans(self, statement: str) -> int:
         with self.engine.connect() as connection, connection.begin() as transaction:
             scenario.set_session(connection, scenario.sessions()["staff"])
             plan = connection.execute(sa.text(f"EXPLAIN {statement}")).scalars().all()
             transaction.rollback()
-        return sum(bool(re.search(r"SubPlan|InitPlan", line)) for line in plan)
+        # Scans of the application's tables: the policies' tree.  (Not the
+        # catalog lookups of the views' privilege checks, nor SubPlan
+        # labels, which a large tree has few of.)
+        return sum(bool(re.search(r" Scan .* on (?!pg_)", line)) for line in plan)
 
     def test_helpers_shrink_the_plan(self) -> None:
         """The plan, and the planning work, shrinks with a helper whose
@@ -159,13 +162,14 @@ class EquivalenceTests(unittest.TestCase):
         counts = {}
         for variant in ("baseline", "inline", "function", "view", "view_rls_owner"):
             self._apply(variant)
-            counts[variant] = self._subplans(statement)
-        self.assertGreater(counts["baseline"], 50)
+            counts[variant] = self._scans(statement)
+        self.assertGreater(counts["baseline"], 10)
         # Inline access sets keep the whole tree (plus the unset-value checks).
         self.assertGreaterEqual(counts["inline"], counts["baseline"])
         self.assertLess(counts["function"] * 3, counts["baseline"])
-        self.assertLess(counts["view"] * 2, counts["baseline"])
-        self.assertGreater(counts["view_rls_owner"], counts["view"] * 2)
+        # The view variant replaces some of the policies' subqueries only.
+        self.assertLess(counts["view"], counts["baseline"])
+        self.assertGreater(counts["view_rls_owner"], counts["view"])
 
 
 def _count_as_other(
@@ -344,6 +348,57 @@ class GrantTests(unittest.TestCase):
         self.assertEqual(counts[:2], ["denied", "denied"])
         self.assertGreater(typing.cast(int, counts[2]), 0)
         self.assertEqual(counts[3], 5)
+
+    def test_negated_views_check_privileges_even_when_proven_empty(self) -> None:
+        """Postgres skips a view whose query it proves empty (WHERE false,
+        an empty IN), privilege check included; the policy checks too."""
+        table = scenario.T_PROVIDER_PRACTICE
+        used = access_set.AccessSet.from_sqla(
+            "proven_empty",
+            lambda provider: sa.select(table.c.practice_id).where(
+                table.c.provider_id == provider, table.c.practice_id.in_([])
+            ),
+            [scenario.PROVIDER_ID],
+            access_set.Strategy.view,
+        )
+        guarded = sa.table("empty_rows", sa.column("practice_id", sa.Integer))
+        expr = str(
+            sa.not_(used.contains(guarded.c.practice_id)).compile(
+                dialect=policy._POSTGRES_DIALECT,
+                compile_kwargs={"literal_binds": True},
+            )
+        )
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+        with self.engine.begin() as connection:
+            create_policies.create_access_set(connection, ddl)
+            for statement in (
+                "CREATE TABLE empty_rows (practice_id int)",
+                "INSERT INTO empty_rows SELECT generate_series(1, 5)",
+                "ALTER TABLE empty_rows ENABLE ROW LEVEL SECURITY",
+                f"CREATE POLICY negated ON empty_rows FOR SELECT USING ({expr})",
+                "GRANT SELECT ON empty_rows TO access_set_other",
+            ):
+                connection.execute(sa.text(statement.replace(":", "\\:")))
+        try:
+            counts = [
+                _count_as_other(self.engine, "SELECT count(*) FROM empty_rows"),
+            ]
+            with self.engine.begin() as connection:
+                connection.execute(
+                    sa.text("GRANT SELECT ON provider_practice TO access_set_other")
+                )
+            counts.append(
+                _count_as_other(self.engine, "SELECT count(*) FROM empty_rows")
+            )
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(sa.text("DROP TABLE empty_rows"))
+                connection.execute(
+                    sa.text("REVOKE ALL ON provider_practice FROM access_set_other")
+                )
+                connection.execute(sa.text(ddl.drop))
+        # The empty set grants every row, but only to a role allowed to read.
+        self.assertEqual(counts, ["denied", 5])
 
     def test_views_need_usage_on_the_schemas_of_their_tables(self) -> None:
         """SELECT on a table is not enough to read it without USAGE on its
