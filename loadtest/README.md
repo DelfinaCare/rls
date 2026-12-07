@@ -610,38 +610,38 @@ strategies against hand-written policies.
 ```bash
 python -m loadtest.access_sets                       # 1k, 10k and 100k accounts
 python -m loadtest.access_sets --accounts 100000 --no-check --variants function view
-python -m loadtest.access_sets --accounts 10000 --explain account.update_point staff view
+python -m loadtest.access_sets --accounts 10000 --explain account.update_point provider view
 ```
 
 ## Schema, sessions and variants
 
-`access_set_scenario.py` (also used by `test/test_access_set_db.py`) has patients
-(`account`, with a `guide_id` to a `provider`) in practices
-(`user_practice`), staff in practices (`provider_practice`), linked accounts
-reaching one patient (`account_linkage`) with per-resource write
+`access_set_scenario.py` (also used by `test/test_access_set_db.py`) has
+accounts (`account`, with a `guide_id` to a `provider`) in practices
+(`account_practice`), providers in practices (`provider_practice`), linked
+accounts acting for one account (`account_linkage`) with per-resource write
 permissions (`linked_account_permissions`), account chains (`account_chain`,
-a GIN-indexed `int[]`) and patient data (`note`). Patient data tables have
-six permissive policies: owner, admin read, the patient's staff (`user_practice`
-⋈ `provider_practice`), linked account read and write, and chain read;
-`provider` also has `assigned_guide` (a patient reads their guide, from
-`account`). The tables those policies read have such policies of their own.
+a GIN-indexed `int[]`) and the accounts' data (`note`). The tables of
+account data have six permissive policies: owner, admin read, the providers
+at the account's practices (`account_practice` ⋈ `provider_practice`),
+linked account read and write, and chain read; `provider` also has
+`assigned_guide` (an account reads its guide, from `account`). The tables those policies read have such policies of their own.
 
 Synthetic data: N accounts, N/500 practices (at least 10), N/100 providers,
 N/10 linkages, N/20 chains of three accounts and 3 notes per account.
 
 Sessions (`rls.*` settings): `bypass`, `admin` (provider type `admin`),
-`staff` (a provider at one practice, about 570 patients at 10k and 100k
-accounts), `big_staff` (a provider at every practice: every patient),
-`patient` (in a chain), `linked` (a linked account, which may update the
-patient's account but not their notes) and `patient_linked` (a patient who
-is also a linked account). The equivalence check also covers an unset
+`provider` (a clinician at one practice: about 570 accounts at 10k and
+100k accounts), `big_provider` (a clinician at every practice: every
+account), `account` (in a chain), `linked` (a linked account, which may
+update the account it acts for but not its notes) and `account_linked` (an
+account that is also a linked account). The equivalence check also covers an unset
 session.
 
 Variants: `baseline` (hand-written correlated `EXISTS`), `inline`,
 `function` (`SECURITY INVOKER`), `definer_function`, `view` (owned by the
 superuser that creates it, which is not subject to RLS), `view_rls_owner`
 (owned by a role subject to the policies) and `mixed` (a view for the
-staff's patients, functions for the other access sets). See the docstring of
+provider's accounts, functions for the other access sets). See the docstring of
 `access_set_scenario.py`.
 
 Times are medians of 6 runs after a first (cold) one, from `EXPLAIN
@@ -674,15 +674,15 @@ Selected queries at 100,000 accounts, planning + execution in ms (subplans):
 | query | session | baseline | function | definer_function | view | view_rls_owner | mixed |
 |---|---|---|---|---|---|---|---|
 | `UPDATE account` (1 row) | bypass | 9.85 + 2.07 (206) | 0.23 + 0.19 (32) | 0.22 + 0.17 (32) | 1.94 + 0.32 (52) | 12.05 + 2.52 (228) | 1.35 + 0.26 (40) |
-| | staff | 9.36 + 2.24 | 0.24 + 4.51 | 0.23 + 3.36 | 1.95 + 0.36 | 11.98 + 2.65 | 1.29 + 0.28 |
-| | big_staff | 9.50 + 2.55 | 0.24 + **764** | 0.24 + **610** | 1.93 + 0.38 | 11.99 + 2.86 | 1.35 + 0.30 |
-| | patient | 9.51 + 2.17 | 0.24 + 0.37 | 0.22 + 0.27 | 1.90 + 0.31 | 12.00 + 2.46 | 1.30 + 0.25 |
+| | provider | 9.36 + 2.24 | 0.24 + 4.51 | 0.23 + 3.36 | 1.95 + 0.36 | 11.98 + 2.65 | 1.29 + 0.28 |
+| | big_provider | 9.50 + 2.55 | 0.24 + **764** | 0.24 + **610** | 1.93 + 0.38 | 11.99 + 2.86 | 1.35 + 0.30 |
+| | account | 9.51 + 2.17 | 0.24 + 0.37 | 0.22 + 0.27 | 1.90 + 0.31 | 12.00 + 2.46 | 1.30 + 0.25 |
 | | linked | 9.50 + 2.18 | 0.21 + 0.51 | 0.21 + 0.35 | 2.10 + 0.40 | 12.10 + 2.49 | 1.31 + 0.50 |
-| `SELECT provider` (1 row) | patient | 5.32 + 0.95 (64) | 0.08 + 0.14 (7) | 0.08 + 0.07 (7) | 0.15 + 0.05 (9) | 7.17 + 1.12 (71) | 0.08 + 0.10 (7) |
-| `note` ⋈ `account` ⋈ `provider` | staff | 11.41 + 2.23 (175) | 0.41 + 2.35 (26) | 0.36 + 1.71 (26) | 1.39 + 0.22 (40) | 15.10 + 2.95 (194) | 1.00 + 0.29 (30) |
-| | big_staff | 11.25 + 2.33 | 0.43 + **378** | 0.43 + **311** | 1.37 + 0.21 | 14.59 + 2.88 | 0.95 + 0.18 |
-| `UPDATE note` (1 row) | staff | 12.02 + 2.83 (263) | 0.36 + 5.11 (43) | 0.37 + 4.30 (43) | 2.48 + 0.45 (69) | 15.22 + 3.42 (291) | 1.79 + 0.39 (53) |
-| | big_staff | 12.08 + 3.26 | 0.37 + **963** | 0.37 + **788** | 2.47 + 0.45 | 15.14 + 3.75 | 1.75 + 0.41 |
+| `SELECT provider` (1 row) | account | 5.32 + 0.95 (64) | 0.08 + 0.14 (7) | 0.08 + 0.07 (7) | 0.15 + 0.05 (9) | 7.17 + 1.12 (71) | 0.08 + 0.10 (7) |
+| `note` ⋈ `account` ⋈ `provider` | provider | 11.41 + 2.23 (175) | 0.41 + 2.35 (26) | 0.36 + 1.71 (26) | 1.39 + 0.22 (40) | 15.10 + 2.95 (194) | 1.00 + 0.29 (30) |
+| | big_provider | 11.25 + 2.33 | 0.43 + **378** | 0.43 + **311** | 1.37 + 0.21 | 14.59 + 2.88 | 0.95 + 0.18 |
+| `UPDATE note` (1 row) | provider | 12.02 + 2.83 (263) | 0.36 + 5.11 (43) | 0.37 + 4.30 (43) | 2.48 + 0.45 (69) | 15.22 + 3.42 (291) | 1.79 + 0.39 (53) |
+| | big_provider | 12.08 + 3.26 | 0.37 + **963** | 0.37 + **788** | 2.47 + 0.45 | 15.14 + 3.75 | 1.75 + 0.41 |
 | | linked | 11.82 + 2.65 | 0.35 + 0.39 | 0.36 + 0.36 | 2.47 + 0.40 | 15.13 + 3.18 | 1.77 + 0.46 |
 
 `inline` plans 10–15% more than `baseline` (the unset-value checks, and a
@@ -691,7 +691,7 @@ derived table for the chain access set's `unnest`) and runs the same.
 ### Scans
 
 `note.page` (the first 50 notes) and `account.count`, execution in ms,
-range over the `patient`, `linked` and `patient_linked` sessions:
+range over the `account`, `linked` and `account_linked` sessions:
 
 | accounts | baseline | inline | function | view | mixed |
 |---|---|---|---|---|---|
@@ -705,8 +705,8 @@ hand-written chain policy (`EXISTS (SELECT 1 FROM account_chain WHERE
 account_ids @> ARRAY[<account>] AND account_ids @> ARRAY[note.account_id])`)
 is checked row by row against every chain of the session; written as a
 access set (`unnest(account_ids)` of the session's chains), the set is built
-once and every row is a hash probe. For `staff` the baseline scans
-are cheaper (93 ms and 1 s at 10k), and for `big_staff` (who sees every
+once and every row is a hash probe. For `provider` the baseline scans
+are cheaper (93 ms and 1 s at 10k), and for `big_provider` (who sees every
 row) scans cost 100–225 ms at 100k with every strategy.
 
 ## Findings
@@ -716,18 +716,18 @@ row) scans cost 100–225 ms at 100k with every strategy.
   every kind of session. A `bypass_rls()` session plans the whole tree
   too: the bypass is checked when the statement runs.
 - **`function` removes the planning** (0.1–0.4 ms, 7–43 subplans), and
-  executes in 0.1–0.5 ms when the sets are tiny (patients, linked accounts,
-  guides). It **materializes each set once per statement**, so execution
-  grows with the set: 1–5 ms for a staff member's ~570 patients, and
-  0.2–1 s for the 100k patients of a staff member at every practice.
+  executes in 0.1–0.5 ms when the sets are tiny (the session's account,
+  linked accounts, guides). It **materializes each set once per statement**, so execution
+  grows with the set: 1–5 ms for a provider's ~570 accounts, and
+  0.2–1 s for the 100k accounts of a provider at every practice.
 - **`view` keeps the access set a correlated index probe**: planning 0.15–2.5
   ms (5–35x less than `baseline`), and execution 0.05–0.5 ms whatever the
-  set size, at or below `baseline`'s, with one exception: a patient's note
+  set size, at or below `baseline`'s, with one exception: an account's note
   by id runs in 1.1 ms against 0.5 ms, because the chain access set builds the
   session's chain members (a GIN search) where the correlated check reads
   one row.
-- **`mixed` is the best overall**: views for the large set (staff
-  patients), functions for the small ones. Planning 0.08–1.8 ms, and
+- **`mixed` is the best overall**: views for the large set (a provider's
+  accounts), functions for the small ones. Planning 0.08–1.8 ms, and
   execution at or below `baseline`'s except for that same query.
 - **`SECURITY DEFINER` hardly matters.** For the tiny sets it is within
   0.1 ms of `SECURITY INVOKER`; it skips the policies of the tables it reads
