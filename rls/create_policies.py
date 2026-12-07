@@ -96,6 +96,10 @@ def create_policies_no_commit(
     policies that are not declared (other than ``ExternalPolicy`` names) are
     dropped, row level security is disabled on tables that declare none,
     and the access set helpers that no policy uses any more are dropped.
+    Tables outside the metadata are left alone: a table whose model was
+    deleted keeps its policies (and the helpers they use) until it is
+    dropped, so drop it, or keep its class with ``__rls_policies__ = []``
+    for one call (see the README's assumptions).
     Transaction control is left to the caller, e.g. wrap the call in
     ``connection.begin()``.
     """
