@@ -274,6 +274,50 @@ class RenderTests(unittest.TestCase):
             sql_text,
         )
 
+    def test_literal_sql_counts_as_a_collision(self) -> None:
+        """Literal SQL can name any table or alias, e.g. one called notes
+        that would capture the policy's reference to its own row."""
+        hidden = sa.text("note_keys AS notes")
+        for name, query in (
+            (
+                "text",
+                lambda p: (
+                    sa.select(members.c.account_id)
+                    .select_from(members, hidden)
+                    .where(members.c.team_id == p)
+                ),
+            ),
+            (
+                "literal_column",
+                lambda p: sa.select(members.c.account_id).where(
+                    members.c.team_id == p,
+                    sa.literal_column("EXISTS (SELECT 1 FROM note_keys AS notes)"),
+                ),
+            ),
+        ):
+            with self.subTest(name):
+                used = access_set.AccessSet.from_sqla(
+                    "literal", query, [PROVIDER_ID], access_set.Strategy.inline
+                )
+                sql_text = str(used.contains(notes.c.account_id).compile())
+                self.assertIn(
+                    ") AS rls_access_set_literal \nWHERE "
+                    "rls_access_set_literal.set_key = notes.account_id",
+                    sql_text,
+                )
+        # Context values and numbers are literal too, but name no table.
+        plain = access_set.AccessSet.from_sqla(
+            "plain",
+            lambda p: (
+                sa.select(members.c.account_id)
+                .where(members.c.team_id == p)
+                .limit(sa.literal_column("1"))
+            ),
+            [PROVIDER_ID],
+            access_set.Strategy.inline,
+        )
+        self.assertIsNotNone(access_set._from_names(plain.query))
+
     def test_names_are_compared_as_postgres_truncates_them(self) -> None:
         """A derived table alias, or a table the query reads, whose name
         Postgres truncates to the policy table's name collides with it."""
