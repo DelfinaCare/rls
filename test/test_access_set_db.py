@@ -844,6 +844,10 @@ class PolicyShapeTests(unittest.TestCase):
             "aggregate": lambda a: sa.select(
                 sa.func.coalesce(sa.func.max(account), 1)
             ).where(account == a),
+            # Would divide by zero on every row while the value is unset.
+            "computed from the value": lambda a: sa.select(
+                sa.func.max(account / sa.func.coalesce(a, 0))
+            ).where(account == sa.func.coalesce(a, account)),
         }
         for strategy in (access_set.Strategy.function, access_set.Strategy.view):
             for label, query in queries.items():

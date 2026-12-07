@@ -508,6 +508,16 @@ class AccessSet:
                 privilege_check = sqlalchemy.select(
                     sql.and_(*privileges)
                 ).scalar_subquery()
+        if not (
+            isinstance(key, sqlalchemy.ColumnClause)
+            and isinstance(key.table, sqlalchemy.TableClause)
+            and _is_plain(select)
+        ):
+            # A key computed from the rows (an aggregate, a function of a
+            # context value) could fail on rows an unset value lets through
+            # (max(1 / coalesce(value, 0))): those are checked before it is
+            # computed too.  Plain joins (paths) keep the check on the key.
+            select = select.where(*conditions)
         keys = select.subquery(f"{_OBJECT_PREFIX}keys")
         guarded = sqlalchemy.select(keys.c[VIEW_KEY_COLUMN]).where(
             sql.case((sql.and_(*conditions), keys.c[VIEW_KEY_COLUMN])).is_distinct_from(
