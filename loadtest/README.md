@@ -1,9 +1,11 @@
 # Load tests
 
-Two load tests: [relationship policies](#relationship-policies) (what a
+Three load tests: [relationship policies](#relationship-policies) (what a
 policy of each kind costs, and how it compares with other ways of writing
-the same rule) and the [number of policies](#number-of-policies) (how the
-cost grows with the number of policies, chain depth and tables).
+the same rule), the [number of policies](#number-of-policies) (how the
+cost grows with the number of policies, chain depth and tables) and
+[path policies](#path-policies) (`Policy.from_path` written inline or with
+`strategy="auto"`).
 
 # Relationship policies
 

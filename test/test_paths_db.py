@@ -1,0 +1,446 @@
+"""Path policies against a database: ``Strategy.auto`` must let every session
+read, update and insert exactly the rows ``Strategy.inline`` (the subquery
+over every table of the path, each under its own policies) does."""
+
+import itertools
+import typing
+import unittest
+import warnings
+
+import sqlalchemy
+import testing.postgresql
+from alembic import autogenerate
+from alembic import migration
+from alembic import operations as alembic_operations
+from alembic.operations import ops as alembic_ops_module
+from sqlalchemy import exc
+from sqlalchemy import orm
+
+from rls import alembic_ops
+from rls import create_policies
+from rls import paths
+from rls import policy
+from rls import register
+from rls import session
+from test import path_models
+
+_APP = "path_app"
+_MIGRATOR = "path_migrator"
+_INSERT_ACCOUNTS = (*range(1, 8), None, 99)
+
+_postgresql: testing.postgresql.Postgresql
+_admin_url: sqlalchemy.URL
+_database_names = itertools.count()
+
+
+def setUpModule() -> None:
+    global _postgresql, _admin_url
+    _postgresql = testing.postgresql.Postgresql(
+        postgres_args="-h 127.0.0.1 -F -c logging_collector=off"
+    )
+    _admin_url = sqlalchemy.make_url(_postgresql.url()).set(
+        drivername="postgresql+psycopg"
+    )
+    engine = sqlalchemy.create_engine(_admin_url)
+    with engine.begin() as connection:
+        connection.execute(
+            sqlalchemy.text(
+                f"CREATE ROLE {_APP} LOGIN PASSWORD '{_APP}';"
+                f"CREATE ROLE {_MIGRATOR} NOSUPERUSER"
+            )
+        )
+    engine.dispose()
+
+
+def tearDownModule() -> None:
+    _postgresql.stop()
+
+
+def _new_database() -> tuple[sqlalchemy.Engine, sqlalchemy.Engine]:
+    """A new empty database: its superuser and application engines."""
+    name = f"paths_{next(_database_names)}"
+    engine = sqlalchemy.create_engine(_admin_url, isolation_level="AUTOCOMMIT")
+    with engine.connect() as connection:
+        connection.execute(sqlalchemy.text(f"CREATE DATABASE {name}"))
+    engine.dispose()
+    admin = sqlalchemy.create_engine(_admin_url.set(database=name))
+    app = sqlalchemy.create_engine(
+        _admin_url.set(database=name, username=_APP, password=_APP)
+    )
+    with admin.begin() as connection:
+        connection.execute(
+            sqlalchemy.text(f"GRANT USAGE, CREATE ON SCHEMA public TO {_MIGRATOR}")
+        )
+    return admin, app
+
+
+def _load(admin: sqlalchemy.Engine, Base: typing.Any) -> None:
+    with admin.begin() as connection:
+        for table in path_models.TABLES:
+            for row in path_models.ROWS[table]:
+                connection.execute(Base.metadata.tables[table].insert(), row)
+        connection.execute(
+            sqlalchemy.text(
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "
+                f"public TO {_APP}"
+            )
+        )
+
+
+def _setup(
+    options: path_models.Options, owner: str | None = None
+) -> tuple[typing.Any, sqlalchemy.Engine, sqlalchemy.Engine]:
+    """A database with the schema and policies of ``options``, created by
+    ``owner`` (the superuser if None), and the rows of ``ROWS``."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", paths.PathPolicyWarning)
+        Base = path_models.build(options)
+        policy.resolved_policies(Base.metadata)
+    admin, app = _new_database()
+    with admin.begin() as connection:
+        if owner is not None:
+            connection.execute(sqlalchemy.text(f"SET LOCAL ROLE {owner}"))
+        Base.metadata.create_all(connection)
+        create_policies.create_policies_no_commit(Base, connection)
+        # Idempotent.
+        create_policies.create_policies_no_commit(Base, connection)
+        if options.external_practice_policy:
+            connection.execute(sqlalchemy.text(path_models.external_policy_sql()))
+    _load(admin, Base)
+    return Base, admin, app
+
+
+def _keys(table: sqlalchemy.Table) -> list[sqlalchemy.Column]:
+    return list(table.primary_key.columns)
+
+
+def _outcome(error: exc.DBAPIError) -> str:
+    # A path that leaves a table out relies on the foreign key to it, so a
+    # row referencing a missing one fails the foreign key instead of the
+    # policy: rejected either way.
+    message = str(error.orig)
+    if "row-level security" in message or "foreign key" in message:
+        return "rejected"
+    raise error
+
+
+def _observe(Base: typing.Any, app: sqlalchemy.Engine) -> dict[str, typing.Any]:
+    """What each session can read, update and insert."""
+    observed: dict[str, typing.Any] = {}
+    for label, context, bypass in path_models.SESSIONS:
+        with session.RlsSession(context=context, bind=app) as sess:
+            if bypass:
+                with sess.bypass_rls() as bypassed:
+                    observed[label] = _observe_session(Base, bypassed)
+            else:
+                observed[label] = _observe_session(Base, sess)
+    return observed
+
+
+def _observe_session(Base: typing.Any, sess: session.RlsSession) -> dict[str, list]:
+    seen: dict[str, list] = {}
+    for name in path_models.TABLES:
+        table = Base.metadata.tables[name]
+        keys = _keys(table)
+        seen[f"{name} read"] = sorted(sess.execute(sqlalchemy.select(*keys)).all())
+        updated = sess.execute(
+            sqlalchemy.update(table).values({keys[0]: keys[0]}).returning(*keys)
+        ).all()
+        seen[f"{name} update"] = sorted(updated)
+        sess.rollback()
+    note = Base.metadata.tables["note"]
+    inserts = []
+    for i, account_id in enumerate(_INSERT_ACCOUNTS):
+        try:
+            with sess.begin_nested():
+                sess.execute(note.insert().values(id=100 + i, account_id=account_id))
+            inserts.append((account_id, "ok"))
+        except exc.DBAPIError as error:
+            inserts.append((account_id, _outcome(error)))
+    seen["note insert"] = inserts
+    sess.rollback()
+    return seen
+
+
+def _views(admin: sqlalchemy.Engine) -> list[str]:
+    with admin.connect() as connection:
+        return list(
+            connection.execute(
+                sqlalchemy.text(
+                    "SELECT viewname FROM pg_views WHERE viewname LIKE 'rls_path_%' "
+                    "ORDER BY viewname"
+                )
+            ).scalars()
+        )
+
+
+class _Equivalence(unittest.TestCase):
+    """Compares ``auto`` with ``inline`` for one set of options."""
+
+    options: typing.ClassVar[path_models.Options]
+    owner: typing.ClassVar[str | None] = None
+    expected_views: typing.ClassVar[int]
+    auto: dict[str, typing.Any]
+    inline: dict[str, typing.Any]
+    admin: sqlalchemy.Engine
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if cls is _Equivalence:
+            raise unittest.SkipTest("base class")
+        engines = []
+        observed = {}
+        for strategy in ("auto", "inline"):
+            options = path_models.Options(
+                **{**cls.options.__dict__, "strategy": strategy}
+            )
+            Base, admin, app = _setup(options, cls.owner)
+            engines += [admin, app]
+            observed[strategy] = _observe(Base, app)
+            if strategy == "auto":
+                cls.admin = admin
+        cls.auto, cls.inline = observed["auto"], observed["inline"]
+        for engine in engines:
+            cls.addClassCleanup(engine.dispose)
+
+    def test_auto_grants_what_inline_grants(self) -> None:
+        self.maxDiff = None
+        for label, _, _ in path_models.SESSIONS:
+            with self.subTest(session=label):
+                self.assertEqual(self.auto[label], self.inline[label])
+
+    def test_views_are_used(self) -> None:
+        self.assertEqual(len(_views(self.admin)), self.expected_views)
+
+
+class PlainEquivalenceTests(_Equivalence):
+    options = path_models.Options()
+    expected_views = 3
+
+    def test_expected_rows(self) -> None:
+        """Not just equal: what the policies mean."""
+        notes = self.auto["provider 1"]["note read"]
+        # Practices 1 and 2: accounts 1, 2, 3 and 5; and the guide of 5.
+        self.assertEqual(notes, [(1,), (2,), (3,), (4,), (6,)])
+        self.assertEqual(self.auto["provider 3"]["note read"], [(1,), (2,), (3,), (5,)])
+        self.assertEqual(self.auto["account 1"]["note read"], [(1,), (2,)])
+        self.assertEqual(self.auto["unset"]["note read"], [])
+        self.assertEqual(len(self.auto["bypass"]["note read"]), 9)
+        self.assertEqual(len(self.auto["admin"]["note read"]), 9)
+        inserts = dict(self.auto["account 1"]["note insert"])
+        self.assertEqual(inserts[1], "ok")
+        self.assertEqual(inserts[2], "rejected")
+        self.assertEqual(inserts[99], "rejected")
+
+
+class RestrictedAccountEquivalenceTests(_Equivalence):
+    """A restrictive policy on account keeps it in the paths that read it."""
+
+    options = path_models.Options(restrict_accounts=True)
+    # Account's and user_practice's own paths still use views.
+    expected_views = 2
+
+    def test_archived_accounts_stay_hidden(self) -> None:
+        # Account 5 is archived: provider 1 no longer sees note 6.
+        self.assertEqual(self.auto["provider 1"]["note read"], [(1,), (2,), (3,), (4,)])
+
+
+class ExternalPolicyEquivalenceTests(_Equivalence):
+    """An external restrictive policy hides practice 2, so practice is read
+    under its policies."""
+
+    options = path_models.Options(external_practice_policy=True)
+    expected_views = 2
+
+    def test_hidden_practice_stays_hidden(self) -> None:
+        # Account 3 is at practice 2.
+        self.assertEqual(self.auto["provider 1"]["note read"], [(1,), (2,), (3,), (6,)])
+
+
+class OwnerSubjectToRlsEquivalenceTests(_Equivalence):
+    """The views are owned by a role subject to the policies of the tables
+    they read (RLS is forced): they apply those policies, and still grant
+    the same rows."""
+
+    options = path_models.Options()
+    owner = _MIGRATOR
+    expected_views = 3
+
+
+class OwnerBypassingRlsEquivalenceTests(_Equivalence):
+    """The views are owned by the tables' owner, who bypasses their
+    policies (RLS is not forced), as when migrations run as the owner."""
+
+    options = path_models.Options(mode=policy.RlsMode.enable)
+    owner = _MIGRATOR
+    expected_views = 3
+
+
+class PatientSideTests(unittest.TestCase):
+    """Patients see their practices' providers: the policies read each
+    other's tables in a cycle, which only views whose owner bypasses RLS
+    make possible."""
+
+    def test_inline_policies_in_a_cycle_raise(self) -> None:
+        Base = path_models.build(
+            path_models.Options(patient_side=True, strategy="inline")
+        )
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            policy.resolved_policies(Base.metadata)
+
+    def test_views_break_the_cycle(self) -> None:
+        options = path_models.Options(patient_side=True, mode=policy.RlsMode.enable)
+        Base, admin, app = _setup(options, _MIGRATOR)
+        self.addCleanup(admin.dispose)
+        self.addCleanup(app.dispose)
+        observed = _observe(Base, app)
+        # Account 3 is at practice 2, where providers 1 and 2 work.
+        self.assertEqual(observed["account 3"]["provider read"], [(1,), (2,)])
+        self.assertEqual(observed["account 3"]["practice read"], [(2,)])
+        self.assertEqual(
+            observed["account 3"]["provider_practice read"], [(1, 2), (2, 2)]
+        )
+        self.assertEqual(observed["account 6"]["provider read"], [])
+        # Providers see what they see without the patient side.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", paths.PathPolicyWarning)
+            reference_base, _, reference_app = _setup(
+                path_models.Options(strategy="inline")
+            )
+        self.addCleanup(reference_app.dispose)
+        reference = _observe(reference_base, reference_app)
+        for label, _, _ in path_models.SESSIONS:
+            if label.startswith("provider") and "account" not in label:
+                for table in ("note", "account", "user_practice"):
+                    self.assertEqual(
+                        observed[label][f"{table} read"],
+                        reference[label][f"{table} read"],
+                    )
+
+    def test_views_subject_to_rls_raise(self) -> None:
+        """If the views' owner is subject to RLS, Postgres finds the cycle
+        when the tables are queried: an error, not a leak."""
+        Base, admin, app = _setup(path_models.Options(patient_side=True), _MIGRATOR)
+        self.addCleanup(admin.dispose)
+        self.addCleanup(app.dispose)
+        context = path_models.Context(account_id=3)
+        with (
+            session.RlsSession(context=context, bind=app) as sess,
+            self.assertRaisesRegex(exc.DBAPIError, "infinite recursion"),
+        ):
+            sess.execute(sqlalchemy.select(Base.metadata.tables["provider"])).all()
+
+
+class AlembicTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.admin, self.app = _new_database()
+        self.addCleanup(self.admin.dispose)
+        self.addCleanup(self.app.dispose)
+
+    def _ops(self, Base: typing.Any) -> list:
+        with self.admin.connect() as connection:
+            context = migration.MigrationContext.configure(
+                connection, opts={"target_metadata": Base.metadata}
+            )
+            script = autogenerate.produce_migrations(context, Base.metadata)
+        assert script.upgrade_ops is not None
+        return list(script.upgrade_ops.ops)
+
+    def _flat(self, ops: list) -> list:
+        return [
+            sub
+            for op in ops
+            for sub in (
+                op.ops if isinstance(op, alembic_ops_module.ModifyTableOps) else [op]
+            )
+        ]
+
+    def _run(self, ops: list) -> None:
+        with self.admin.begin() as connection:
+            operations = alembic_operations.Operations(
+                migration.MigrationContext.configure(connection)
+            )
+            for op in ops:
+                operations.invoke(op)
+
+    def _build(self, **options: typing.Any) -> typing.Any:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", paths.PathPolicyWarning)
+            Base = path_models.build(path_models.Options(**options))
+            policy.resolved_policies(Base.metadata)
+        return Base
+
+    def test_upgrade_change_and_downgrade(self) -> None:
+        Base = self._build()
+        ops = self._flat(self._ops(Base))
+        kinds = [type(op) for op in ops]
+        view_creates = [
+            i for i, kind in enumerate(kinds) if kind is alembic_ops.CreatePathViewOp
+        ]
+        self.assertEqual(len(view_creates), 3)
+        last_table = max(
+            i
+            for i, kind in enumerate(kinds)
+            if kind is alembic_ops_module.CreateTableOp
+        )
+        first_policy = kinds.index(alembic_ops.CreatePolicyOp)
+        self.assertTrue(all(last_table < i < first_policy for i in view_creates))
+        self._run(ops)
+        self.assertEqual(len(_views(self.admin)), 3)
+        self.assertEqual(self._ops(Base), [])
+
+        # A restrictive policy on account: note's paths no longer use the
+        # view of accounts by guide, which is dropped after the policies.
+        restricted = self._build(restrict_accounts=True)
+        change = self._flat(self._ops(restricted))
+        drops = [op for op in change if isinstance(op, alembic_ops.DropPathViewOp)]
+        self.assertEqual(len(drops), 1)
+        self.assertTrue(drops[0].name.startswith("rls_path_account_"))
+        last_policy_drop = max(
+            i for i, op in enumerate(change) if isinstance(op, alembic_ops.DropPolicyOp)
+        )
+        self.assertGreater(change.index(drops[0]), last_policy_drop)
+        self._run(change)
+        self.assertEqual(len(_views(self.admin)), 2)
+        self.assertEqual(self._ops(restricted), [])
+
+        # The downgrade recreates the view from its stored definition.
+        self._run([op.reverse() for op in reversed(change)])
+        self.assertEqual(len(_views(self.admin)), 3)
+        self.assertEqual(self._ops(Base), [])
+
+    def test_views_are_dropped_before_tables(self) -> None:
+        Base = self._build()
+        self._run(self._flat(self._ops(Base)))
+        empty: typing.Any = type("Empty", (orm.DeclarativeBase,), {})
+        register.base_wrapper(empty)
+        ops = self._flat(self._ops(empty))
+        kinds = [type(op) for op in ops]
+        first_table_drop = kinds.index(alembic_ops_module.DropTableOp)
+        view_drops = [
+            i for i, kind in enumerate(kinds) if kind is alembic_ops.DropPathViewOp
+        ]
+        self.assertEqual(len(view_drops), 3)
+        self.assertTrue(all(i < first_table_drop for i in view_drops))
+
+    def test_rendered_operations(self) -> None:
+        Base = self._build()
+        ops = self._ops(Base)
+        with self.admin.connect() as connection:
+            context = migration.MigrationContext.configure(
+                connection, opts={"target_metadata": Base.metadata}
+            )
+            code = autogenerate.render_python_code(
+                alembic_ops_module.UpgradeOps(ops=ops),
+                migration_context=context,
+            )
+        self.assertIn("typing.cast(alembic_ops.RLSOp, op).create_rls_path_view(", code)
+        view = next(op for op in ops if isinstance(op, alembic_ops.CreatePathViewOp))
+        self.assertIn(repr(view.definition), code)
+        self.assertEqual(
+            view.reverse().to_diff_tuple(), ("drop_rls_path_view", None, view.name)
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

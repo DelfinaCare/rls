@@ -2,6 +2,7 @@ import sqlalchemy
 from sqlalchemy import engine
 from sqlalchemy import orm
 
+from rls import paths
 from rls import policy as policy_module
 
 
@@ -25,7 +26,8 @@ def create_policies_no_commit(
     ``Base`` must have been registered with ``rls.register.base_wrapper``.
     This is idempotent: each policy is dropped (if it exists) before it is
     created, so it can be called again to re-apply the policies.  Policies
-    that are no longer declared are not dropped.  Transaction control is
+    that are no longer declared, and views of path policies that are no
+    longer used, are not dropped.  Transaction control is
     left to the caller, e.g. wrap the call in ``connection.begin()``.
     """
     if "rls_policies" not in Base.metadata.info:
@@ -37,6 +39,15 @@ def create_policies_no_commit(
     # Policies may call these helper functions, so they are created first.
     for function in policy_module.row_visible_functions(Base.metadata):
         connection.execute(sqlalchemy.text(function.create_sql.replace(":", "\\:")))
+    # Views are named after their definition, so an existing one is current.
+    for view in paths.path_views(Base.metadata):
+        exists = connection.execute(
+            sqlalchemy.text("SELECT to_regclass(:name) IS NOT NULL"),
+            {"name": view.qualified_name},
+        ).scalar_one()
+        if not exists:
+            for statement in view.create_sql:
+                connection.execute(sqlalchemy.text(statement.replace(":", "\\:")))
     for table, rls_settings in all_policies.items():
         if not rls_settings:
             continue

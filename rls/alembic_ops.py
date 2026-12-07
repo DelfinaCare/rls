@@ -8,6 +8,7 @@ from alembic.autogenerate import api as autogenerate_api
 from alembic.operations import ops as migrate_ops
 from alembic.util import DispatchPriority
 
+from . import paths
 from . import policy
 
 SUPPRESS_ALEMBIC_GENERATION_ENV_VAR = "RLS_SUPPRESS_ALEMBIC_GENERATION"
@@ -194,6 +195,90 @@ def drop_rls_row_visible_function(
     operations.execute(_escape_colons(operation.to_function().drop_sql))
 
 
+class _PathViewOp(alembic_operations.MigrateOperation):
+    """Base class of the operations on the views read by path policies (see
+    ``rls.paths.PathView``).  ``definition`` is the view's query, so that
+    each operation can be reversed without the models."""
+
+    def __init__(
+        self, name: str, definition: str, schemaname: str | None = None
+    ) -> None:
+        self.name = name
+        self.definition = definition
+        self.schemaname = schemaname
+
+    def _kwargs(self) -> dict[str, typing.Any]:
+        return {
+            "name": self.name,
+            "definition": self.definition,
+            "schemaname": self.schemaname,
+        }
+
+    def to_view(self) -> paths.PathView:
+        return paths.PathView(self.name, self.schemaname, self.definition)
+
+    @classmethod
+    def from_view(cls, view: paths.PathView) -> typing.Self:
+        return cls(view.name, view.definition, schemaname=view.schemaname)
+
+
+@alembic_operations.Operations.register_operation("create_rls_path_view")
+class CreatePathViewOp(_PathViewOp):
+    """Create the view of a path policy, and grant ``SELECT`` on it."""
+
+    @classmethod
+    def create_rls_path_view(
+        cls,
+        operations: alembic_operations.Operations,
+        name: str,
+        definition: str,
+        **kw: typing.Any,
+    ) -> None:
+        operations.invoke(CreatePathViewOp(name, definition, **kw))
+
+    def reverse(self) -> DropPathViewOp:
+        return DropPathViewOp(**self._kwargs())
+
+    def to_diff_tuple(self) -> tuple:
+        return ("create_rls_path_view", self.schemaname, self.name)
+
+
+@alembic_operations.Operations.register_operation("drop_rls_path_view")
+class DropPathViewOp(_PathViewOp):
+    """Drop the view of a path policy."""
+
+    @classmethod
+    def drop_rls_path_view(
+        cls,
+        operations: alembic_operations.Operations,
+        name: str,
+        definition: str,
+        **kw: typing.Any,
+    ) -> None:
+        operations.invoke(DropPathViewOp(name, definition, **kw))
+
+    def reverse(self) -> CreatePathViewOp:
+        return CreatePathViewOp(**self._kwargs())
+
+    def to_diff_tuple(self) -> tuple:
+        return ("drop_rls_path_view", self.schemaname, self.name)
+
+
+@alembic_operations.Operations.implementation_for(CreatePathViewOp)
+def create_rls_path_view(
+    operations: alembic_operations.Operations, operation: CreatePathViewOp
+) -> None:
+    for statement in operation.to_view().create_sql:
+        operations.execute(_escape_colons(statement))
+
+
+@alembic_operations.Operations.implementation_for(DropPathViewOp)
+def drop_rls_path_view(
+    operations: alembic_operations.Operations, operation: DropPathViewOp
+) -> None:
+    operations.execute(_escape_colons(operation.to_view().drop_sql))
+
+
 def _qualified_name(tablename: str, schemaname: str | None) -> str:
     return f"{schemaname}.{tablename}" if schemaname is not None else tablename
 
@@ -265,6 +350,14 @@ class RLSOp(typing.Protocol):
         column_name: str,
         key_type: str,
         schemaname: str | None = None,
+    ) -> None: ...
+
+    def create_rls_path_view(
+        self, name: str, definition: str, schemaname: str | None = None
+    ) -> None: ...
+
+    def drop_rls_path_view(
+        self, name: str, definition: str, schemaname: str | None = None
     ) -> None: ...
 
     def create_policy(
@@ -352,6 +445,29 @@ def render_drop_rls_row_visible_function(
 ) -> str:
     _add_rls_imports(autogen_context)
     return _render_function_op("drop_rls_row_visible_function", op)
+
+
+def _render_path_view_op(name: str, op: _PathViewOp) -> str:
+    return (
+        f"typing.cast(alembic_ops.RLSOp, op).{name}({op.name!r}, {op.definition!r}"
+        f"{_render_schemaname(op.schemaname)})"
+    )
+
+
+@autogenerate.renderers.dispatch_for(CreatePathViewOp)
+def render_create_rls_path_view(
+    autogen_context: autogenerate_api.AutogenContext, op: CreatePathViewOp
+) -> str:
+    _add_rls_imports(autogen_context)
+    return _render_path_view_op("create_rls_path_view", op)
+
+
+@autogenerate.renderers.dispatch_for(DropPathViewOp)
+def render_drop_rls_path_view(
+    autogen_context: autogenerate_api.AutogenContext, op: DropPathViewOp
+) -> str:
+    _add_rls_imports(autogen_context)
+    return _render_path_view_op("drop_rls_path_view", op)
 
 
 def _schema_expr(schemaname: str | None) -> typing.Any:
@@ -721,6 +837,92 @@ def _manages_function(
     )
 
 
+def _path_view_ops(
+    autogen_context: autogenerate_api.AutogenContext,
+    upgrade_ops: migrate_ops.UpgradeOps,
+) -> tuple[list[CreatePathViewOp], list[DropPathViewOp]]:
+    """Return the operations that create the views the path policies in the
+    metadata read, and that drop the ones they no longer read.
+
+    Views are named after their definition, so an existing view with the
+    name of a wanted one is current.  A view with the prefix, in a schema of
+    the metadata's tables or the connection's ``current_schema()``, that is
+    no longer wanted is dropped if every policy that uses it is dropped by
+    this migration (so a view used by another base's policies, or by a table
+    the migration's filters leave out, stays).
+    """
+    metadatas = [m for m in _metadatas(autogen_context) if "rls_policies" in m.info]
+    connection = autogen_context.connection
+    assert connection is not None, "RLS autogenerate requires a database connection"
+    current_schema: str = connection.execute(
+        sa.text("SELECT current_schema()")
+    ).scalar_one()
+    wanted = {
+        (view.schemaname or current_schema, view.name): view
+        for metadata in metadatas
+        for view in paths.path_views(metadata)
+    }
+    schemas = sorted(
+        {current_schema}
+        | {
+            table.schema
+            for metadata in _metadatas(autogen_context)
+            for table in metadata.tables.values()
+            if table.schema is not None
+        }
+    )
+    existing = {
+        (row.nspname, row.relname): row
+        for row in connection.execute(
+            sa.text(
+                "SELECT c.oid, n.nspname, c.relname, "
+                "pg_get_viewdef(c.oid) AS definition FROM pg_class c "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE c.relkind = 'v' AND n.nspname = ANY(:schemas) "
+                "AND starts_with(c.relname, :prefix)"
+            ),
+            {"schemas": schemas, "prefix": paths.VIEW_PREFIX},
+        )
+    }
+    creates = [
+        CreatePathViewOp.from_view(view)
+        for key, view in sorted(wanted.items())
+        if key not in existing
+    ]
+    dropped_policies = {
+        (op.schema or current_schema, op.table_name, sub_op.policy_name)
+        for op in upgrade_ops.ops
+        if isinstance(op, migrate_ops.ModifyTableOps)
+        for sub_op in op.ops
+        if isinstance(sub_op, DropPolicyOp)
+    }
+    drops = []
+    for (schemaname, name), row in sorted(existing.items()):
+        if (schemaname, name) in wanted:
+            continue
+        users = connection.execute(
+            sa.text(
+                "SELECT n.nspname, c.relname, pol.polname FROM pg_depend d "
+                "JOIN pg_policy pol ON pol.oid = d.objid "
+                "JOIN pg_class c ON c.oid = pol.polrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE d.classid = 'pg_policy'::regclass "
+                "AND d.refclassid = 'pg_class'::regclass AND d.refobjid = :oid"
+            ),
+            {"oid": row.oid},
+        ).all()
+        if not all(tuple(user) in dropped_policies for user in users):
+            continue
+        drops.append(
+            DropPathViewOp(
+                name,
+                row.definition.strip().rstrip(";"),
+                schemaname=None if schemaname == current_schema else schemaname,
+            )
+        )
+    return creates, drops
+
+
 @_register_late_schema_comparator
 def reorder_policy_operations(
     autogen_context: autogenerate_api.AutogenContext,
@@ -753,9 +955,14 @@ def reorder_policy_operations(
     creates_and_drops = _row_visible_function_ops(autogen_context)
     function_creates: list[migrate_ops.MigrateOperation] = [*creates_and_drops[0]]
     function_drops: list[migrate_ops.MigrateOperation] = [*creates_and_drops[1]]
+    # Views of path policies likewise, but they are dropped right after the
+    # policies, since they read tables the migration may drop.
+    view_ops = _path_view_ops(autogen_context, upgrade_ops)
+    view_creates: list[migrate_ops.MigrateOperation] = [*view_ops[0]]
+    view_drops: list[migrate_ops.MigrateOperation] = [*view_ops[1]]
     if not changes_schema:
-        top_level[:0] = function_creates
-        top_level.extend(function_drops)
+        top_level[:0] = function_creates + view_creates
+        top_level.extend(view_drops + function_drops)
         return
     drops: list[migrate_ops.MigrateOperation] = []
     creates: list[migrate_ops.MigrateOperation] = []
@@ -773,12 +980,14 @@ def reorder_policy_operations(
                 )
     top_level[:] = (
         drops
+        + view_drops
         + [
             op
             for op in top_level
             if not (isinstance(op, migrate_ops.ModifyTableOps) and not op.ops)
         ]
         + function_creates
+        + view_creates
         + creates
         + function_drops
     )
