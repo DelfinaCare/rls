@@ -510,6 +510,9 @@ class PathPolicy(policy.RelationshipPolicy):
             [arg],
             strategy,
             owner=owner if strategy is access_set.Strategy.view else None,
+            # The query is written here: joins, comparisons, context values
+            # and privilege checks, all parallel safe.
+            parallel_safe=strategy is access_set.Strategy.function,
             # Only the roles the policy applies to need the helper (a view
             # is only proven exact for them).
             grant_to=self.roles if self.roles is not None else ("PUBLIC",),

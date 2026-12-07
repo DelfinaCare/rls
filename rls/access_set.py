@@ -366,6 +366,7 @@ class AccessSet:
     owner: str | None = None
     grant_to: tuple[str, ...] = ("PUBLIC",)
     schema: str | None = None
+    parallel_safe: bool = False
     # The query (its key labeled VIEW_KEY_COLUMN), to build the EXISTS of the
     # inline strategy.
     # Excluded from comparisons: ``==`` on SQL expressions builds SQL.
@@ -388,6 +389,7 @@ class AccessSet:
         owner: str | None = None,
         grant_to: abc.Sequence[str] = ("PUBLIC",),
         schema: str | None = None,
+        parallel_safe: bool = False,
     ) -> AccessSet:
         """Declare an access set.
 
@@ -413,6 +415,12 @@ class AccessSet:
         is the schema of the helper; by default it is created in, and its
         tables resolved from, the connection's ``search_path``, like the
         policies.
+
+        ``parallel_safe`` (function strategy only) declares the function
+        ``PARALLEL SAFE``, so that parallel workers may call it; only set it
+        if every function the query calls is parallel safe (Postgres does
+        not check).  By default it is ``PARALLEL RESTRICTED``: queries using
+        it can still be parallel, but it runs in the leader.
         """
         strategy = Strategy(strategy)
         if not _NAME_PATTERN.fullmatch(name):
@@ -434,6 +442,8 @@ class AccessSet:
             )
         if security_definer and strategy is not Strategy.function:
             raise ValueError("security_definer is only supported by Strategy.function")
+        if parallel_safe and strategy is not Strategy.function:
+            raise ValueError("parallel_safe is only supported by Strategy.function")
         if owner is not None and strategy is Strategy.inline:
             raise ValueError("owner is not supported by Strategy.inline")
         values = [
@@ -519,6 +529,7 @@ class AccessSet:
             owner=owner,
             grant_to=tuple(grant_to),
             schema=schema,
+            parallel_safe=parallel_safe,
             query=select,
             condition_args=tuple(condition_args),
         )
@@ -537,6 +548,7 @@ class AccessSet:
                 self.owner,
                 sorted(self.grant_to),
                 self.schema,
+                self.parallel_safe,
             ]
         )
         digest = hashlib.sha256(definition.encode()).hexdigest()[:_HASH_LENGTH]
@@ -564,11 +576,15 @@ class AccessSet:
             # in views and policies, and not on the caller's search_path.
             # The search_path is pinned all the same.
             security = " SECURITY DEFINER" if self.security_definer else ""
+            # Postgres trusts the label: a query calling a function that is
+            # not parallel safe must not run in a worker.
+            parallel = "SAFE" if self.parallel_safe else "RESTRICTED"
             create = [
                 (
                     f"CREATE FUNCTION {skeleton.qualified_name}() "
                     f"RETURNS SETOF {self.key_type} LANGUAGE sql STABLE "
-                    f"PARALLEL SAFE{security} SET search_path = pg_catalog, pg_temp\n"
+                    f"PARALLEL {parallel}{security} "
+                    "SET search_path = pg_catalog, pg_temp\n"
                     f"BEGIN ATOMIC\n{self.query_sql};\nEND"
                 ),
                 f"REVOKE ALL ON {target} FROM PUBLIC",
@@ -737,6 +753,13 @@ class _RegClass(sqlalchemy.types.UserDefinedType):
 
 _REGCLASS = _RegClass()
 
+_PG_CLASS = sqlalchemy.table(
+    "pg_class",
+    sqlalchemy.column("oid"),
+    sqlalchemy.column("relnamespace"),
+    schema="pg_catalog",
+)
+
 # A number as Postgres reads one (str.isdigit also accepts "²", which
 # Postgres reads as an identifier).
 _NUMBER = re.compile(r"[0-9]+")
@@ -753,7 +776,8 @@ def _view_privileges(
     name: str, query: selectable.Select
 ) -> list[elements.ColumnElement]:
     """Checks that the current role may select from every table a view's
-    query reads (table-wide: a column grant is not enough).
+    query reads (table-wide: a column grant is not enough), and use its
+    schema.
 
     The view reads them with its owner's privileges, so these checks stand
     in for the ones Postgres would make on the inline subquery.  To keep
@@ -807,16 +831,28 @@ def _view_privileges(
             selectable.Join | selectable.SelectBase | sql.functions.FunctionElement,
         ):
             raise refuse(f"a {type(element).__name__} in FROM")
-    return [
-        sql.func.pg_catalog.has_table_privilege(
-            sql.cast(
-                sql.literal(policy.quote_table(table, schema), sqlalchemy.Text()),
-                _REGCLASS,
-            ),
-            sql.literal("SELECT", sqlalchemy.Text()),
+    checks: list[elements.ColumnElement] = []
+    for schema, table in sorted(tables, key=lambda t: (t[0] or "", t[1])):
+        relation = sql.cast(
+            sql.literal(policy.quote_table(table, schema), sqlalchemy.Text()),
+            _REGCLASS,
         )
-        for schema, table in sorted(tables, key=lambda t: (t[0] or "", t[1]))
-    ]
+        checks.append(
+            sql.func.pg_catalog.has_table_privilege(
+                relation, sql.literal("SELECT", sqlalchemy.Text())
+            )
+        )
+        # The inline subquery also needs USAGE on the table's schema, which
+        # has_table_privilege does not check (and the view's owner has).
+        checks.append(
+            sql.func.pg_catalog.has_schema_privilege(
+                sqlalchemy.select(_PG_CLASS.c.relnamespace)
+                .where(_PG_CLASS.c.oid == relation)
+                .scalar_subquery(),
+                sql.literal("USAGE", sqlalchemy.Text()),
+            )
+        )
+    return checks
 
 
 def _is_plain(query: selectable.Select) -> bool:
