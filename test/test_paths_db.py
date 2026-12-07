@@ -331,16 +331,49 @@ class PatientSideTests(unittest.TestCase):
             sess.execute(sqlalchemy.select(Base.metadata.tables["provider"])).all()
 
 
+class CreatePoliciesTests(unittest.TestCase):
+    def test_a_view_of_another_schema_on_the_search_path_is_not_used(self) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", paths.PathPolicyWarning)
+            Base = path_models.build(path_models.Options())
+            policy.resolved_policies(Base.metadata)
+        admin, app = _new_database()
+        self.addCleanup(admin.dispose)
+        self.addCleanup(app.dispose)
+        names = [view.name for view in paths.path_views(Base.metadata)]
+        with admin.begin() as connection:
+            connection.execute(sqlalchemy.text("CREATE SCHEMA shadow"))
+            for name in names:
+                connection.execute(
+                    sqlalchemy.text(
+                        f"CREATE VIEW shadow.{name} AS SELECT 1 AS path_key"
+                    )
+                )
+            connection.execute(
+                sqlalchemy.text("SET LOCAL search_path = public, shadow")
+            )
+            Base.metadata.create_all(connection)
+            create_policies.create_policies_no_commit(Base, connection)
+        with admin.connect() as connection:
+            created = connection.execute(
+                sqlalchemy.text(
+                    "SELECT viewname FROM pg_views WHERE schemaname = 'public' "
+                    "AND viewname LIKE 'rls_path_%' ORDER BY viewname"
+                )
+            ).scalars()
+            self.assertEqual(list(created), sorted(names))
+
+
 class AlembicTests(unittest.TestCase):
     def setUp(self) -> None:
         self.admin, self.app = _new_database()
         self.addCleanup(self.admin.dispose)
         self.addCleanup(self.app.dispose)
 
-    def _ops(self, Base: typing.Any) -> list:
+    def _ops(self, Base: typing.Any, **opts: typing.Any) -> list:
         with self.admin.connect() as connection:
             context = migration.MigrationContext.configure(
-                connection, opts={"target_metadata": Base.metadata}
+                connection, opts={"target_metadata": Base.metadata, **opts}
             )
             script = autogenerate.produce_migrations(context, Base.metadata)
         assert script.upgrade_ops is not None
@@ -422,6 +455,66 @@ class AlembicTests(unittest.TestCase):
         ]
         self.assertEqual(len(view_drops), 3)
         self.assertTrue(all(i < first_table_drop for i in view_drops))
+
+    def test_views_in_a_schema_left_empty_are_dropped(self) -> None:
+        owner_arg = policy.ConditionArg(
+            comparator_name="owner_id", type=sqlalchemy.Integer
+        )
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+        schema = {"schema": "clinic"}
+
+        class User(Base):
+            __tablename__ = "users"
+            __table_args__ = schema
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                policy.Policy.from_primary_key(owner_arg)
+            ]
+
+        class Author(Base):
+            __tablename__ = "authors"
+            __table_args__ = schema
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            owner_id = sqlalchemy.Column(
+                sqlalchemy.Integer, sqlalchemy.ForeignKey("clinic.users.id")
+            )
+            owner = orm.relationship(User)
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                policy.Policy.from_path("owner", condition_arg=owner_arg)
+            ]
+
+        class Book(Base):
+            __tablename__ = "books"
+            __table_args__ = schema
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            author_id = sqlalchemy.Column(
+                sqlalchemy.Integer, sqlalchemy.ForeignKey("clinic.authors.id")
+            )
+            author = orm.relationship(Author)
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                policy.Policy.from_path("author", "owner", condition_arg=owner_arg)
+            ]
+
+        Base.models = (User, Author, Book)  # type: ignore[attr-defined]
+        with self.admin.begin() as connection:
+            connection.execute(sqlalchemy.text("CREATE SCHEMA clinic"))
+        self._run(self._flat(self._ops(Base, include_schemas=True)))
+        self.assertEqual(len(_views(self.admin)), 1)
+
+        # Every table of the schema is removed from the models.
+        empty: typing.Any = type("Empty", (orm.DeclarativeBase,), {})
+        register.base_wrapper(empty)
+        ops = self._flat(self._ops(empty, include_schemas=True))
+        kinds = [type(op) for op in ops]
+        self.assertEqual(kinds.count(alembic_ops.DropPathViewOp), 1)
+        self.assertLess(
+            kinds.index(alembic_ops.DropPathViewOp),
+            kinds.index(alembic_ops_module.DropTableOp),
+        )
 
     def test_rendered_operations(self) -> None:
         Base = self._build()

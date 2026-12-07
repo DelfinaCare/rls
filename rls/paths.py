@@ -49,6 +49,7 @@ import sqlalchemy
 from sqlalchemy import orm
 from sqlalchemy import sql
 from sqlalchemy.sql import elements
+from sqlalchemy.sql import sqltypes
 
 from rls import policy
 
@@ -466,8 +467,11 @@ class PathPolicy(policy.DeferredPolicy):
         )
 
     def _view(self, chain: _Chain) -> PathView:
+        # The key is projected as stored: a type's column_expression (e.g. a
+        # TypeDecorator that lowercases it) would change which rows match.
+        key = sqlalchemy.type_coerce(chain.steps[0].in_col, sqltypes.NullType())
         query = (
-            sqlalchemy.select(chain.steps[0].in_col.label("path_key"))
+            sqlalchemy.select(key.label("path_key"))
             .select_from(self._join(chain))
             .where(chain.steps[-1].out_col == self._value())
         )

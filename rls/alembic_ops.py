@@ -862,6 +862,8 @@ def _path_view_ops(
         for metadata in metadatas
         for view in paths.path_views(metadata)
     }
+    # The schemas of tables the migration drops too: their policies may be
+    # the last ones using a view there, which would block the drop.
     schemas = sorted(
         {current_schema}
         | {
@@ -869,6 +871,12 @@ def _path_view_ops(
             for metadata in _metadatas(autogen_context)
             for table in metadata.tables.values()
             if table.schema is not None
+        }
+        | {
+            op.schema
+            for op in upgrade_ops.ops
+            if isinstance(op, migrate_ops.ModifyTableOps | migrate_ops.DropTableOp)
+            and op.schema is not None
         }
     )
     existing = {

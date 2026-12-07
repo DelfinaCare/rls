@@ -132,6 +132,50 @@ class TestStrategy(unittest.TestCase):
             ],
         )
 
+    def test_view_projects_the_stored_key(self) -> None:
+        class Absolute(sqlalchemy.types.TypeDecorator):
+            impl = sqlalchemy.Integer
+            cache_ok = True
+
+            def column_expression(self, colexpr: typing.Any) -> typing.Any:
+                return sqlalchemy.func.abs(colexpr)
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class User(Base):
+            __tablename__ = "users"
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                policy.Policy.from_primary_key(_OWNER)
+            ]
+
+        class Author(Base):
+            __tablename__ = "authors"
+            id = sqlalchemy.Column(Absolute, primary_key=True)
+            owner_id = sqlalchemy.Column(
+                sqlalchemy.Integer, sqlalchemy.ForeignKey("users.id")
+            )
+            owner = orm.relationship(User)
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                policy.Policy.from_path("owner", condition_arg=_OWNER)
+            ]
+
+        class Book(Base):
+            __tablename__ = "books"
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            author_id = sqlalchemy.Column(Absolute, sqlalchemy.ForeignKey("authors.id"))
+            author = orm.relationship(Author)
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = [_BOOK_PATH]
+
+        Base.models = (User, Author, Book)  # type: ignore[attr-defined]
+        _resolve(Base)
+        [view] = paths.path_views(Base.metadata)
+        # Not abs(authors.id), which would match the keys of other authors.
+        self.assertEqual(" ".join(view.definition.split()), _VIEW_SQL)
+
     def test_inline_reads_every_table(self) -> None:
         Base = _library(
             [

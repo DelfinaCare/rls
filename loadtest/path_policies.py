@@ -3,7 +3,8 @@
 
 Accounts (patients) belong to one practice each, providers work at one
 practice each, one provider works at every practice, and every account has
-five notes and a guide.  Both variants declare the same policies; ``inline``
+five notes and a guide, who works at another practice (so the guide's access
+does not follow from the practice's).  Both variants declare the same policies; ``inline``
 writes every path as the subquery over all of its tables, each read under
 its own policies, while ``auto`` leaves out proven tables and reads the rest
 through views (see ``rls.paths``).  The tables are created by a superuser
@@ -48,15 +49,25 @@ QUERIES = {
 }
 
 
+def _first_note(account: int) -> int:
+    return (account - 1) * 5 + 1
+
+
 def sessions(accounts: int) -> dict[str, dict[str, typing.Any]]:
-    """Context values and the note and account each session reads."""
+    """Context values and the note and account each session reads, which it
+    can access (account ``i`` is at practice ``1 + i % practices``, where
+    provider ``1 + i % practices`` works, and its guide is provider
+    ``1 + (i + 1) % practices``)."""
     practices = max(accounts // 100, 1)
+    if practices < 3:
+        raise ValueError("--accounts must be at least 300")
     big_provider = practices + 1
     return {
+        # Practice 1: account `practices`, whose guide is provider 2.
         "provider at one practice": {
             "settings": {"provider_id": 1},
-            "note": 1,
-            "account": 1,
+            "note": _first_note(practices),
+            "account": practices,
         },
         "provider at every practice": {
             "settings": {"provider_id": big_provider},
@@ -64,7 +75,9 @@ def sessions(accounts: int) -> dict[str, dict[str, typing.Any]]:
             "account": 1,
         },
         "patient": {"settings": {"account_id": 2}, "note": 6, "account": 2},
-        "guide": {"settings": {"provider_id": 3}, "note": 11, "account": 3},
+        # Account 1 is at practice 2 and its guide is provider 3, who works
+        # at practice 3.
+        "guide": {"settings": {"provider_id": 3}, "note": 1, "account": 1},
         "bypass": {"settings": {"bypass_rls": "true"}, "note": 1, "account": 1},
     }
 
@@ -100,7 +113,8 @@ def setup(admin_url: sqlalchemy.URL, variant: str, accounts: int) -> sqlalchemy.
                 INSERT INTO provider_practice
                     SELECT {big_provider}, i FROM generate_series(1, {practices}) i;
                 INSERT INTO account (id, guide_id)
-                    SELECT i, 1 + i % {practices} FROM generate_series(1, {accounts}) i;
+                    SELECT i, 1 + (i + 1) % {practices}
+                    FROM generate_series(1, {accounts}) i;
                 INSERT INTO user_practice
                     SELECT i, 1 + i % {practices} FROM generate_series(1, {accounts}) i;
                 INSERT INTO note
@@ -166,11 +180,14 @@ def main(argv: list[str]) -> None:
     try:
         engine = sqlalchemy.create_engine(admin_url, isolation_level="AUTOCOMMIT")
         with engine.connect() as connection:
+            # Kept between runs: the databases of a previous run use it.
+            exists = connection.execute(
+                sqlalchemy.text("SELECT 1 FROM pg_roles WHERE rolname = :role"),
+                {"role": ROLE},
+            ).first()
+            verb = "ALTER" if exists else "CREATE"
             connection.execute(
-                sqlalchemy.text(
-                    f"DROP ROLE IF EXISTS {ROLE}; "
-                    f"CREATE ROLE {ROLE} LOGIN PASSWORD '{ROLE}'"
-                )
+                sqlalchemy.text(f"{verb} ROLE {ROLE} LOGIN PASSWORD '{ROLE}'")
             )
         engine.dispose()
         print(json.dumps({"server": str(admin_url.set(password=None))}))
@@ -190,6 +207,8 @@ def main(argv: list[str]) -> None:
                         )
                         cells.append(f"{plan:.2f} + {run:.2f}")
                         results.append(rows)
+                    if query_name != "count notes" and not results[0]:
+                        raise AssertionError(f"{label} cannot {query_name}")
                     if results[0] != results[1]:
                         raise AssertionError(
                             f"{label}, {query_name}: the variants return "

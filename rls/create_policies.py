@@ -40,10 +40,16 @@ def create_policies_no_commit(
     for function in policy_module.row_visible_functions(Base.metadata):
         connection.execute(sqlalchemy.text(function.create_sql.replace(":", "\\:")))
     # Views are named after their definition, so an existing one is current.
+    # It is looked up in its own schema only, never along the search_path.
     for view in paths.path_views(Base.metadata):
         exists = connection.execute(
-            sqlalchemy.text("SELECT to_regclass(:name) IS NOT NULL"),
-            {"name": view.qualified_name},
+            sqlalchemy.text(
+                "SELECT EXISTS (SELECT 1 FROM pg_class c "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE c.relname = :name "
+                "AND n.nspname = COALESCE(:schema, current_schema()))"
+            ),
+            {"name": view.name, "schema": view.schemaname},
         ).scalar_one()
         if not exists:
             for statement in view.create_sql:
