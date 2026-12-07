@@ -634,6 +634,8 @@ def table_wide(base: type[orm.DeclarativeBase]) -> dict[tuple[str, int], set[str
                 found.replace('"', "").rsplit(".", 1)[-1]
                 for used in getattr(p, "access_sets", ())
                 for found in _TABLE_WIDE.findall(used.query_sql)
+                # pg_class, read by the schema checks: every role may.
+                if not found.startswith("pg_catalog.")
             }
             if tables:
                 index = int(p.name.rsplit("_", 1)[0][1:])

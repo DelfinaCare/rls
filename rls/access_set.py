@@ -928,10 +928,6 @@ def _view_privileges(
             raise refuse(f"a {type(element).__name__} in FROM")
     checks: list[elements.ColumnElement] = []
     for schema, table in sorted(tables, key=lambda t: (t[0] or "", t[1])):
-        if schema == "pg_catalog":
-            # The system catalogs (a privilege check's own lookups), which
-            # every role may read.
-            continue
         relation = sql.cast(
             sql.literal(policy.quote_table(table, schema), sqlalchemy.Text()),
             _REGCLASS,
