@@ -172,9 +172,10 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(_strategies(p), [access_set.Strategy.function])
         self.assertIn("SELECT member.mentor_id AS set_key", p.access_sets[0].query_sql)
         self.assertIn("WHERE member.id = ", p.access_sets[0].query_sql)
-        # Written by the library, from parallel safe parts only.
+        # The function runs as the caller, so the policies of the tables it
+        # reads run in it too: whatever they call may not be parallel safe.
         ddl = typing.cast(access_set.AccessSetDDL, p.access_sets[0].ddl)
-        self.assertIn(" PARALLEL SAFE ", ddl.create[0])
+        self.assertIn(" PARALLEL RESTRICTED ", ddl.create[0])
 
     def test_a_path_with_many_keys_uses_a_view_when_provably_exact(self) -> None:
         base = _models()
