@@ -733,10 +733,24 @@ def _truncated(name: str) -> str:
 def _from_names(query: selectable.Select) -> set[str] | None:
     """The names of every table, alias, subquery and CTE the query uses, at
     any depth, as Postgres reads them: a reference qualified with one of
-    them resolves to it.  None if one is anonymous (``alias()`` without a
-    name), whose rendered name (``members_1``) is only known once compiled."""
+    them resolves to it.  None if they cannot all be told: one is anonymous
+    (``alias()`` without a name), whose rendered name (``members_1``) is
+    only known once compiled, or the query holds literal SQL (``text``,
+    ``literal_column`` other than a context value or a number), which can
+    name any table or alias."""
     names = set()
     for element in visitors.iterate(query):
+        if isinstance(element, elements.TextClause | selectable.TextualSelect):
+            return None
+        if (
+            isinstance(element, elements.ColumnClause)
+            and element.is_literal
+            and not (
+                getattr(element, "_rls_setting", False)
+                or _NUMBER.fullmatch(element.name)
+            )
+        ):
+            return None
         if isinstance(element, selectable.NamedFromClause):
             if isinstance(element.name, elements._anonymous_label):
                 return None
