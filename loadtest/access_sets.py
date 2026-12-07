@@ -198,9 +198,10 @@ def main(argv: list[str] | None = None) -> None:
         help="Print one query's plan instead of measuring",
     )
     args = parser.parse_args(argv)
-    if "baseline" not in args.variants and not args.no_check:
-        # The other variants' rows are compared with baseline's.
-        args.variants.insert(0, "baseline")
+    if not args.no_check:
+        # The other variants' rows are compared with baseline's, measured
+        # first.
+        args.variants = ["baseline"] + [v for v in args.variants if v != "baseline"]
 
     postgresql = None
     if args.url is None:
@@ -212,7 +213,11 @@ def main(argv: list[str] | None = None) -> None:
         url = sa.make_url(postgresql.url()).set(drivername="postgresql+psycopg")
     else:
         url = sa.make_url(args.url)
-    engine = sa.create_engine(url)
+    # At connection start: the measurements log in as the administrator and
+    # SET ROLE, which does not apply the application role's defaults.
+    engine = sa.create_engine(
+        url, connect_args={} if args.jit else {"options": "-c jit=off"}
+    )
     try:
         with engine.begin() as connection:
             server = connection.execute(sa.text("SHOW server_version")).scalar_one()
@@ -231,8 +236,6 @@ def run_scale(engine: sa.Engine, accounts: int, args: argparse.Namespace) -> Non
     with engine.begin() as connection:
         connection.execute(sa.text("DROP SCHEMA public CASCADE; CREATE SCHEMA public"))
         scenario.create_schema(connection, sizes)
-        if not args.jit:
-            connection.execute(sa.text(f"ALTER ROLE {scenario.APP_ROLE} SET jit = off"))
         targets = _targets(connection)
     print(
         f"## {accounts:,} accounts ({sizes.practices} practices, "

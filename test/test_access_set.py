@@ -264,6 +264,60 @@ class RenderTests(unittest.TestCase):
             sql_text,
         )
 
+    def test_anonymous_aliases_count_as_collisions(self) -> None:
+        """staff.alias() renders as staff_1, only known once compiled: a
+        policy table of that name would capture the key's reference."""
+        anonymous = staff.alias()
+        used = access_set.AccessSet.from_sqla(
+            "anon",
+            lambda p: (
+                sa.select(members.c.account_id)
+                .select_from(
+                    members.join(anonymous, anonymous.c.team_id == members.c.team_id)
+                )
+                .where(anonymous.c.provider_id == p)
+            ),
+            [PROVIDER_ID],
+            access_set.Strategy.inline,
+        )
+        staff_1 = sa.table("staff_1", sa.column("account_id", sa.Integer))
+        sql_text = str(used.contains(staff_1.c.account_id).compile())
+        self.assertIn("JOIN staff AS staff_1", sql_text)
+        self.assertIn(
+            ") AS rls_access_set_anon \nWHERE "
+            "rls_access_set_anon.set_key = staff_1.account_id",
+            sql_text,
+        )
+
+    def test_names_are_compared_as_postgres_truncates_them(self) -> None:
+        """A derived table alias, or a table the query reads, whose name
+        Postgres truncates to the policy table's name collides with it."""
+        long = "x" * 80
+        used = access_set.AccessSet.from_sqla(
+            long,
+            lambda p: sa.select(
+                sa.func.abs(members.c.account_id, type_=sa.Integer)
+            ).where(members.c.team_id == p),
+            [PROVIDER_ID],
+            access_set.Strategy.inline,
+        )
+        truncated = f"rls_access_set_{long}"[:63]
+        shadowed = sa.table(truncated, sa.column("set_key", sa.Integer))
+        sql_text = str(used.contains(shadowed.c.set_key).compile())
+        alias = f"rls_access_set_q_{long}"[:63]
+        self.assertIn(f") AS {alias} \nWHERE {alias}.set_key = ", sql_text)
+        # A table the query reads, truncated to the policy table's name.
+        long_table = sa.table("t" * 70, sa.column("k", sa.Integer))
+        reads = access_set.AccessSet.from_sqla(
+            "reads_long",
+            lambda p: sa.select(long_table.c.k).where(long_table.c.k == p),
+            [PROVIDER_ID],
+            access_set.Strategy.inline,
+        )
+        policy_table = sa.table("t" * 63, sa.column("k", sa.Integer))
+        sql_text = str(reads.contains(policy_table.c.k).compile())
+        self.assertIn(") AS rls_access_set_reads_long \nWHERE ", sql_text)
+
     def test_function_is_an_in_subquery(self) -> None:
         used = _access_set()
         self.assertTrue(
@@ -528,6 +582,22 @@ class DDLTests(unittest.TestCase):
                 access_set.AccessSetDDL, _access_set(strategy, schema="s").ddl
             )
             self.assertIs(qualified.in_schema("other"), qualified)
+
+    def test_schemas_with_quotes_are_escaped_in_literals(self) -> None:
+        """The helper's name also appears in string literals (its revoke
+        block casts it to regprocedure or regclass)."""
+        for strategy in (access_set.Strategy.function, access_set.Strategy.view):
+            ddl = typing.cast(access_set.AccessSetDDL, _access_set(strategy).ddl)
+            bound = ddl.in_schema("tenant's")
+            text = "\n".join(bound.create)
+            literal = (
+                f"'\"tenant''s\".{ddl.name}()'"
+                if strategy is access_set.Strategy.function
+                else f"'\"tenant''s\".{ddl.name}'"
+            )
+            self.assertIn(literal, text)
+            self.assertNotIn("'\"tenant's\".", text)
+            self.assertIn(f'"tenant\'s".{ddl.name}', bound.create[0])
 
     def test_the_comment_is_quoted(self) -> None:
         ddl = typing.cast(access_set.AccessSetDDL, _access_set().ddl)
