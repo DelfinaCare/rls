@@ -61,6 +61,9 @@ class EnableRlsOp(alembic_operations.MigrateOperation):
         op = EnableRlsOp(tablename, **kw)
         operations.invoke(op)
 
+    def to_diff_tuple(self) -> tuple:
+        return ("enable_rls", self.schemaname, self.tablename)
+
     def reverse(self) -> DisableRlsOp:
         # only needed to support autogenerate
         return DisableRlsOp(self.tablename, schemaname=self.schemaname)
@@ -83,6 +86,9 @@ class DisableRlsOp(alembic_operations.MigrateOperation):
     ) -> None:
         op = DisableRlsOp(tablename, **kw)
         operations.invoke(op)
+
+    def to_diff_tuple(self) -> tuple:
+        return ("disable_rls", self.schemaname, self.tablename)
 
     def reverse(self) -> EnableRlsOp:
         # only needed to support autogenerate
@@ -163,6 +169,14 @@ class CreateRowVisibleFunctionOp(_RowVisibleFunctionOp):
             CreateRowVisibleFunctionOp(table_name, column_name, key_type, **kw)
         )
 
+    def to_diff_tuple(self) -> tuple:
+        return (
+            "create_rls_row_visible_function",
+            self.schemaname,
+            self.table_name,
+            self.column_name,
+        )
+
     def reverse(self) -> CreateRowVisibleFunctionOp | DropRowVisibleFunctionOp:
         # The previous version of a replaced function is not known, so the
         # function is left in place.
@@ -187,6 +201,14 @@ class DropRowVisibleFunctionOp(_RowVisibleFunctionOp):
     ) -> None:
         operations.invoke(
             DropRowVisibleFunctionOp(table_name, column_name, key_type, **kw)
+        )
+
+    def to_diff_tuple(self) -> tuple:
+        return (
+            "drop_rls_row_visible_function",
+            self.schemaname,
+            self.table_name,
+            self.column_name,
         )
 
     def reverse(self) -> CreateRowVisibleFunctionOp:
@@ -276,6 +298,9 @@ class CreateAccessSetOp(_AccessSetOp):
     ) -> None:
         operations.invoke(CreateAccessSetOp(kind, name, create, drop, **kw))
 
+    def to_diff_tuple(self) -> tuple:
+        return ("create_rls_access_set", self.kind, self.schemaname, self.name)
+
     def reverse(self) -> DropAccessSetOp:
         return DropAccessSetOp(**self._kwargs())
 
@@ -295,6 +320,9 @@ class DropAccessSetOp(_AccessSetOp):
         **kw: typing.Any,
     ) -> None:
         operations.invoke(DropAccessSetOp(kind, name, create, drop, **kw))
+
+    def to_diff_tuple(self) -> tuple:
+        return ("drop_rls_access_set", self.kind, self.schemaname, self.name)
 
     def reverse(self) -> CreateAccessSetOp:
         return CreateAccessSetOp(**self._kwargs())
@@ -349,6 +377,9 @@ class CheckAccessSetOwnersOp(alembic_operations.MigrateOperation):
         objects: typing.Sequence[typing.Sequence[str | None]] = (),
     ) -> None:
         operations.invoke(CheckAccessSetOwnersOp(views, objects))
+
+    def to_diff_tuple(self) -> tuple:
+        return ("check_rls_access_set_owners", self.views, self.objects)
 
     def reverse(self) -> CheckAccessSetOwnersOp:
         # What a downgrade leaves is not known; it checks nothing.
