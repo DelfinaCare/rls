@@ -77,7 +77,7 @@ def table_policies(
             f"The metadata of table {table.fullname!r} is not registered for "
             "RLS; call rls.register.base_wrapper(Base) first."
         )
-    policies = list(policies)
+    policies = tuple(policies)
     for p in policies:
         if not isinstance(p, policy.Policy | policy.ExternalPolicy):
             raise TypeError(
@@ -93,11 +93,8 @@ def table_policies(
     if context_model is not None:
         _check_context_fields(table.fullname, policies, context_model)
     mode = policy.RlsMode(rls_mode)
-    info["rls_policies"][table.fullname] = policies
-    info.setdefault(policy.DECLARATIONS_KEY, {})[table.fullname] = (
-        None,
-        tuple(policies),
-    )
+    info["rls_policies"][table.fullname] = list(policies)
+    info.setdefault(policy.DECLARATIONS_KEY, {})[table.fullname] = (None, policies)
     info.setdefault("rls_modes", {})[table.fullname] = mode
 
 
@@ -168,17 +165,22 @@ def base_wrapper_hook(mapper: orm.Mapper, class_: orm.DeclarativeMeta) -> None:
             "cannot declare its own __rls_policies__. Declare them on the "
             "class that defines the table instead."
         )
+    # The declarations are read once, here, so they are frozen: a change
+    # made later would not reach the checks below, the policies to resolve,
+    # or the path policies of other tables that rely on them.
+    rls_policies = tuple(rls_policies)
+    type.__setattr__(class_, "__rls_policies__", rls_policies)
     table_name = typing.cast(sqlalchemy.Table, mapper.local_table).fullname
     policy.check_unique_policy_names(table_name, rls_policies)
     context_model = class_.metadata.info.get(_CONTEXT_MODEL_KEY)
     if context_model is not None:
         _check_context_fields(table_name, rls_policies, context_model)
-    class_.metadata.info["rls_policies"][table_name] = rls_policies
+    class_.metadata.info["rls_policies"][table_name] = list(rls_policies)
     # Path policies of other tables rely on these declarations, which
     # resolving replaces in rls_policies.
     class_.metadata.info.setdefault(policy.DECLARATIONS_KEY, {})[table_name] = (
         mapper,
-        tuple(rls_policies),
+        rls_policies,
     )
     # Policies derived from relationships can only be built once the mappers
     # are configured; policy.resolved_policies does that when they are used.

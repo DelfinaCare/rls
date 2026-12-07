@@ -651,8 +651,10 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
         self.assertIn(Ticket.__tablename__, Base.metadata.tables)
         for condition_arg in (None, _ACCOUNT_ID):
             with self.subTest(condition_arg=condition_arg):
-                Ticket.__rls_policies__[0] = policy.Policy.from_relationship(
-                    "admin", condition_arg=condition_arg
+                Base.metadata.info["rls_policies"]["tickets"][0] = (
+                    policy.Policy.from_relationship(
+                        "admin", condition_arg=condition_arg
+                    )
                 )
                 with self.assertRaisesRegex(
                     ValueError, r"Ticket\.admin: .*single table inheritance"
