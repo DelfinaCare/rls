@@ -422,23 +422,35 @@ class PathPolicy(policy.RelationshipPolicy):
         raw, chain, skipped = self._chains(mapper)
         # The inline subquery would need SELECT on the columns of the tables
         # left out (their primary key): so does the policy.
-        privileges = [
-            sql.func.pg_catalog.has_column_privilege(
-                sql.cast(
-                    sql.literal(
-                        policy.quote_table(step.table.name, step.table.schema),
-                        sqlalchemy.Text(),
-                    ),
-                    access_set._REGCLASS,
-                ),
+        privileges: list[typing.Any] = []
+        for _, step in sorted((index, raw.steps[index]) for index in skipped):
+            relation = sql.cast(
                 sql.literal(
-                    typing.cast(sqlalchemy.Column, _single_pk(step.table)).name,
+                    policy.quote_table(step.table.name, step.table.schema),
                     sqlalchemy.Text(),
                 ),
-                sql.literal("SELECT", sqlalchemy.Text()),
+                access_set._REGCLASS,
             )
-            for index, step in sorted((index, raw.steps[index]) for index in skipped)
-        ]
+            privileges.append(
+                sql.func.pg_catalog.has_column_privilege(
+                    relation,
+                    sql.literal(
+                        typing.cast(sqlalchemy.Column, _single_pk(step.table)).name,
+                        sqlalchemy.Text(),
+                    ),
+                    sql.literal("SELECT", sqlalchemy.Text()),
+                )
+            )
+            # The subquery also needs USAGE on the table's schema, which
+            # has_column_privilege does not check.
+            privileges.append(
+                sql.func.pg_catalog.has_schema_privilege(
+                    sqlalchemy.select(access_set._PG_CLASS.c.relnamespace)
+                    .where(access_set._PG_CLASS.c.oid == relation)
+                    .scalar_subquery(),
+                    sql.literal("USAGE", sqlalchemy.Text()),
+                )
+            )
 
         def allowed(condition: typing.Any) -> typing.Any:
             if not privileges:
@@ -536,7 +548,14 @@ class PathPolicy(policy.RelationshipPolicy):
         # Postgres evaluates it as.
         reason = self._unprovable(mapper, raw)
         if reason is None:
-            if all(_is_unique(step.out_col) for step in chain.steps):
+            # A function also needs EXECUTE, and its proof, for whichever
+            # role reads the table: through another role's view, that is the
+            # session's role, which a policy for some roles may not cover.
+            # A view is checked as that view's owner, as the subquery is.
+            for_everyone = self.roles is None or any(
+                role.upper() == "PUBLIC" for role in self.roles
+            )
+            if for_everyone and all(_is_unique(step.out_col) for step in chain.steps):
                 return access_set.Strategy.function
             return access_set.Strategy.view
         warnings.warn(

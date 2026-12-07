@@ -339,7 +339,7 @@ A path policy grants what the subquery you would write by hand grants: the rows 
 |---|---|---|
 | needs no other table | a comparison on the row (`account_id = <value>`) | nothing to look up |
 | reads one table, whose policies (for `SELECT` or `ALL`) only compare its own columns with context values (a `from_path` or `from_primary_key` policy that needs no other table), or which has none | the inline subquery (`EXISTS (SELECT 1 FROM authors WHERE authors.id = books.author_id AND authors.owner_id = <value>)`) | the table's policies add a comparison each, which plans faster than a function or view (0.15 against 0.23 ms in the load test) |
-| yields at most one key per session (every table read is joined toward the context value on a unique column: the account a linked account acts for) | a `SECURITY INVOKER` function, if the path is provably exact (below) | no planning cost, and a one-key set costs nothing to compute |
+| yields at most one key per session (every table read is joined toward the context value on a unique column: the account a linked account acts for) | a `SECURITY INVOKER` function, if the path is provably exact (below) and the policy applies to every role (otherwise a view: read through a view another role owns, a function would run as the session's role, which the proof may not cover and the grant may not include, while a view is checked as that owner, like the inline subquery) | no planning cost, and a one-key set costs nothing to compute |
 | can yield many keys (the accounts of a provider's practices) | a `security_barrier` view, if the path is provably exact (below) | cost independent of the set's size |
 | otherwise | the inline subquery, with a `rls.paths.PathPolicyWarning` | correct, without the planning benefit |
 

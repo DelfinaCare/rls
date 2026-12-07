@@ -124,7 +124,10 @@ class StrategyTests(unittest.TestCase):
         self.assertTrue(
             doc.expr.endswith(
                 "OR (SELECT pg_catalog.has_column_privilege(CAST('member' AS "
-                "regclass), 'id', 'SELECT') AS has_column_privilege_1) AND "
+                "regclass), 'id', 'SELECT') AND pg_catalog.has_schema_privilege("
+                "(SELECT pg_catalog.pg_class.relnamespace \nFROM pg_catalog.pg_class "
+                "\nWHERE pg_catalog.pg_class.oid = CAST('member' AS regclass)), "
+                "'USAGE') AS anon_1) AND "
                 f"doc.member_id = {SETTING.format('member_id')}"
             )
         )
@@ -134,9 +137,22 @@ class StrategyTests(unittest.TestCase):
         """staff -> mentees: a member has one mentor, so a member session
         has one key.  (Members' own policy reads another table, so inline
         would plan it in every staff policy.)"""
+        self._one_key_path(roles=None, expected=access_set.Strategy.function)
 
+    def test_one_key_paths_for_some_roles_use_a_view(self) -> None:
+        """Read through a view another role owns, the policy applies to that
+        owner, but a function would run as the session's role, which may
+        neither execute it nor be covered by its proof; a view is checked as
+        the view's owner, like the inline subquery."""
+        self._one_key_path(roles=["app_user"], expected=access_set.Strategy.view)
+
+    def _one_key_path(
+        self, roles: list[str] | None, expected: access_set.Strategy
+    ) -> None:
         def staff_policies() -> list[typing.Any]:
-            return [policy.Policy.from_path("mentees", condition_arg=MEMBER_ID)]
+            return [
+                policy.Policy.from_path("mentees", condition_arg=MEMBER_ID, roles=roles)
+            ]
 
         class Base(orm.DeclarativeBase):
             pass
@@ -169,7 +185,9 @@ class StrategyTests(unittest.TestCase):
 
         (p,) = policy.resolved_policies(Base.metadata)["staff"]
         assert isinstance(p, policy.Policy)
-        self.assertEqual(_strategies(p), [access_set.Strategy.function])
+        self.assertEqual(_strategies(p), [expected])
+        if expected is not access_set.Strategy.function:
+            return
         self.assertIn("SELECT member.mentor_id AS set_key", p.access_sets[0].query_sql)
         self.assertIn("WHERE member.id = ", p.access_sets[0].query_sql)
         # The function runs as the caller, so the policies of the tables it

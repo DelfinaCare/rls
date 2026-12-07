@@ -970,8 +970,8 @@ class PolicyShapeTests(unittest.TestCase):
 
     def test_left_out_tables_still_need_select_on_their_key(self) -> None:
         """priv_note -> priv_account leaves priv_account out; the subquery
-        over it would fail for a role that may not select its key, so the
-        policy grants such a role nothing."""
+        over it would fail for a role that may not select its key, or not
+        use its schema, so the policy grants such a role nothing."""
         account_arg = scenario.ACCOUNT_ID
 
         class Base(orm.DeclarativeBase):
@@ -981,6 +981,7 @@ class PolicyShapeTests(unittest.TestCase):
 
         class Account(Base):
             __tablename__ = "priv_account"
+            __table_args__ = {"schema": "priv_schema"}  # noqa: RUF012
             id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
             __rls_policies__: typing.ClassVar = [
                 policy.Policy.from_primary_key(account_arg, name="own")
@@ -990,7 +991,7 @@ class PolicyShapeTests(unittest.TestCase):
             __tablename__ = "priv_note"
             id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
             account_id: orm.Mapped[int] = orm.mapped_column(
-                sa.ForeignKey("priv_account.id")
+                sa.ForeignKey("priv_schema.priv_account.id")
             )
             account: orm.Mapped[Account] = orm.relationship(viewonly=True)
             __rls_policies__: typing.ClassVar = [
@@ -998,15 +999,22 @@ class PolicyShapeTests(unittest.TestCase):
             ]
 
         with self.engine.begin() as connection:
+            connection.execute(sa.text("CREATE SCHEMA priv_schema"))
             Base.metadata.create_all(connection)
-            connection.execute(sa.text("INSERT INTO priv_account VALUES (1)"))
+            connection.execute(
+                sa.text("INSERT INTO priv_schema.priv_account VALUES (1)")
+            )
             connection.execute(sa.text("INSERT INTO priv_note VALUES (10, 1)"))
             create_policies.create_policies_no_commit(Base, connection)
             connection.execute(sa.text("CREATE ROLE note_reader"))
             connection.execute(sa.text("GRANT SELECT ON priv_note TO note_reader"))
         try:
             counts = []
-            for grant in (None, "GRANT SELECT (id) ON priv_account TO note_reader"):
+            for grant in (
+                None,
+                "GRANT SELECT (id) ON priv_schema.priv_account TO note_reader",
+                "GRANT USAGE ON SCHEMA priv_schema TO note_reader",
+            ):
                 if grant:
                     with self.engine.begin() as connection:
                         connection.execute(sa.text(grant))
@@ -1018,12 +1026,14 @@ class PolicyShapeTests(unittest.TestCase):
                             sa.text("SELECT count(*) FROM priv_note")
                         ).scalar_one()
                     )
-            self.assertEqual(counts, [0, 1])
+            # The key's column grant alone is not enough without USAGE.
+            self.assertEqual(counts, [0, 0, 1])
         finally:
             with self.engine.begin() as connection:
                 connection.execute(sa.text("DROP OWNED BY note_reader"))
                 connection.execute(sa.text("DROP ROLE note_reader"))
                 Base.metadata.drop_all(connection)
+                connection.execute(sa.text("DROP SCHEMA priv_schema CASCADE"))
 
     def test_negated_access_sets_agree_with_null_keys(self) -> None:
         """An account without a guide has the key NULL; NOT contains() must
