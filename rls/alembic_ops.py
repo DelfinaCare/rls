@@ -1297,10 +1297,11 @@ def _warn_about_excluded_tables(
     for metadata in _metadatas(autogen_context):
         if "rls_policies" not in metadata.info:
             continue
-        for fullname, declared in policy.resolved_policies(metadata).items():
-            table = metadata.tables.get(fullname)
-            if table is None or not declared:
-                continue
+        resolved = policy.resolved_policies(metadata)
+        for fullname, table in metadata.tables.items():
+            # A table without declarations must have no policies, and no row
+            # level security: paths leave it out on that basis.
+            declared = resolved.get(fullname, ())
             if (table.schema, table.name) in compared:
                 continue
             if not check_table_exists(connection, table.schema, table.name):
@@ -1312,14 +1313,23 @@ def _warn_about_excluded_tables(
             installed = {
                 p.name for p in check_rls_policies(connection, table.schema, table.name)
             } - external
-            if wanted == installed:
+            stray_rls = not declared and check_rls_enabled(
+                connection, table.schema, table.name
+            )
+            if wanted == installed and not stray_rls:
                 continue
             warnings.warn(
                 f"Table {fullname!r} is left out of this autogenerate run by "
                 "its include_object/include_name filters, but its declared RLS "
                 f"policies differ from the database (missing: "
                 f"{sorted(wanted - installed)}, not declared: "
-                f"{sorted(installed - wanted)}). A path policy depends on the "
+                f"{sorted(installed - wanted)}"
+                + (
+                    "; row level security enabled without declared policies"
+                    if stray_rls
+                    else ""
+                )
+                + "). A path policy depends on the "
                 "declarations of the tables its path reads, so a change to them "
                 "can require rewriting it; include the table, or autogenerate "
                 "without the filter.",

@@ -1733,6 +1733,36 @@ class AlembicTests(unittest.TestCase):
                 .all()
             )
 
+    def test_filtered_out_tables_without_declarations_warn(self) -> None:
+        """A table left out of the run that declares no policies but has
+        some, or row level security, in the database: paths treat it as
+        having none, so the run warns."""
+        engine = self._scratch_database()
+        warnings.simplefilter("ignore", paths.PathPolicyWarning)
+        self.addCleanup(warnings.resetwarnings)
+        base = self._path_models(False, False)
+        self._run_on(engine, self._produce(engine, base))
+
+        def without_doc(
+            obj: typing.Any, name: str | None, type_: str, *args: typing.Any
+        ) -> bool:
+            return not (type_ == "table" and name == "doc")
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", alembic_ops.ExcludedTablePoliciesWarning)
+            self._produce(engine, base, include_object=without_doc)
+        for change, message in (
+            ("ALTER TABLE doc ENABLE ROW LEVEL SECURITY", "row level security"),
+            ("CREATE POLICY by_hand ON doc FOR SELECT USING (false)", "by_hand"),
+        ):
+            with self.subTest(change):
+                with engine.begin() as connection:
+                    connection.execute(sa.text(change))
+                with self.assertWarnsRegex(
+                    alembic_ops.ExcludedTablePoliciesWarning, message
+                ):
+                    self._produce(engine, base, include_object=without_doc)
+
     def test_compare_metadata_reports_every_rls_operation(self) -> None:
         """alembic check (and compare_metadata) turns every operation into a
         diff tuple; the RLS ones must have one, or it raises instead of
