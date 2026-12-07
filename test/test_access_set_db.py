@@ -928,6 +928,44 @@ class PolicyShapeTests(unittest.TestCase):
                             ).scalar_one()
                     self.assertEqual(counts, {"unset": 0, "patient": 1})
 
+    def test_conditions_that_fail_while_unset_are_not_evaluated(self) -> None:
+        """A plain key, but a condition on another table that fails while
+        the value is unset: Postgres evaluates it when scanning that table,
+        before any check on the key, so the helper checks the value first."""
+        note = scenario.T_NOTE
+        account = scenario.T_ACCOUNT
+
+        def query(a: typing.Any) -> sa.Select:
+            return (
+                sa.select(account.c.id)
+                .select_from(account.join(note, note.c.account_id == account.c.id))
+                .where(note.c.id / sa.func.coalesce(a, 0) > -1)
+            )
+
+        for strategy in (access_set.Strategy.function, access_set.Strategy.view):
+            with self.subTest(strategy=strategy):
+                used = access_set.AccessSet.from_sqla(
+                    "unset_condition", query, [scenario.ACCOUNT_ID], strategy
+                )
+                ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+                with self.engine.begin() as connection:
+                    create_policies.create_access_set(connection, ddl)
+                source = (
+                    f"{ddl.qualified_name}()"
+                    if strategy is access_set.Strategy.function
+                    else ddl.qualified_name
+                )
+                try:
+                    with self.engine.connect() as connection, connection.begin():
+                        scenario.set_session(connection, {})
+                        count = connection.execute(
+                            sa.text(f"SELECT count(*) FROM {source}")
+                        ).scalar_one()
+                finally:
+                    with self.engine.begin() as connection:
+                        connection.execute(sa.text(ddl.drop))
+                self.assertEqual(count, 0)
+
     def test_left_out_tables_still_need_select_on_their_key(self) -> None:
         """priv_note -> priv_account leaves priv_account out; the subquery
         over it would fail for a role that may not select its key, so the

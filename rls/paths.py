@@ -510,6 +510,8 @@ class PathPolicy(policy.RelationshipPolicy):
             [arg],
             strategy,
             owner=owner if strategy is access_set.Strategy.view else None,
+            # Plain joins and comparisons with the value: see from_sqla.
+            _generated=True,
             # Only the roles the policy applies to need the helper (a view
             # is only proven exact for them).
             grant_to=self.roles if self.roles is not None else ("PUBLIC",),

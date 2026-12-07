@@ -395,6 +395,7 @@ class AccessSet:
         grant_to: abc.Sequence[str] = ("PUBLIC",),
         schema: str | None = None,
         parallel_safe: bool = False,
+        _generated: bool = False,
     ) -> AccessSet:
         """Declare an access set.
 
@@ -514,14 +515,17 @@ class AccessSet:
                     sql.and_(*privileges)
                 ).scalar_subquery()
         if not (
-            isinstance(key, sqlalchemy.ColumnClause)
+            _generated
+            and isinstance(key, sqlalchemy.ColumnClause)
             and isinstance(key.table, sqlalchemy.TableClause)
             and _is_plain(select)
         ):
-            # A key computed from the rows (an aggregate, a function of a
-            # context value) could fail on rows an unset value lets through
-            # (max(1 / coalesce(value, 0))): those are checked before it is
-            # computed too.  Plain joins (paths) keep the check on the key.
+            # A query's conditions, or a key computed from its rows, could
+            # fail on rows an unset value lets through (WHERE 1 / coalesce(
+            # value, 0) > 0, max(...)): those are checked before them.  Only
+            # the plain joins Policy.from_path writes, which compare columns
+            # with the value and nothing else, keep the cheaper check on the
+            # key (``_generated``).
             select = select.where(*conditions)
         keys = select.subquery(f"{_OBJECT_PREFIX}keys")
         guarded = sqlalchemy.select(keys.c[VIEW_KEY_COLUMN]).where(

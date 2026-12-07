@@ -183,13 +183,17 @@ class RenderTests(unittest.TestCase):
     def test_the_unset_check_is_part_of_the_policy(self) -> None:
         """contains() is false while a context value is unset, and the check
         comes first, so the access set does not run.  The database object
-        checks too, for roles that select from it directly, but through its
-        key: a condition without column references (in a query joining
+        checks too, for roles that select from it directly: in the query's
+        WHERE, before conditions that could fail on an unset value, and on
+        the key.  Only the plain joins Policy.from_path writes skip the
+        former: a condition without column references (in a query joining
         several tables) would make Postgres plan the joins far longer."""
         for strategy in access_set.Strategy:
             with self.subTest(strategy):
                 used = _access_set(strategy)
-                self.assertNotIn(f"AND {SETTING} IS NOT NULL", used.query_sql)
+                self.assertIn(f"AND {SETTING} IS NOT NULL", used.query_sql)
+                generated = _access_set(strategy, _generated=True)
+                self.assertNotIn(f"AND {SETTING} IS NOT NULL", generated.query_sql)
                 self.assertIn(f"WHERE CASE WHEN ({SETTING} IS NOT NULL", used.query_sql)
                 self.assertIn(
                     "THEN rls_access_set_keys.set_key END IS DISTINCT FROM NULL",
