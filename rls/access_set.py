@@ -500,23 +500,30 @@ class AccessSet:
         # substitute others.  (A SECURITY DEFINER function cannot check: in
         # it, the current role is its owner; only grant_to limits callers.)
         conditions: list[typing.Any] = [value.is_not(None) for value in values]
-        permitted: typing.Any = None
+        privilege_check: typing.Any = None
         if strategy is Strategy.view:
             privileges = _view_privileges(name, select)
             if privileges:
                 # In a scalar subquery, evaluated once per statement.
-                permitted = _or_raise(
-                    sqlalchemy.select(sql.and_(*privileges)).scalar_subquery(),
-                    f"permission denied for the tables access set {name} reads",
-                )
+                privilege_check = sqlalchemy.select(
+                    sql.and_(*privileges)
+                ).scalar_subquery()
         keys = select.subquery(f"{_OBJECT_PREFIX}keys")
         guarded = sqlalchemy.select(keys.c[VIEW_KEY_COLUMN]).where(
             sql.case((sql.and_(*conditions), keys.c[VIEW_KEY_COLUMN])).is_distinct_from(
                 None
             )
         )
-        if permitted is not None:
-            guarded = guarded.where(permitted)
+        if privilege_check is not None:
+            # Without column references, a One-Time Filter: Postgres checks
+            # it before reading any row, so it raises even when the query
+            # returns none (an unset context value).
+            guarded = guarded.where(
+                _or_raise(
+                    privilege_check,
+                    f"permission denied for the tables access set {name} reads",
+                )
+            )
         query_sql = str(
             guarded.compile(
                 dialect=policy._POSTGRES_DIALECT,
@@ -640,10 +647,21 @@ class AccessSet:
         # It is part of the policy rather than of the access set's query: a
         # condition without column references in a query that joins several
         # tables makes Postgres plan the joins far longer (20x for 8 tables).
-        guards = [
-            policy._wrap_rls_value_setting(arg.comparator_name, arg.type).is_not(None)
-            for arg in self.condition_args
-        ]
+        #
+        # Not for a view: it checks the session's privileges before the
+        # unset value (see from_sqla), and this check, failing first, would
+        # skip that and let NOT contains() grant every row to a role the
+        # inline subquery refuses.  The view checks the value itself.
+        guards = (
+            []
+            if self.strategy is Strategy.view
+            else [
+                policy._wrap_rls_value_setting(arg.comparator_name, arg.type).is_not(
+                    None
+                )
+                for arg in self.condition_args
+            ]
+        )
         membership = self._membership(table, column_name, column.type)
         return _Membership(sql.and_(*guards, membership), self)
 
@@ -732,9 +750,14 @@ class AccessSet:
         raise AssertionError(self.strategy)
 
 
-def _or_raise(check: elements.ColumnElement, message: str) -> elements.ColumnElement:
-    """True if ``check`` is true; raises an error (an invalid integer that
-    reads ``message`` and the current role) if it is false.
+def _or_raise(
+    check: elements.ColumnElement,
+    message: str,
+    then: elements.ColumnElement | None = None,
+) -> elements.ColumnElement:
+    """``then`` (true by default) if ``check`` is true; raises an error (an
+    invalid integer that reads ``message`` and the current role) if it is
+    false.
 
     Plain SQL has no RAISE.  The cast reads ``current_user``, so Postgres
     cannot fold it at plan time, and CASE only evaluates it when ``check``
@@ -746,7 +769,9 @@ def _or_raise(check: elements.ColumnElement, message: str) -> elements.ColumnEle
         + sql.cast(sql.func.current_user(), sqlalchemy.Text()),
         sqlalchemy.Integer(),
     )
-    return sql.case((check, sql.true()), else_=failure == 0)
+    return sql.case(
+        (check, then if then is not None else sql.true()), else_=failure == 0
+    )
 
 
 def _truncated(name: str) -> str:

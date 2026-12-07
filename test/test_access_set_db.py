@@ -265,12 +265,14 @@ class EquivalenceTests(unittest.TestCase):
         self.assertLess(counts["auto"] * 2, counts["baseline"])
 
 
-def _count_as_other(engine: sa.Engine, statement: str) -> int | str:
-    """The count ``statement`` returns to access_set_other in the staff
-    session, or "denied" if a view raised that it may not read its tables."""
+def _count_as_other(
+    engine: sa.Engine, statement: str, session: str = "staff"
+) -> int | str:
+    """The count ``statement`` returns to access_set_other in ``session``,
+    or "denied" if a view raised that it may not read its tables."""
     try:
         with engine.connect() as connection, connection.begin():
-            scenario.set_session(connection, scenario.sessions()["staff"])
+            scenario.set_session(connection, scenario.sessions()[session])
             connection.execute(sa.text("SET LOCAL ROLE access_set_other"))
             return connection.execute(sa.text(statement)).scalar_one()
     except sa.exc.DataError as error:
@@ -419,9 +421,14 @@ class GrantTests(unittest.TestCase):
                 with self.engine.begin() as connection:
                     if grant:
                         connection.execute(sa.text(grant))
-                counts.append(
-                    _count_as_other(self.engine, "SELECT count(*) FROM negated_rows")
-                )
+                # Also with the context unset: the view returns no keys to
+                # anyone then, but must refuse the denied role first.
+                for session in ("staff", "unset"):
+                    counts.append(
+                        _count_as_other(
+                            self.engine, "SELECT count(*) FROM negated_rows", session
+                        )
+                    )
         finally:
             with self.engine.begin() as connection:
                 connection.execute(sa.text("DROP TABLE negated_rows"))
@@ -430,9 +437,10 @@ class GrantTests(unittest.TestCase):
                 )
                 connection.execute(sa.text(ddl.drop))
         # Denied: an error, as the inline subquery would raise.  Allowed:
-        # the rows outside the staff's practices.
-        self.assertEqual(counts[0], "denied")
-        self.assertGreater(typing.cast(int, counts[1]), 0)
+        # the rows outside the staff's practices; unset, every row.
+        self.assertEqual(counts[:2], ["denied", "denied"])
+        self.assertGreater(typing.cast(int, counts[2]), 0)
+        self.assertEqual(counts[3], 5)
 
     def test_views_need_usage_on_the_schemas_of_their_tables(self) -> None:
         """SELECT on a table is not enough to read it without USAGE on its
@@ -1658,6 +1666,45 @@ class AlembicTests(unittest.TestCase):
             any(isinstance(op, alembic_ops.CheckAccessSetOwnersOp) for op in ops)
         )
         self.assertNotIn("lk_excluded", {getattr(op, "table_name", None) for op in ops})
+
+    def test_filters_see_existing_tables_as_alembic_shows_them(self) -> None:
+        """A filter that leaves out only new tables (compare_to is None)
+        includes an existing one, whose new policy needs its helper."""
+        with self.engine.begin() as connection:
+            connection.execute(sa.text("CREATE SCHEMA IF NOT EXISTS helpers"))
+            self._lk_base({"lk_note_g": False}).metadata.create_all(connection)
+        base = self._lk_base({"lk_note_g": True})
+
+        def only_existing(
+            obj: typing.Any,
+            name: str | None,
+            type_: str,
+            reflected: bool,
+            compare_to: typing.Any,
+        ) -> bool:
+            return not (type_ == "table" and not reflected and compare_to is None)
+
+        try:
+            with self.engine.connect() as connection:
+                context = migration.MigrationContext.configure(
+                    connection,
+                    opts={
+                        "target_metadata": base.metadata,
+                        "include_object": only_existing,
+                    },
+                )
+                script = autogenerate.produce_migrations(context, base.metadata)
+            assert script.upgrade_ops is not None
+            ops = _flat_ops(script.upgrade_ops)
+            self.assertTrue(
+                any(isinstance(op, alembic_ops.CreatePolicyOp) for op in ops)
+            )
+            self.assertTrue(
+                any(isinstance(op, alembic_ops.CreateAccessSetOp) for op in ops)
+            )
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(sa.text("DROP TABLE lk_note_g"))
 
     def test_unused_helpers_are_found_and_dropped_with_their_policies(self) -> None:
         with self.engine.begin() as connection:

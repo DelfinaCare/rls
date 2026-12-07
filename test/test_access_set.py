@@ -196,7 +196,12 @@ class RenderTests(unittest.TestCase):
                     used.query_sql,
                 )
                 expr = _policy(used).expr
-                self.assertIn(f"OR ({SETTING} IS NOT NULL AND ", expr)
+                if strategy is access_set.Strategy.view:
+                    # The view checks it after the session's privileges,
+                    # which a check in the policy would skip.
+                    self.assertNotIn(f"{SETTING} IS NOT NULL", expr)
+                else:
+                    self.assertIn(f"OR ({SETTING} IS NOT NULL AND ", expr)
 
     def test_inline_keeps_limits_groups_and_distinct_outside(self) -> None:
         """A condition pushed into a query with LIMIT, OFFSET, GROUP BY,
@@ -459,7 +464,8 @@ class PolicyIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(p.access_sets, (used, other))
         self.assertIn(" AND NOT (", p.expr)
-        self.assertIn("IS NOT NULL AND (EXISTS (SELECT 1", p.expr)
+        # A view checks the unset value itself, after the privileges.
+        self.assertIn("AND NOT (EXISTS (SELECT 1", p.expr)
 
     def test_changing_the_access_set_renames_the_helper_and_policy(self) -> None:
         base = _access_set()

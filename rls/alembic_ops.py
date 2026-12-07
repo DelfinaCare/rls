@@ -14,19 +14,18 @@ from . import access_set
 from . import policy
 
 SUPPRESS_ALEMBIC_GENERATION_ENV_VAR = "RLS_SUPPRESS_ALEMBIC_GENERATION"
+
+# The tables each autogenerate run compared, as (schema, name): what its
+# include_object/include_name filters let through, as Alembic decided it.
+_COMPARED: weakref.WeakKeyDictionary[
+    autogenerate_api.AutogenContext, set[tuple[str | None, str]]
+] = weakref.WeakKeyDictionary()
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 
 
 class ExcludedTablePoliciesWarning(UserWarning):
     """An autogenerate run's filters (``include_name``/``include_object``)
     left out a table whose declared policies differ from the database."""
-
-
-# The tables each autogenerate run compared, as (schema, name), so that the
-# ones its filters left out can be checked once it has compared them all.
-_COMPARED: weakref.WeakKeyDictionary[
-    autogenerate_api.AutogenContext, set[tuple[str | None, str]]
-] = weakref.WeakKeyDictionary()
 
 
 def alembic_generation_suppressed() -> bool:
@@ -1113,21 +1112,19 @@ def _policies_using_are_in(
 def _included_ddls(
     autogen_context: autogenerate_api.AutogenContext, metadata: sa.MetaData
 ) -> list[access_set.AccessSetDDL]:
-    """The helpers the policies of the tables this run includes use.
+    """The helpers the policies of the tables this run compared use.
 
     A table the ``include_object``/``include_name`` filters leave out gets
     no operations, so the helpers only its policies use are not created
-    here either (they could read tables that are left out too).
+    here either (they could read tables that are left out too).  Which
+    tables were compared is recorded as Alembic compares them, so that the
+    filters are called with the arguments Alembic gives them.
     """
+    compared = _COMPARED.get(autogen_context, set())
     found: dict[str, access_set.AccessSetDDL] = {}
     for fullname, policies in policy.resolved_policies(metadata).items():
         table = metadata.tables.get(fullname)
-        if table is not None and not (
-            autogen_context.run_name_filters(table.schema, "schema", {})
-            and autogen_context.run_object_filters(
-                table, table.name, "table", False, None
-            )
-        ):
+        if table is not None and (table.schema, table.name) not in compared:
             continue
         for p in policies:
             for used in getattr(p, "access_sets", ()):
@@ -1389,7 +1386,8 @@ def _warn_about_excluded_tables(
     connection = autogen_context.connection
     if connection is None:
         return
-    compared = _COMPARED.pop(autogen_context, set())
+    # Read, not popped: the helper operations read it after this.
+    compared = _COMPARED.get(autogen_context, set())
     for metadata in _metadatas(autogen_context):
         if "rls_policies" not in metadata.info:
             continue
