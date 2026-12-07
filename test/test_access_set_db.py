@@ -1540,7 +1540,9 @@ class AlembicTests(unittest.TestCase):
         # in the metadata uses any more, goes once the policy is dropped.
         ops = self._lk_ops(self._lk_base({"lk_note_b": False}))
         names = [type(op).__name__ for op in ops]
-        self.assertEqual(names, ["DropPolicyOp", "DropAccessSetOp", "DropTableOp"])
+        self.assertEqual(
+            names, ["DropPolicyOp", "DropAccessSetFunctionOp", "DropTableOp"]
+        )
         self._run(ops)
         self.assertEqual(self._helpers_schema(), [])
 
@@ -1553,7 +1555,7 @@ class AlembicTests(unittest.TestCase):
             self._lk_base({"lk_note_e": False}, helper_schema=None),
             default_schema_only=True,
         )
-        self.assertIn("DropAccessSetOp", [type(op).__name__ for op in ops])
+        self.assertTrue(any(isinstance(op, alembic_ops.DropAccessSetOp) for op in ops))
         self._run(ops)
 
     def test_helpers_still_used_by_other_policies_are_kept(self) -> None:
@@ -1571,7 +1573,7 @@ class AlembicTests(unittest.TestCase):
 
         ops = self._lk_ops(self._lk_base({"lk_note_c": False}))
         self.assertIn("DropPolicyOp", [type(op).__name__ for op in ops])
-        self.assertNotIn("DropAccessSetOp", [type(op).__name__ for op in ops])
+        self.assertFalse(any(isinstance(op, alembic_ops.DropAccessSetOp) for op in ops))
         self._run(ops)
         self.assertEqual(len(self._helpers_schema()), 1)
 
@@ -1787,7 +1789,7 @@ class AlembicTests(unittest.TestCase):
             {
                 "add_table",
                 "enable_rls",
-                "create_rls_access_set",
+                "create_rls_access_set_view",
                 "create_policy",
                 "check_rls_access_set_owners",
             },
@@ -1797,7 +1799,7 @@ class AlembicTests(unittest.TestCase):
         self.assertEqual(diffs(first), set())
         # Restricting team_staff rewrites doc's policy, dropping its view.
         self.assertLessEqual(
-            {"create_policy", "drop_policy", "drop_rls_access_set"},
+            {"create_policy", "drop_policy", "drop_rls_access_set_view"},
             diffs(self._path_models(True, True)),
         )
         # A table that no longer declares policies has RLS disabled.
@@ -1904,7 +1906,10 @@ class AlembicTests(unittest.TestCase):
         ]
         self.assertEqual(
             kinds,
-            [("CreateAccessSetOp", "VIEW"), ("DropAccessSetOp", "FUNCTION")],
+            [
+                ("CreateAccessSetViewOp", "VIEW"),
+                ("DropAccessSetFunctionOp", "FUNCTION"),
+            ],
         )
         # The view owners are checked last, once RLS is set.
         self.assertIsInstance(ops[-1], alembic_ops.CheckAccessSetOwnersOp)
