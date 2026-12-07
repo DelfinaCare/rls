@@ -418,8 +418,9 @@ class AccessSet:
 
         ``parallel_safe`` (function strategy only) declares the function
         ``PARALLEL SAFE``, so that parallel workers may call it; only set it
-        if every function the query calls is parallel safe (Postgres does
-        not check).  By default it is ``PARALLEL RESTRICTED``: queries using
+        if every function the query calls is parallel safe, and so is every
+        function the policies of the tables it reads call (unless
+        ``security_definer`` bypasses them): Postgres does not check.  By default it is ``PARALLEL RESTRICTED``: queries using
         it can still be parallel, but it runs in the leader.
         """
         strategy = Strategy(strategy)
