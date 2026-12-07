@@ -1,5 +1,7 @@
 import os
 import typing
+import warnings
+import weakref
 
 import sqlalchemy as sa
 from alembic import autogenerate
@@ -13,6 +15,18 @@ from . import policy
 
 SUPPRESS_ALEMBIC_GENERATION_ENV_VAR = "RLS_SUPPRESS_ALEMBIC_GENERATION"
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+class ExcludedTablePoliciesWarning(UserWarning):
+    """An autogenerate run's filters (``include_name``/``include_object``)
+    left out a table whose declared policies differ from the database."""
+
+
+# The tables each autogenerate run compared, as (schema, name), so that the
+# ones its filters left out can be checked once it has compared them all.
+_COMPARED: weakref.WeakKeyDictionary[
+    autogenerate_api.AutogenContext, set[tuple[str | None, str]]
+] = weakref.WeakKeyDictionary()
 
 
 def alembic_generation_suppressed() -> bool:
@@ -745,6 +759,7 @@ def compare_table_level(
         return
     connection = autogen_context.connection
     assert connection is not None, "RLS autogenerate requires a database connection"
+    _COMPARED.setdefault(autogen_context, set()).add((schemaname, tablename))
     if metadata_table is None:
         # The table is being dropped, which also drops its policies.  They
         # are still dropped explicitly first, since they may read other
@@ -1173,6 +1188,7 @@ def reorder_policy_operations(
     """
     if alembic_generation_suppressed():
         return
+    _warn_about_excluded_tables(autogen_context)
     top_level = upgrade_ops.ops
     changes_schema = any(
         not isinstance(op, migrate_ops.ModifyTableOps)
@@ -1228,6 +1244,57 @@ def reorder_policy_operations(
         + function_drops
         + owner_check
     )
+
+
+def _warn_about_excluded_tables(
+    autogen_context: autogenerate_api.AutogenContext,
+) -> None:
+    """Warn about the tables of the metadata that this run's filters left
+    out although their declared policies differ from the database.
+
+    A path policy is written from the declarations of the tables its path
+    reads (a table left out, or read through a view, because their policies
+    prove it changes nothing), so a run that restricts one of those tables
+    may also need to rewrite it; leaving its table out of the run keeps the
+    old one, proven against the old declarations.  Policy names end with a
+    hash of their whole definition, so a stale one shows as another name.
+    """
+    connection = autogen_context.connection
+    if connection is None:
+        return
+    compared = _COMPARED.pop(autogen_context, set())
+    for metadata in _metadatas(autogen_context):
+        if "rls_policies" not in metadata.info:
+            continue
+        for fullname, declared in policy.resolved_policies(metadata).items():
+            table = metadata.tables.get(fullname)
+            if table is None or not declared:
+                continue
+            if (table.schema, table.name) in compared:
+                continue
+            if not check_table_exists(connection, table.schema, table.name):
+                continue
+            external = {
+                p.name for p in declared if isinstance(p, policy.ExternalPolicy)
+            }
+            wanted = {p.name for p in declared} - external
+            installed = {
+                p.name for p in check_rls_policies(connection, table.schema, table.name)
+            } - external
+            if wanted == installed:
+                continue
+            warnings.warn(
+                f"Table {fullname!r} is left out of this autogenerate run by "
+                "its include_object/include_name filters, but its declared RLS "
+                f"policies differ from the database (missing: "
+                f"{sorted(wanted - installed)}, not declared: "
+                f"{sorted(installed - wanted)}). A path policy depends on the "
+                "declarations of the tables its path reads, so a change to them "
+                "can require rewriting it; include the table, or autogenerate "
+                "without the filter.",
+                ExcludedTablePoliciesWarning,
+                stacklevel=2,
+            )
 
 
 class _PolicyOp(alembic_operations.MigrateOperation):
