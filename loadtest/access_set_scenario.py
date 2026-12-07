@@ -2,30 +2,32 @@
 
 Shared by the access set load test (``loadtest/access_sets.py``) and
 the equivalence tests (``test/test_access_set_db.py``).  The shapes
-follow a care platform: patients (``account``) belong to practices, staff
-(``provider``) work at practices, a linked account (e.g. a partner) reaches
-one patient through ``account_linkage`` with per-resource permissions, and
-accounts can be grouped in chains (e.g. a family)::
+follow a care platform.  Its nouns are its tables' names: an *account*
+belongs to practices; a *provider* works at practices,
+and is either an ``admin`` or a ``clinician`` (its ``provider_type``); a
+*linked account* (e.g. a partner) acts for one account through
+``account_linkage``, with per-resource permissions; and accounts can be
+grouped in *account chains* (e.g. a family)::
 
     practice
-    provider_practice (provider_id, practice_id)    staff memberships
-    user_practice     (account_id, practice_id)     patient memberships
-    provider          (id)                          staff
-    account           (id, guide_id -> provider)    patients
-    account_linkage   (id, account_id)              a linked account
+    provider_practice (provider_id, practice_id)     the practices of a provider
+    account_practice  (account_id, practice_id)      the practices of an account
+    provider          (id)                           providers
+    account           (id, guide_id -> provider)     accounts, with a guide
+    account_linkage   (id, account_id)               linked accounts
     linked_account_permissions (account_linkage_id, account_id, resource, can_write)
-    account_chain     (id, account_ids int[])       GIN-indexed groups
-    note              (id, account_id)              patient data
+    account_chain     (id, account_ids int[])        GIN-indexed groups
+    note              (id, account_id)               data of an account
 
-Context values: ``account_id`` (a patient), ``provider_id`` and
-``provider_type`` (staff; ``admin`` reads everything), ``account_linkage_id``
-(a linked account) and ``bypass_rls``.
+Context values: ``account_id`` (an account), ``provider_id`` and
+``provider_type`` (a provider; an ``admin`` reads everything),
+``account_linkage_id`` (a linked account) and ``bypass_rls``.
 
 Every table has the policies such a platform has, OR'd together: an owner
-policy, ``admin`` read, and, for patient data, the patient's staff
-(``provider``), linked account read and write, and account chain read.
-``provider`` also has ``assigned_guide``: patients can read their guide.
-These read ``user_practice``, ``provider_practice``, ``account_linkage``,
+policy, ``admin`` read, and, for an account's data, the providers at the
+account's practices, linked account read and write, and account chain read.
+``provider`` also has ``assigned_guide``: an account reads its guide.
+These read ``account_practice``, ``provider_practice``, ``account_linkage``,
 ``linked_account_permissions``, ``account_chain`` and ``account``, whose
 own policies read further tables, so Postgres plans a tree of subqueries
 for every statement.
@@ -44,7 +46,7 @@ cross-table policies:
     Access sets with ``Strategy.view``, owned by the role that creates
     them (here a superuser, which is not subject to RLS).
 ``mixed``
-    ``Strategy.view`` for the large set (``provider_patients``),
+    ``Strategy.view`` for the large set (``provider_accounts``),
     ``Strategy.function`` for the others.
 ``auto``
     The relationship rules declared with ``Policy.from_path`` /
@@ -113,7 +115,7 @@ def _t(name: str, *columns: str, array: str | None = None) -> sa.TableClause:
 T_PROVIDER = _t("provider", "id")
 T_ACCOUNT = _t("account", "id", "guide_id")
 T_PROVIDER_PRACTICE = _t("provider_practice", "provider_id", "practice_id")
-T_USER_PRACTICE = _t("user_practice", "account_id", "practice_id")
+T_ACCOUNT_PRACTICE = _t("account_practice", "account_id", "practice_id")
 T_LINKAGE = _t("account_linkage", "id", "account_id")
 T_PERMISSIONS = sa.table(
     "linked_account_permissions",
@@ -134,8 +136,8 @@ class Rules:
     boolean expression.
     """
 
-    staff_practices: typing.Callable[[sa.ColumnElement], sa.ColumnElement]
-    provider_patients: typing.Callable[[sa.ColumnElement], sa.ColumnElement]
+    current_provider_practices: typing.Callable[[sa.ColumnElement], sa.ColumnElement]
+    provider_accounts: typing.Callable[[sa.ColumnElement], sa.ColumnElement]
     linked_accounts: typing.Callable[[sa.ColumnElement], sa.ColumnElement]
     linked_writable: typing.Callable[[str, sa.ColumnElement], sa.ColumnElement]
     assigned_guides: typing.Callable[[sa.ColumnElement], sa.ColumnElement]
@@ -154,15 +156,15 @@ def _outer(col: sa.ColumnElement) -> sa.ColumnElement:
 
 def _baseline_rules() -> Rules:
     """The rules written as gaia wrote them, as correlated EXISTS."""
-    up, pp = T_USER_PRACTICE, T_PROVIDER_PRACTICE
+    up, pp = T_ACCOUNT_PRACTICE, T_PROVIDER_PRACTICE
 
-    def staff_practices(col: sa.ColumnElement) -> sa.ColumnElement:
+    def current_provider_practices(col: sa.ColumnElement) -> sa.ColumnElement:
         col = _outer(col)
         return sa.exists().where(
             pp.c.practice_id == col, pp.c.provider_id == _setting(PROVIDER_ID)
         )
 
-    def provider_patients(col: sa.ColumnElement) -> sa.ColumnElement:
+    def provider_accounts(col: sa.ColumnElement) -> sa.ColumnElement:
         col = _outer(col)
         return (
             sa.select(sa.literal_column("1"))
@@ -202,8 +204,8 @@ def _baseline_rules() -> Rules:
         )
 
     return Rules(
-        staff_practices,
-        provider_patients,
+        current_provider_practices,
+        provider_accounts,
         linked_accounts,
         linked_writable,
         assigned_guides,
@@ -226,7 +228,7 @@ def _access_set_rules(variant: str) -> Rules:
             case "view":
                 return {"strategy": access_set.Strategy.view}
             case "mixed":
-                large = name == "provider_patients"
+                large = name == "provider_accounts"
                 return {
                     "strategy": access_set.Strategy.view
                     if large
@@ -234,24 +236,24 @@ def _access_set_rules(variant: str) -> Rules:
                 }
         raise ValueError(f"Unknown variant {variant!r}")
 
-    up, pp = T_USER_PRACTICE, T_PROVIDER_PRACTICE
-    staff_practices = access_set.AccessSet.from_sqla(
-        "staff_practices",
+    up, pp = T_ACCOUNT_PRACTICE, T_PROVIDER_PRACTICE
+    current_provider_practices = access_set.AccessSet.from_sqla(
+        "current_provider_practices",
         lambda provider: sa.select(pp.c.practice_id).where(
             pp.c.provider_id == provider
         ),
         [PROVIDER_ID],
-        **options("staff_practices"),
+        **options("current_provider_practices"),
     )
-    provider_patients = access_set.AccessSet.from_sqla(
-        "provider_patients",
+    provider_accounts = access_set.AccessSet.from_sqla(
+        "provider_accounts",
         lambda provider: (
             sa.select(up.c.account_id)
             .select_from(up.join(pp, pp.c.practice_id == up.c.practice_id))
             .where(pp.c.provider_id == provider)
         ),
         [PROVIDER_ID],
-        **options("provider_patients"),
+        **options("provider_accounts"),
     )
     linked_accounts = access_set.AccessSet.from_sqla(
         "linked_accounts",
@@ -293,8 +295,8 @@ def _access_set_rules(variant: str) -> Rules:
         **options("chain_accounts"),
     )
     return Rules(
-        staff_practices.contains,
-        provider_patients.contains,
+        current_provider_practices.contains,
+        provider_accounts.contains,
         linked_accounts.contains,
         lambda resource, col: writable[resource].contains(col),
         assigned_guides.contains,
@@ -317,15 +319,15 @@ def _admin_read() -> policy.Policy:
     )
 
 
-def _patient_data_policies(
+def _account_data_policies(
     table: sa.TableClause, account_col: str, resource: str, rules: Rules
 ) -> list[policy.Policy]:
-    """Owner, admin, staff, linked account and account chain policies."""
+    """Owner, admin, provider, linked account and account chain policies."""
     col = table.c[account_col]
     return [
         _p("owner", lambda a: col == a, [ACCOUNT_ID]),
         _admin_read(),
-        _p("provider", lambda: rules.provider_patients(col), []),
+        _p("provider", lambda: rules.provider_accounts(col), []),
         _p(
             "linked_read",
             lambda: rules.linked_accounts(col),
@@ -355,7 +357,7 @@ def _path_policies(
     rules: Rules,
     strategy: access_set.Strategy | None,
 ) -> list[typing.Any]:
-    """The policies of _patient_data_policies, with the relationship rules
+    """The policies of _account_data_policies, with the relationship rules
     declared as paths (``to_account`` leads from the table to its account)."""
     col = table.c[account_col]
     path = functools.partial(policy.Policy.from_path, strategy=strategy)
@@ -367,7 +369,7 @@ def _path_policies(
         path(
             *to_account,
             "practices",
-            "staff",
+            "providers",
             condition_arg=PROVIDER_ID,
             name="provider",
         ),
@@ -410,7 +412,7 @@ def build(variant: str) -> type[orm.DeclarativeBase]:
     class Practice(Base):
         __tablename__ = "practice"
         id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
-        staff: orm.Mapped[list[Provider]] = orm.relationship(
+        providers: orm.Mapped[list[Provider]] = orm.relationship(
             secondary="provider_practice", viewonly=True
         )
         __rls_policies__: typing.ClassVar = [
@@ -461,7 +463,7 @@ def build(variant: str) -> type[orm.DeclarativeBase]:
         ]
 
     class UserPractice(Base):
-        __tablename__ = "user_practice"
+        __tablename__ = "account_practice"
         account_id: orm.Mapped[int] = fk("account.id", primary_key=True)
         practice_id: orm.Mapped[int] = fk("practice.id", primary_key=True, index=True)
         account: orm.Mapped[Account] = orm.relationship(viewonly=True)
@@ -470,15 +472,23 @@ def build(variant: str) -> type[orm.DeclarativeBase]:
             [
                 path("account", condition_arg=ACCOUNT_ID, name="owner"),
                 _admin_read(),
-                path("practice", "staff", condition_arg=PROVIDER_ID, name="provider"),
+                path(
+                    "practice", "providers", condition_arg=PROVIDER_ID, name="provider"
+                ),
             ]
             if auto
             else [
-                _p("owner", lambda a: T_USER_PRACTICE.c.account_id == a, [ACCOUNT_ID]),
+                _p(
+                    "owner",
+                    lambda a: T_ACCOUNT_PRACTICE.c.account_id == a,
+                    [ACCOUNT_ID],
+                ),
                 _admin_read(),
                 _p(
                     "provider",
-                    lambda: rules.staff_practices(T_USER_PRACTICE.c.practice_id),
+                    lambda: rules.current_provider_practices(
+                        T_ACCOUNT_PRACTICE.c.practice_id
+                    ),
                     [],
                 ),
             ]
@@ -489,13 +499,13 @@ def build(variant: str) -> type[orm.DeclarativeBase]:
         id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
         guide_id: orm.Mapped[int | None] = fk("provider.id", index=True)
         practices: orm.Mapped[list[Practice]] = orm.relationship(
-            secondary="user_practice", viewonly=True
+            secondary="account_practice", viewonly=True
         )
         linkages: orm.Mapped[list[AccountLinkage]] = orm.relationship(viewonly=True)
         __rls_policies__: typing.ClassVar = (
             _path_policies((), T_ACCOUNT, "id", "account", rules, strategy)
             if auto
-            else _patient_data_policies(T_ACCOUNT, "id", "account", rules)
+            else _account_data_policies(T_ACCOUNT, "id", "account", rules)
         )
 
     class AccountLinkage(Base):
@@ -511,7 +521,7 @@ def build(variant: str) -> type[orm.DeclarativeBase]:
                 path(
                     "account",
                     "practices",
-                    "staff",
+                    "providers",
                     condition_arg=PROVIDER_ID,
                     name="provider",
                 ),
@@ -523,7 +533,7 @@ def build(variant: str) -> type[orm.DeclarativeBase]:
                 _admin_read(),
                 _p(
                     "provider",
-                    lambda: rules.provider_patients(T_LINKAGE.c.account_id),
+                    lambda: rules.provider_accounts(T_LINKAGE.c.account_id),
                     [],
                 ),
             ]
@@ -545,7 +555,7 @@ def build(variant: str) -> type[orm.DeclarativeBase]:
                 path(
                     "account",
                     "practices",
-                    "staff",
+                    "providers",
                     condition_arg=PROVIDER_ID,
                     name="provider",
                 ),
@@ -561,7 +571,7 @@ def build(variant: str) -> type[orm.DeclarativeBase]:
                 _admin_read(),
                 _p(
                     "provider",
-                    lambda: rules.provider_patients(T_PERMISSIONS.c.account_id),
+                    lambda: rules.provider_accounts(T_PERMISSIONS.c.account_id),
                     [],
                 ),
             ]
@@ -596,7 +606,7 @@ def build(variant: str) -> type[orm.DeclarativeBase]:
         __rls_policies__: typing.ClassVar = (
             _path_policies(("account",), T_NOTE, "account_id", "note", rules, strategy)
             if auto
-            else _patient_data_policies(T_NOTE, "account_id", "note", rules)
+            else _account_data_policies(T_NOTE, "account_id", "note", rules)
         )
 
     models = (
@@ -619,7 +629,7 @@ TABLE_KEYS = {
     "practice": ("id",),
     "provider": ("id",),
     "provider_practice": ("provider_id", "practice_id"),
-    "user_practice": ("account_id", "practice_id"),
+    "account_practice": ("account_id", "practice_id"),
     "account": ("id",),
     "account_linkage": ("id",),
     "linked_account_permissions": ("account_linkage_id", "account_id", "resource"),
@@ -649,10 +659,10 @@ class Sizes:
 
 
 # Provider 1 works at every practice (a large set); provider 5 at one or two.
-BIG_STAFF = 1
-STAFF = 5
+BIG_PROVIDER = 1
+PROVIDER = 5
 ADMIN = 3
-PATIENT = 81  # in the chain (80, 81, 82)
+ACCOUNT = 81  # in the chain (80, 81, 82)
 LINKAGE = 7  # links to account 67
 
 
@@ -662,12 +672,15 @@ def sessions() -> dict[str, dict[str, str]]:
         "unset": {},
         "bypass": {"bypass_rls": "true"},
         "admin": {"provider_id": str(ADMIN), "provider_type": "admin"},
-        "staff": {"provider_id": str(STAFF), "provider_type": "staff"},
-        "big_staff": {"provider_id": str(BIG_STAFF), "provider_type": "staff"},
-        "patient": {"account_id": str(PATIENT)},
+        "provider": {"provider_id": str(PROVIDER), "provider_type": "clinician"},
+        "big_provider": {
+            "provider_id": str(BIG_PROVIDER),
+            "provider_type": "clinician",
+        },
+        "account": {"account_id": str(ACCOUNT)},
         "linked": {"account_linkage_id": str(LINKAGE)},
-        "patient_linked": {
-            "account_id": str(PATIENT),
+        "account_linked": {
+            "account_id": str(ACCOUNT),
             "account_linkage_id": str(LINKAGE),
         },
     }
@@ -683,7 +696,7 @@ def seed(connection: sa.Connection, sizes: Sizes) -> None:
             f"FROM generate_series(1, {sizes.providers}) g"
         ),
         # Every provider at one practice, every third at a second one, and
-        # the big staff member at all of them.
+        # the big provider at all of them.
         (
             f"INSERT INTO provider_practice SELECT g, 1 + g % {p} "
             f"FROM generate_series(2, {sizes.providers}) g"
@@ -693,7 +706,7 @@ def seed(connection: sa.Connection, sizes: Sizes) -> None:
             f"FROM generate_series(3, {sizes.providers}, 3) g"
         ),
         (
-            f"INSERT INTO provider_practice SELECT {BIG_STAFF}, g "
+            f"INSERT INTO provider_practice SELECT {BIG_PROVIDER}, g "
             f"FROM generate_series(1, {p}) g"
         ),
         # A tenth of the accounts have no guide.
@@ -701,9 +714,9 @@ def seed(connection: sa.Connection, sizes: Sizes) -> None:
             f"INSERT INTO account SELECT g, CASE WHEN g % 10 = 0 THEN NULL "
             f"ELSE 2 + g % {sizes.providers - 1} END FROM generate_series(1, {n}) g"
         ),
-        f"INSERT INTO user_practice SELECT g, 1 + g % {p} FROM generate_series(1, {n}) g",
+        f"INSERT INTO account_practice SELECT g, 1 + g % {p} FROM generate_series(1, {n}) g",
         (
-            f"INSERT INTO user_practice SELECT g, 1 + (g + 3) % {p} "
+            f"INSERT INTO account_practice SELECT g, 1 + (g + 3) % {p} "
             f"FROM generate_series(7, {n}, 7) g"
         ),
         (

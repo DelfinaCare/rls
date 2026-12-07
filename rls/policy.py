@@ -631,10 +631,10 @@ class Policy(pydantic.BaseModel):
         """Declare a policy that follows a path of relationships to the row
         whose primary key is a context value.
 
-        ``Policy.from_path("account", "practices", "staff",
-        condition_arg=staff_id)`` on ``Note`` makes a note accessible when its
-        account belongs to a practice whose staff includes the staff member
-        whose id is the context value ``staff_id``.
+        ``Policy.from_path("account", "practices", "providers",
+        condition_arg=provider_id)`` on ``Note`` makes a note accessible when
+        its account belongs to a practice where the provider whose id is the
+        context value ``provider_id`` works.
         Each name is a relationship of the model the previous one leads to.
         The last model's primary key is compared with the context value, or
         its ``column`` if given: on ``Book``, whose ``author`` relationship

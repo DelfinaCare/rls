@@ -1,6 +1,6 @@
 """Access sets: cross-table policy subqueries scoped to the session.
 
-A policy such as "staff can see the rows of their practices' patients" reads
+A policy such as "providers can see the rows of their practices' patients" reads
 other tables, and Postgres applies those tables' own policies inside the
 policy's subquery, recursively.  Every statement on the table then plans that
 whole tree, which can take far longer than running the statement.

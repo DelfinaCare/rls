@@ -20,7 +20,7 @@ marks a variant that differs with ``≠``.
 
     python -m loadtest.access_sets
     python -m loadtest.access_sets --accounts 100000 --variants baseline function view
-    python -m loadtest.access_sets --accounts 10000 --explain account.update_point staff function
+    python -m loadtest.access_sets --accounts 10000 --explain account.update_point provider function
 
 It starts a throwaway Postgres (``testing.postgresql``) unless ``--url`` is
 given (an empty database and a superuser; never a shared database).
@@ -41,11 +41,11 @@ from loadtest import access_set_scenario as scenario
 SESSIONS = (
     "bypass",
     "admin",
-    "staff",
-    "big_staff",
-    "patient",
+    "provider",
+    "big_provider",
+    "account",
     "linked",
-    "patient_linked",
+    "account_linked",
 )
 
 # Queries by name: (SQL with :target, is a write).  :target is an account
@@ -90,26 +90,26 @@ class Result:
 
 def _targets(connection: sa.Connection) -> dict[str, int]:
     """An account each session type can see."""
-    staff_patient = connection.execute(
+    provider_account = connection.execute(
         sa.text(
-            "SELECT min(up.account_id) FROM user_practice up "
+            "SELECT min(up.account_id) FROM account_practice up "
             "JOIN provider_practice pp ON pp.practice_id = up.practice_id "
             "WHERE pp.provider_id = :p"
         ),
-        {"p": scenario.STAFF},
+        {"p": scenario.PROVIDER},
     ).scalar_one()
-    linked_patient = connection.execute(
+    linked_account = connection.execute(
         sa.text("SELECT account_id FROM account_linkage WHERE id = :l"),
         {"l": scenario.LINKAGE},
     ).scalar_one()
     return {
         "bypass": 70,
         "admin": 70,
-        "staff": staff_patient,
-        "big_staff": 70,
-        "patient": scenario.PATIENT,
-        "linked": linked_patient,
-        "patient_linked": linked_patient,
+        "provider": provider_account,
+        "big_provider": 70,
+        "account": scenario.ACCOUNT,
+        "linked": linked_account,
+        "account_linked": linked_account,
     }
 
 
@@ -249,7 +249,7 @@ def run_scale(engine: sa.Engine, accounts: int, args: argparse.Namespace) -> Non
         print(explain(engine, query, session, targets[session]))
         return
 
-    insert_accounts = [1, scenario.PATIENT, targets["linked"], targets["staff"], 70]
+    insert_accounts = [1, scenario.ACCOUNT, targets["linked"], targets["provider"], 70]
     expected: dict[str, typing.Any] = {}
     results: dict[str, dict[tuple[str, str], Result]] = {}
     differs: dict[str, bool] = {}

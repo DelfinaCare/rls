@@ -295,12 +295,12 @@ The join condition is only known once SQLAlchemy has configured the mappers, so 
 
 #### Policy.from_path and Policy.from_primary_key
 
-Most policies that read other tables follow relationships to the row the session's identity points at: a note belongs to an account, which belongs to practices, which have staff, one of whom is the current staff member. `Policy.from_path` declares such a policy by its relationships, which lets the library choose how to write it (see [Access sets](#access-sets) for why that matters):
+Most policies that read other tables follow relationships to the row the session's identity points at: a note belongs to an account, which belongs to practices, which have providers, one of whom is the current provider. `Policy.from_path` declares such a policy by its relationships, which lets the library choose how to write it (see [Access sets](#access-sets) for why that matters):
 
 ```python
-staff_id = ConditionArg(
-    comparator_name="staff_id", type=Integer
-)  # the current staff member
+provider_id = ConditionArg(
+    comparator_name="provider_id", type=Integer
+)  # the current provider
 account_id = ConditionArg(comparator_name="account_id", type=Integer)
 
 
@@ -312,9 +312,13 @@ class Note(Base):
     __rls_policies__ = [
         # notes.account_id = <account_id>
         Policy.from_path("account", condition_arg=account_id, name="owner"),
-        # the account is in a practice whose staff includes the current staff member
+        # the account is in a practice where the current provider works
         Policy.from_path(
-            "account", "practices", "staff", condition_arg=staff_id, name="staff"
+            "account",
+            "practices",
+            "providers",
+            condition_arg=provider_id,
+            name="provider",
         ),
     ]
 
@@ -329,17 +333,17 @@ class Account(Base):
 
 Each name is a relationship of the model the previous one leads to (many-to-one, one-to-many or many-to-many through an association table, each joining on one column). The last model's primary key is compared with the context value, or its `column`: on `Book`, whose `author` relationship leads to `Author`, which has an `owner_id` column, `Policy.from_path("author", condition_arg=owner_id, column="owner_id")` makes a book accessible when `Author.owner_id` equals the context value `owner_id`. With no path, the table's own primary key (`from_primary_key`) or `column` is compared.
 
-A path policy grants what the subquery you would write by hand grants: the rows from which the path's rows lead to the context value, with every table on the path read under its own policies (unlike `from_relationship(..., condition_arg=...)`, which compares the foreign key alone). Whatever strategy the library chooses, it never grants more (privileges aside, when the table is read through a view owned by another role: see below). A strategy given explicitly is used as is: `strategy=Strategy.view` skips the proof below, so the view reads the tables in between without their policies, and checking that this shows the session nothing they would hide is up to you. The library turns the path into equalities and leaves out tables that only pass a key through, which changes nothing: tables entered and left by their primary key, whose row a foreign key guarantees (an immediate, validated, single-column one) and which the session provably sees, by the same rule as views below (no policies, or no restrictive policy and a permissive one granting every row, `true`, or following the same rest of the path). `notes → accounts → practices → staff` reads only `user_practice ⋈ provider_practice` (practices are readable by everyone), and `Policy.from_path("account", ...)` is just `notes.account_id = <account_id>` when accounts have `Policy.from_primary_key(account_id)`; a restrictive policy on accounts (say, hiding archived ones) keeps the table in the subquery, so it still applies. Then, unless `strategy=` is given:
+A path policy grants what the subquery you would write by hand grants: the rows from which the path's rows lead to the context value, with every table on the path read under its own policies (unlike `from_relationship(..., condition_arg=...)`, which compares the foreign key alone). Whatever strategy the library chooses, it never grants more (privileges aside, when the table is read through a view owned by another role: see below). A strategy given explicitly is used as is: `strategy=Strategy.view` skips the proof below, so the view reads the tables in between without their policies, and checking that this shows the session nothing they would hide is up to you. The library turns the path into equalities and leaves out tables that only pass a key through, which changes nothing: tables entered and left by their primary key, whose row a foreign key guarantees (an immediate, validated, single-column one) and which the session provably sees, by the same rule as views below (no policies, or no restrictive policy and a permissive one granting every row, `true`, or following the same rest of the path). `notes → accounts → practices → providers` reads only `account_practice ⋈ provider_practice` (practices are readable by everyone), and `Policy.from_path("account", ...)` is just `notes.account_id = <account_id>` when accounts have `Policy.from_primary_key(account_id)`; a restrictive policy on accounts (say, hiding archived ones) keeps the table in the subquery, so it still applies. Then, unless `strategy=` is given:
 
 | The path... | Written as | Because |
 |---|---|---|
 | needs no other table | a comparison on the row (`account_id = <value>`) | nothing to look up |
 | reads one table, whose policies (for `SELECT` or `ALL`) only compare its own columns with context values (a `from_path` or `from_primary_key` policy that needs no other table), or which has none | the inline subquery (`EXISTS (SELECT 1 FROM authors WHERE authors.id = books.author_id AND authors.owner_id = <value>)`) | the table's policies add a comparison each, which plans faster than a function or view (0.15 against 0.23 ms in the load test) |
-| yields at most one key per session (every table read is joined toward the context value on a unique column: a linked account's patient) | a `SECURITY INVOKER` function, if the path is provably exact (below) | no planning cost, and a one-key set costs nothing to compute |
-| can yield many keys (the patients of a provider's practices) | a `security_barrier` view, if the path is provably exact (below) | cost independent of the set's size |
+| yields at most one key per session (every table read is joined toward the context value on a unique column: the account a linked account acts for) | a `SECURITY INVOKER` function, if the path is provably exact (below) | no planning cost, and a one-key set costs nothing to compute |
+| can yield many keys (the accounts of a provider's practices) | a `security_barrier` view, if the path is provably exact (below) | cost independent of the set's size |
 | otherwise | the inline subquery, with a `rls.paths.PathPolicyWarning` | correct, without the planning benefit |
 
-A view ignores the policies of the tables it reads (its owner bypasses them, see [ownership](#access-sets)), and a function reads them as the session's role, whereas Postgres evaluates the inline subquery as the owner of a plain view the policy's table is read through. So the library only uses either when that cannot show the session a row those policies hide: every table the view reads must have a permissive `from_path` policy (for `SELECT` or `ALL`, applying to every role the new policy applies to) that follows the same rest of the path to the same context value (the same setting, cast to the same type), and no restrictive or `ExternalPolicy` policy. The helper is granted to the policy's `roles` (or `PUBLIC` for a policy that applies to everyone). A column counts as unique for the one-key rule if it is the primary key or has a unique constraint or a unique index without a `WHERE`; a path that reads a table twice raises `ValueError`. In the example, `user_practice` needs `Policy.from_path("practice", "staff", condition_arg=staff_id)` and `provider_practice` needs `Policy.from_path("staff_member", condition_arg=staff_id)`: then they let the staff member see exactly the rows the view reads. Declare the tables in between with `from_path` to get views; anything else falls back to inline with a warning saying which table blocked it. Privileges are checked too, in some cases more strictly than the subquery: a view returns no keys to a role without table-wide `SELECT` on every table it reads (column grants are not enough, even where they would let the subquery run), and a path that leaves a table out requires `SELECT` on that table's key, in its policy and in its helper alike (a role granted the helper can read it directly). These privilege checks are the session role's: when the policy's table is read through a plain view owned by another role, Postgres checks the inline subquery's privileges as that owner, so a session may get rows the inline policy would refuse with an error; prefer `security_invoker` views over tables with path policies. They cover the tables the path reads, not the tables that those tables' other policies read: when a path leaves out `account`, or reads it through a view, a role that may not read a table one of `account`'s other policies reads gets the rows the proof allows, where the inline subquery would raise a permission error. The rows are the same; only that error is not reproduced. Objects found under a helper's name are only used if their owner is the configured `owner`, an administrator or the role running the migration (names are predictable, so another role could create one first). These proofs read the models' declarations, not the database: they hold under the [assumptions](#assumptions) above, in particular that leaving a table out trusts its foreign key for every row. One more difference, in writes only: a statement that inserts the referenced row in a data-modifying CTE (`WITH a AS (INSERT INTO account ...) INSERT INTO note ...`) passes a policy that left `account` out, while the inline subquery, reading the statement's snapshot, does not see that row; the same rows written by two statements pass both. A table mapped by several classes is never left out nor read by a view. `create_policies_no_commit` also drops the helpers no policy uses any more, in any schema: a view a policy no longer uses (because `auto` now chooses another strategy, say) would otherwise still be granted and return its keys. Alembic autogenerate drops them too.
+A view ignores the policies of the tables it reads (its owner bypasses them, see [ownership](#access-sets)), and a function reads them as the session's role, whereas Postgres evaluates the inline subquery as the owner of a plain view the policy's table is read through. So the library only uses either when that cannot show the session a row those policies hide: every table the view reads must have a permissive `from_path` policy (for `SELECT` or `ALL`, applying to every role the new policy applies to) that follows the same rest of the path to the same context value (the same setting, cast to the same type), and no restrictive or `ExternalPolicy` policy. The helper is granted to the policy's `roles` (or `PUBLIC` for a policy that applies to everyone). A column counts as unique for the one-key rule if it is the primary key or has a unique constraint or a unique index without a `WHERE`; a path that reads a table twice raises `ValueError`. In the example, `account_practice` needs `Policy.from_path("practice", "providers", condition_arg=provider_id)` and `provider_practice` needs `Policy.from_path("provider", condition_arg=provider_id)`: then they let the provider see exactly the rows the view reads. Declare the tables in between with `from_path` to get views; anything else falls back to inline with a warning saying which table blocked it. Privileges are checked too, in some cases more strictly than the subquery: a view raises an error for a role without table-wide `SELECT` on every table it reads (column grants are not enough, even where they would let the subquery run), and a path that leaves a table out requires `SELECT` on that table's key, in its policy and in its helper alike (a role granted the helper can read it directly). These privilege checks are the session role's: when the policy's table is read through a plain view owned by another role, Postgres checks the inline subquery's privileges as that owner, so a session may get rows the inline policy would refuse with an error; prefer `security_invoker` views over tables with path policies. They cover the tables the path reads, not the tables that those tables' other policies read: when a path leaves out `account`, or reads it through a view, a role that may not read a table one of `account`'s other policies reads gets the rows the proof allows, where the inline subquery would raise a permission error. The rows are the same; only that error is not reproduced. Objects found under a helper's name are only used if their owner is the configured `owner`, an administrator or the role running the migration (names are predictable, so another role could create one first). These proofs read the models' declarations, not the database: they hold under the [assumptions](#assumptions) above, in particular that leaving a table out trusts its foreign key for every row. One more difference, in writes only: a statement that inserts the referenced row in a data-modifying CTE (`WITH a AS (INSERT INTO account ...) INSERT INTO note ...`) passes a policy that left `account` out, while the inline subquery, reading the statement's snapshot, does not see that row; the same rows written by two statements pass both. A table mapped by several classes is never left out nor read by a view. `create_policies_no_commit` also drops the helpers no policy uses any more, in any schema: a view a policy no longer uses (because `auto` now chooses another strategy, say) would otherwise still be granted and return its keys. Alembic autogenerate drops them too.
 
 `test/test_path_fuzz.py` checks these claims against the database rather than the code. It is a differential fuzz test: it generates random schemas, path and other policies, rows (including dangling foreign key values the declarations allow), grants and policies left in the database by hand, and then compares the library's policies with hand-written subqueries over every table. Every session must read, update and insert the same rows under both. Half the cases then deploy a later version of the policies (some added, removed, renamed, or restricting a table a path reads) to the same database, and compare again. It checks the library under the [assumptions](#assumptions), which it does not break. A test run covers 40 cases; `RLS_FUZZ_CASES=1000` runs more, and `RLS_FUZZ_SEED` reruns a failing case.
 
@@ -347,21 +351,21 @@ The helpers of policies with the same path are shared, and the policies are reso
 
 #### Access sets
 
-An **access set** is the set of keys that the session's identity (its context values) gives access to: "the ids of the patients of the current provider's practices", "the account this linked account may act for". Many policies are membership tests against such a set: a note is accessible when its `user_id` is in the provider's patients. An `AccessSet` declares the set once, and a policy tests membership with `access_set.contains(column)`.
+An **access set** is the set of keys that the session's identity (its context values) gives access to: "the ids of the patients of the current provider's practices", "the patient a linked account may act for". Many policies are membership tests against such a set: a note is accessible when its `patient_id` is in the provider's patients. An `AccessSet` declares the set once, and a policy tests membership with `access_set.contains(column)`.
 
 Declaring the set, instead of writing its subquery into every policy, does two things:
 
 - **The library chooses how Postgres evaluates it** (the `strategy`, below), and can change that without touching the policies. This matters for performance: a policy whose subquery reads another table also applies that table's policies inside the subquery, recursively, and Postgres plans the whole tree for every statement on the table. In the [load test](loadtest/README.md#access-sets), a one-row `UPDATE` of a table with six permissive policies, three of which read other tables, plans more than 200 subplans: about 8 ms of planning against 2 ms of execution, for every session, including `bypass_rls()` sessions (bypassing is checked when the statement runs, after it is planned). Applications rarely reuse plans (psycopg only prepares a statement after five executions on the same connection), so most statements pay this.
-- **One set serves every policy that uses it**: the provider's patients guard notes, accounts, linkages and permissions alike, and the database object that evaluates the set (a function or a view) is created, granted and changed once. The set is part of the policy declarations; migrations are generated from them, like the policies.
+- **One set serves every policy that uses it**: the provider's patients guard notes, appointments, messages and every other table of patient data alike, and the database object that evaluates the set (a function or a view) is created, granted and changed once. The set is part of the policy declarations; migrations are generated from them, like the policies.
 
 ```python
 import sqlalchemy as sa
 from rls import access_set
 from rls.policy import Command, ConditionArg, Policy
 
-user_practice = sa.table(
-    "user_practice",
-    sa.column("user_id", sa.Integer),
+patient_practice = sa.table(
+    "patient_practice",
+    sa.column("patient_id", sa.Integer),
     sa.column("practice_id", sa.Integer),
 )
 provider_practice = sa.table(
@@ -369,16 +373,16 @@ provider_practice = sa.table(
     sa.column("provider_id", sa.Integer),
     sa.column("practice_id", sa.Integer),
 )
-notes = sa.table("notes", sa.column("user_id", sa.Integer))
+notes = sa.table("notes", sa.column("patient_id", sa.Integer))
 
 # The patients of the current provider's practices.
 provider_patients = access_set.AccessSet.from_sqla(
     "provider_patients",
     query=lambda provider_id: (
-        sa.select(user_practice.c.user_id)
+        sa.select(patient_practice.c.patient_id)
         .join(
             provider_practice,
-            provider_practice.c.practice_id == user_practice.c.practice_id,
+            provider_practice.c.practice_id == patient_practice.c.practice_id,
         )
         .where(provider_practice.c.provider_id == provider_id)
     ),
@@ -392,7 +396,7 @@ class Note(Base):
     ...
     __rls_policies__ = [
         Policy.from_sqla(
-            expr=lambda: provider_patients.contains(notes.c.user_id),
+            expr=lambda: provider_patients.contains(notes.c.patient_id),
             condition_args=[],
             cmd=Command.all,
             name="provider",
@@ -400,15 +404,15 @@ class Note(Base):
     ]
 ```
 
-`query` receives the context values and returns a `SELECT` of one column. `contains` returns an expression that can be combined like any other (`and_`, `or_`, `not_`, built outside the policy's lambda...); it needs a column bound to the policy's table (here through `sa.table`, or `Note.__table__.c.user_id` where the table exists), so it is rendered qualified with the table's name. A policy records the access sets it uses, and `create_policies_no_commit` and Alembic autogenerate create their database objects before the policies (see the [alembic docs](./alembic.md)). Policies that use no access set are unchanged.
+`query` receives the context values and returns a `SELECT` of one column. `contains` returns an expression that can be combined like any other (`and_`, `or_`, `not_`, built outside the policy's lambda...); it needs a column bound to the policy's table (here through `sa.table`, or `Note.__table__.c.patient_id` where the table exists), so it is rendered qualified with the table's name. A policy records the access sets it uses, and `create_policies_no_commit` and Alembic autogenerate create their database objects before the policies (see the [alembic docs](./alembic.md)). Policies that use no access set are unchanged.
 
 The `strategy` decides how the access set is written:
 
 | `Strategy` | Policy | Database object |
 |---|---|---|
-| `inline` | `EXISTS (SELECT 1 FROM <query> ... = notes.user_id)` | none: what you would write by hand |
-| `function` | `coalesce(notes.user_id IN (SELECT rls_access_set_<name>_<hash>()), false)` | `STABLE` SQL function returning the set |
-| `view` | `EXISTS (SELECT 1 FROM rls_access_set_<name>_<hash> WHERE set_key = notes.user_id)` | `security_barrier` view of the set |
+| `inline` | `EXISTS (SELECT 1 FROM <query> ... = notes.patient_id)` | none: what you would write by hand |
+| `function` | `coalesce(notes.patient_id IN (SELECT rls_access_set_<name>_<hash>()), false)` | `STABLE` SQL function returning the set |
+| `view` | `EXISTS (SELECT 1 FROM rls_access_set_<name>_<hash> WHERE set_key = notes.patient_id)` | `security_barrier` view of the set |
 
 - **`function`** computes the set once per statement, in a function planned on its own, so the statement's plan holds one subplan instead of the access set's tree. Planning drops to a fraction of a millisecond. The set is materialized, so its cost grows with its size: it suits sets that are small per session (a linked account's one patient, a provider with a few patients, a provider's few practices) and loses badly on large ones (a provider who sees 100k patients paid 0.2–1 s on every point access set in the load test). By default it is `SECURITY INVOKER`: the tables it reads apply their policies inside it, as in the inline subquery, for the session's role. (When a statement reads the policy's table through a plain view owned by another role, Postgres evaluates the inline subquery as that view's owner instead, so the two can differ; prefer `security_invoker` views over tables with such policies.) That nested tree is planned when the function runs, once per statement, and cheaply, since it is no longer multiplied by the statement's other policies. `security_definer=True` reads the tables with the function owner's privileges instead (see below): only `grant_to` limits who can call it, since the function cannot check its caller's privileges on the tables (a view raises an error for a role without table-wide `SELECT` on the tables it reads).
 - **`view`** is inlined by the planner, so the access set stays a correlated index probe and costs the same at any set size. It reads the tables with the view owner's privileges, and only shrinks the plan if the owner is not subject to their policies; otherwise the whole tree is planned again. Since it reads them with its owner's privileges, it raises an error for a role that may not select from every table its query reads (table-wide `SELECT`: a column grant is not enough; and `USAGE` on its schema), as the inline subquery would (`invalid input syntax for type integer: "permission denied for the tables access set … reads: <role>"`); returning no keys instead would let a negated `contains()` grant every row, and its query may only read tables, directly or through aliases, joins and subqueries: literal SQL (`text`, `literal_column` other than a number), `order_by`/`group_by` by name and other sources in `FROM` (a function, `VALUES`) raise `ValueError`, since their reads cannot be checked. Planning is a few times that of `function` but a fraction of `inline`.
@@ -417,7 +421,7 @@ The `strategy` decides how the access set is written:
 Rules of thumb, which the [load test](loadtest/README.md#access-sets) bears out:
 
 1. Use `function` (`SECURITY INVOKER`) when the set is small for every session: up to a few dozen keys (already ~570 keys cost 1–5 ms per statement in the load test). It needs no privileges, and rows are visible exactly as with the inline subquery.
-2. Use `view` when the set can be large for some sessions (staff of many practices), with an owner that is not subject to RLS on the tables it reads (see below).
+2. Use `view` when the set can be large for some sessions (providers at many practices), with an owner that is not subject to RLS on the tables it reads (see below).
 3. Mix them: the strategy is per access set, and a table's policies can use access sets of both kinds.
 4. `security_definer=True` saves little over `SECURITY INVOKER` (within 0.1 ms for small sets, about 20% for large ones). Consider it only when the tables the function reads have expensive policies of their own.
 
@@ -432,8 +436,8 @@ A `SECURITY DEFINER` function is not checked: if its owner is subject to the pol
 
 A view, or a `SECURITY DEFINER` function, whose owner bypasses RLS on the tables it reads replaces their policies with the access set's own filter. That is only correct if the access set returns nothing the tables' policies would hide from the session:
 
-- **Filter on the session identity those policies compare.** `provider_patients` filters on `provider_practice.provider_id = <provider_id>`, which is what `provider_practice`'s own policy allows a provider to see; joining `user_practice` on it returns the patients of practices the provider belongs to. An access set that filters on anything the session controls but the policies do not check would widen access.
-- **Test it.** Compare what every kind of session (unset, bypass, admin, staff, patient, linked account, ...) can read, update and insert with and without the access set, as `test/test_access_set_db.py` does for every strategy.
+- **Filter on the session identity those policies compare.** `provider_patients` filters on `provider_practice.provider_id = <provider_id>`, which is what `provider_practice`'s own policy allows a provider to see; joining `patient_practice` on it returns the patients of practices the provider belongs to. An access set that filters on anything the session controls but the policies do not check would widen access.
+- **Test it.** Compare what every kind of session (unset, bypass, admin, provider, patient, linked account, ...) can read, update and insert with and without the access set, as `test/test_access_set_db.py` does for every strategy.
 - **Settings are not a security boundary** (see [Goals and threat model](#goals-and-threat-model)): anyone who can use the helper can call it with any settings, as they could set them for any policy. `security_barrier` keeps a caller's own (possibly leaky) functions from seeing the view's rows before its filter. Grant the helper only to the roles that need it with `grant_to` if other roles should not read the keys.
 
 **Grants.** Postgres checks a policy's subqueries with the privileges of the role running the statement, so every role that queries a table with a policy using the access set needs `EXECUTE` on the function or `SELECT` on the view (only for the commands the policy applies to); otherwise the statement fails with "permission denied". `grant_to` (default `["PUBLIC"]`) lists the roles granted that; the function's default `EXECUTE` for `PUBLIC` is revoked first. Because the helper is recreated with its grants whenever it changes, roles created later get access as long as `grant_to` covers them (`PUBLIC` always does).

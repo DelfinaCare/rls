@@ -15,20 +15,28 @@ from rls import policy
 from rls import register
 
 PROVIDER_ID = policy.ConditionArg(comparator_name="provider_id", type=sa.Integer)
-members = sa.table(
-    "members", sa.column("account_id", sa.Integer), sa.column("team_id", sa.Integer)
+team_accounts = sa.table(
+    "team_accounts",
+    sa.column("account_id", sa.Integer),
+    sa.column("team_id", sa.Integer),
 )
-staff = sa.table(
-    "staff", sa.column("provider_id", sa.Integer), sa.column("team_id", sa.Integer)
+team_providers = sa.table(
+    "team_providers",
+    sa.column("provider_id", sa.Integer),
+    sa.column("team_id", sa.Integer),
 )
 notes = sa.table("notes", sa.column("account_id", sa.Integer))
 
 
 def _query(provider: sa.ColumnElement) -> sa.Select:
     return (
-        sa.select(members.c.account_id)
-        .select_from(members.join(staff, staff.c.team_id == members.c.team_id))
-        .where(staff.c.provider_id == provider)
+        sa.select(team_accounts.c.account_id)
+        .select_from(
+            team_accounts.join(
+                team_providers, team_providers.c.team_id == team_accounts.c.team_id
+            )
+        )
+        .where(team_providers.c.provider_id == provider)
     )
 
 
@@ -36,7 +44,7 @@ def _access_set(
     strategy: access_set.Strategy = access_set.Strategy.function, **kw: typing.Any
 ) -> access_set.AccessSet:
     return access_set.AccessSet.from_sqla(
-        "team_patients", _query, [PROVIDER_ID], strategy, **kw
+        "provider_accounts", _query, [PROVIDER_ID], strategy, **kw
     )
 
 
@@ -57,7 +65,7 @@ SETTING = (
 class RenderTests(unittest.TestCase):
     def test_views_check_table_wide_select_on_every_table(self) -> None:
         sql_ = _access_set(access_set.Strategy.view).query_sql
-        for table in ("members", "staff"):
+        for table in ("team_accounts", "team_providers"):
             self.assertIn(
                 f"pg_catalog.has_table_privilege(CAST('{table}' AS regclass), "
                 "'SELECT')",
@@ -72,12 +80,12 @@ class RenderTests(unittest.TestCase):
         queries: dict[str, typing.Callable[[typing.Any], sa.Select]] = {
             "literal": lambda provider: sa.select(
                 sa.literal_column("(SELECT id FROM secret LIMIT 1)", sa.Integer)
-            ).where(staff.c.provider_id == provider),
+            ).where(team_providers.c.provider_id == provider),
             "superscript": lambda provider: sa.select(
                 sa.literal_column("²", sa.Integer)
-            ).where(staff.c.provider_id == provider),
-            "text": lambda provider: sa.select(staff.c.team_id).where(
-                staff.c.provider_id == provider, sa.text("true")
+            ).where(team_providers.c.provider_id == provider),
+            "text": lambda provider: sa.select(team_providers.c.team_id).where(
+                team_providers.c.provider_id == provider, sa.text("true")
             ),
             "text from": lambda provider: (
                 sa.select(sa.column("id", sa.Integer))
@@ -85,8 +93,8 @@ class RenderTests(unittest.TestCase):
                 .where(sa.column("provider_id") == provider)
             ),
             "order by name": lambda provider: (
-                sa.select(staff.c.team_id)
-                .where(staff.c.provider_id == provider)
+                sa.select(team_providers.c.team_id)
+                .where(team_providers.c.provider_id == provider)
                 .order_by("team_id")
                 .limit(1)
             ),
@@ -105,9 +113,13 @@ class RenderTests(unittest.TestCase):
                 )
         # Context values, numbers, functions, aliases, samples and
         # subqueries are fine.
-        alias = staff.alias("s")
-        sample = members.tablesample(sa.func.bernoulli(100))
-        inner = sa.select(staff.c.team_id).where(staff.c.provider_id == 1).subquery()
+        alias = team_providers.alias("s")
+        sample = team_accounts.tablesample(sa.func.bernoulli(100))
+        inner = (
+            sa.select(team_providers.c.team_id)
+            .where(team_providers.c.provider_id == 1)
+            .subquery()
+        )
         accepted = access_set.AccessSet.from_sqla(
             "accepted",
             lambda provider: (
@@ -122,7 +134,7 @@ class RenderTests(unittest.TestCase):
             [PROVIDER_ID],
             access_set.Strategy.view,
         )
-        for table in ("members", "staff"):
+        for table in ("team_accounts", "team_providers"):
             self.assertIn(f"CAST('{table}' AS regclass)", accepted.query_sql)
 
     def test_owner_names_are_read_whatever_they_contain(self) -> None:
@@ -147,11 +159,13 @@ class RenderTests(unittest.TestCase):
     def test_inline_is_a_correlated_exists(self) -> None:
         expr = _policy(_access_set(access_set.Strategy.inline)).expr
         self.assertIn(
-            "EXISTS (SELECT 1 \nFROM members JOIN staff ON staff.team_id = "
-            "members.team_id \nWHERE staff.provider_id = ",
+            "EXISTS (SELECT 1 \nFROM team_accounts JOIN team_providers ON team_providers.team_id = "
+            "team_accounts.team_id \nWHERE team_providers.provider_id = ",
             expr,
         )
-        self.assertTrue(expr.endswith("AND members.account_id = notes.account_id)))"))
+        self.assertTrue(
+            expr.endswith("AND team_accounts.account_id = notes.account_id)))")
+        )
 
     def test_inline_uses_a_derived_table_when_needed(self) -> None:
         """When the key is not a column, or the access set reads a table with the
@@ -167,13 +181,13 @@ class RenderTests(unittest.TestCase):
             [PROVIDER_ID],
             access_set.Strategy.inline,
         )
-        same_table = sa.table("members", sa.column("account_id", sa.Integer))
+        same_table = sa.table("team_accounts", sa.column("account_id", sa.Integer))
         for used, column, alias in (
             (unnested, notes.c.account_id, "rls_access_set_unnested"),
             (
                 _access_set(access_set.Strategy.inline),
                 same_table.c.account_id,
-                "rls_access_set_team_patients",
+                "rls_access_set_provider_accounts",
             ),
         ):
             with self.subTest(alias):
@@ -212,10 +226,12 @@ class RenderTests(unittest.TestCase):
         HAVING or DISTINCT could select other keys, so those queries are
         derived tables."""
         for change in (
-            lambda q: q.order_by(members.c.account_id).limit(1),
+            lambda q: q.order_by(team_accounts.c.account_id).limit(1),
             lambda q: q.offset(1),
-            lambda q: q.group_by(members.c.account_id),
-            lambda q: q.group_by(members.c.account_id).having(sa.func.count() > 1),
+            lambda q: q.group_by(team_accounts.c.account_id),
+            lambda q: q.group_by(team_accounts.c.account_id).having(
+                sa.func.count() > 1
+            ),
             lambda q: q.distinct(),
         ):
             used = access_set.AccessSet.from_sqla(
@@ -231,19 +247,22 @@ class RenderTests(unittest.TestCase):
         self,
     ) -> None:
         other_notes = sa.table("notes", sa.column("account_id"), schema="other")
-        aliased = sa.table("staff", sa.column("team_id")).alias("notes")
-        subquery = sa.select(staff.c.team_id).subquery("notes")
-        cte = sa.select(staff.c.team_id).cte("notes")
+        aliased = sa.table("team_providers", sa.column("team_id")).alias("notes")
+        subquery = sa.select(team_providers.c.team_id).subquery("notes")
+        cte = sa.select(team_providers.c.team_id).cte("notes")
         for name, query in (
             ("schema", lambda p: _query(p).where(other_notes.c.account_id == p)),
             ("alias", lambda p: _query(p).where(aliased.c.team_id == p)),
             (
                 "subquery",
                 lambda p: _query(p).join(
-                    subquery, subquery.c.team_id == members.c.team_id
+                    subquery, subquery.c.team_id == team_accounts.c.team_id
                 ),
             ),
-            ("cte", lambda p: _query(p).join(cte, cte.c.team_id == members.c.team_id)),
+            (
+                "cte",
+                lambda p: _query(p).join(cte, cte.c.team_id == team_accounts.c.team_id),
+            ),
         ):
             with self.subTest(name):
                 used = access_set.AccessSet.from_sqla(
@@ -260,8 +279,8 @@ class RenderTests(unittest.TestCase):
         used = access_set.AccessSet.from_sqla(
             "keys",
             lambda p: sa.select(
-                sa.func.abs(members.c.account_id, type_=sa.Integer)
-            ).where(members.c.team_id == p),
+                sa.func.abs(team_accounts.c.account_id, type_=sa.Integer)
+            ).where(team_accounts.c.team_id == p),
             [PROVIDER_ID],
             access_set.Strategy.inline,
         )
@@ -274,27 +293,31 @@ class RenderTests(unittest.TestCase):
         )
 
     def test_anonymous_aliases_count_as_collisions(self) -> None:
-        """staff.alias() renders as staff_1, only known once compiled: a
+        """team_providers.alias() renders as team_providers_1, only known once compiled: a
         policy table of that name would capture the key's reference."""
-        anonymous = staff.alias()
+        anonymous = team_providers.alias()
         used = access_set.AccessSet.from_sqla(
             "anon",
             lambda p: (
-                sa.select(members.c.account_id)
+                sa.select(team_accounts.c.account_id)
                 .select_from(
-                    members.join(anonymous, anonymous.c.team_id == members.c.team_id)
+                    team_accounts.join(
+                        anonymous, anonymous.c.team_id == team_accounts.c.team_id
+                    )
                 )
                 .where(anonymous.c.provider_id == p)
             ),
             [PROVIDER_ID],
             access_set.Strategy.inline,
         )
-        staff_1 = sa.table("staff_1", sa.column("account_id", sa.Integer))
-        sql_text = str(used.contains(staff_1.c.account_id).compile())
-        self.assertIn("JOIN staff AS staff_1", sql_text)
+        team_providers_1 = sa.table(
+            "team_providers_1", sa.column("account_id", sa.Integer)
+        )
+        sql_text = str(used.contains(team_providers_1.c.account_id).compile())
+        self.assertIn("JOIN team_providers AS team_providers_1", sql_text)
         self.assertIn(
             ") AS rls_access_set_anon \nWHERE "
-            "rls_access_set_anon.set_key = staff_1.account_id",
+            "rls_access_set_anon.set_key = team_providers_1.account_id",
             sql_text,
         )
 
@@ -306,15 +329,15 @@ class RenderTests(unittest.TestCase):
             (
                 "text",
                 lambda p: (
-                    sa.select(members.c.account_id)
-                    .select_from(members, hidden)
-                    .where(members.c.team_id == p)
+                    sa.select(team_accounts.c.account_id)
+                    .select_from(team_accounts, hidden)
+                    .where(team_accounts.c.team_id == p)
                 ),
             ),
             (
                 "literal_column",
-                lambda p: sa.select(members.c.account_id).where(
-                    members.c.team_id == p,
+                lambda p: sa.select(team_accounts.c.account_id).where(
+                    team_accounts.c.team_id == p,
                     sa.literal_column("EXISTS (SELECT 1 FROM note_keys AS notes)"),
                 ),
             ),
@@ -333,8 +356,8 @@ class RenderTests(unittest.TestCase):
         plain = access_set.AccessSet.from_sqla(
             "plain",
             lambda p: (
-                sa.select(members.c.account_id)
-                .where(members.c.team_id == p)
+                sa.select(team_accounts.c.account_id)
+                .where(team_accounts.c.team_id == p)
                 .limit(sa.literal_column("1"))
             ),
             [PROVIDER_ID],
@@ -349,8 +372,8 @@ class RenderTests(unittest.TestCase):
         used = access_set.AccessSet.from_sqla(
             long,
             lambda p: sa.select(
-                sa.func.abs(members.c.account_id, type_=sa.Integer)
-            ).where(members.c.team_id == p),
+                sa.func.abs(team_accounts.c.account_id, type_=sa.Integer)
+            ).where(team_accounts.c.team_id == p),
             [PROVIDER_ID],
             access_set.Strategy.inline,
         )
@@ -384,7 +407,7 @@ class RenderTests(unittest.TestCase):
 
     def test_views_check_usage_on_the_schemas_they_read(self) -> None:
         sql_text = _access_set(access_set.Strategy.view).query_sql
-        for table in ("members", "staff"):
+        for table in ("team_accounts", "team_providers"):
             self.assertIn(
                 "pg_catalog.has_schema_privilege((SELECT pg_catalog.pg_class.relnamespace "
                 "\nFROM pg_catalog.pg_class \nWHERE pg_catalog.pg_class.oid = "
@@ -483,8 +506,8 @@ class PolicyIntegrationTests(unittest.TestCase):
             _access_set(grant_to=["app"]),
             _access_set(schema="other"),
             access_set.AccessSet.from_sqla(
-                "team_patients",
-                lambda p: _query(p).where(members.c.account_id > 0),
+                "provider_accounts",
+                lambda p: _query(p).where(team_accounts.c.account_id > 0),
                 [PROVIDER_ID],
             ),
         ]
@@ -570,7 +593,7 @@ class DDLTests(unittest.TestCase):
                 f"CREATE FUNCTION {ddl.name}() RETURNS SETOF INTEGER LANGUAGE sql "
                 "STABLE PARALLEL RESTRICTED SET search_path = pg_catalog, pg_temp\n"
                 "BEGIN ATOMIC\nSELECT rls_access_set_keys.set_key \n"
-                "FROM (SELECT members.account_id AS set_key"
+                "FROM (SELECT team_accounts.account_id AS set_key"
             )
         )
         self.assertNotIn("SECURITY DEFINER", create)
@@ -614,7 +637,7 @@ class DDLTests(unittest.TestCase):
             ddl.create[0].startswith(
                 f"CREATE VIEW {ddl.name} (set_key) WITH (security_barrier) AS\n"
                 "SELECT rls_access_set_keys.set_key \n"
-                "FROM (SELECT members.account_id AS set_key"
+                "FROM (SELECT team_accounts.account_id AS set_key"
             )
         )
         self.assertIn(f"'{ddl.name}'::regclass", ddl.create[1])
@@ -696,7 +719,7 @@ class ValidationTests(unittest.TestCase):
                 ValueError,
                 "no condition_args",
                 lambda: access_set.AccessSet.from_sqla(
-                    "x", lambda: sa.select(members.c.account_id), []
+                    "x", lambda: sa.select(team_accounts.c.account_id), []
                 ),
             ),
             (
@@ -704,7 +727,9 @@ class ValidationTests(unittest.TestCase):
                 "exactly one column",
                 lambda: access_set.AccessSet.from_sqla(
                     "x",
-                    lambda p: sa.select(members.c.account_id, members.c.team_id),
+                    lambda p: sa.select(
+                        team_accounts.c.account_id, team_accounts.c.team_id
+                    ),
                     [PROVIDER_ID],
                 ),
             ),
@@ -712,7 +737,7 @@ class ValidationTests(unittest.TestCase):
                 TypeError,
                 "must return a sqlalchemy Select",
                 lambda: access_set.AccessSet.from_sqla(
-                    "x", lambda p: members.c.account_id == p, [PROVIDER_ID]
+                    "x", lambda p: team_accounts.c.account_id == p, [PROVIDER_ID]
                 ),
             ),
             (
@@ -738,7 +763,7 @@ class ValidationTests(unittest.TestCase):
                 lambda: access_set.AccessSet.from_sqla(
                     "outer",
                     lambda p: _query(p).where(
-                        _access_set().contains(members.c.account_id)
+                        _access_set().contains(team_accounts.c.account_id)
                     ),
                     [PROVIDER_ID],
                 ),

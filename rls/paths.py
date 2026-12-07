@@ -12,10 +12,10 @@ path, each read under its own policies, would. Then:
 - **no table left**: the policy compares a column of the row itself
   (``account_id = <context value>``);
 - **at most one key per session** (every table left is joined toward the
-  context value on a unique column, e.g. a patient's guide, a linked
-  account's patient): a ``SECURITY INVOKER`` function (``Strategy.function``),
+  context value on a unique column, e.g. an account's guide, the account a
+  linked account acts for): a ``SECURITY INVOKER`` function (``Strategy.function``),
   which removes the planning cost;
-- **possibly many keys** (e.g. the patients of a provider's practices): a
+- **possibly many keys** (e.g. the accounts of a provider's practices): a
   ``security_barrier`` view (``Strategy.view``), whose cost does not grow
   with the set.
 

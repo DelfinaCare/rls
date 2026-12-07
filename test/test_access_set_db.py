@@ -80,19 +80,19 @@ class EquivalenceTests(unittest.TestCase):
         self.assertEqual(e["bypass"]["account.select"][0], SIZES.accounts)
         self.assertEqual(e["admin"]["note.select"][0], e["bypass"]["note.select"][0])
         self.assertLess(e["admin"]["note.update"][0], e["admin"]["note.select"][0])
-        self.assertLess(e["staff"]["account.select"][0], SIZES.accounts // 5)
-        self.assertEqual(e["big_staff"]["account.select"][0], SIZES.accounts)
+        self.assertLess(e["provider"]["account.select"][0], SIZES.accounts // 5)
+        self.assertEqual(e["big_provider"]["account.select"][0], SIZES.accounts)
         # Own account plus the two others of the chain; the guide.
-        self.assertEqual(e["patient"]["account.select"][0], 3)
-        self.assertEqual(e["patient"]["account.update"][0], 1)
-        self.assertEqual(e["patient"]["provider.select"][0], 1)
-        # The linked account reads its patient, may update the account but
+        self.assertEqual(e["account"]["account.select"][0], 3)
+        self.assertEqual(e["account"]["account.update"][0], 1)
+        self.assertEqual(e["account"]["provider.select"][0], 1)
+        # The linked account reads the account it acts for, may update it but
         # not the notes.
         self.assertEqual(e["linked"]["account.update"][0], 1)
         self.assertEqual(e["linked"]["note.select"][0], 3)
         self.assertEqual(e["linked"]["note.update"][0], 0)
-        self.assertEqual(e["patient_linked"]["account.select"][0], 4)
-        self.assertEqual(e["patient"]["note.insert"], (scenario.PATIENT,))
+        self.assertEqual(e["account_linked"]["account.select"][0], 4)
+        self.assertEqual(e["account"]["note.insert"], (scenario.ACCOUNT,))
 
     def test_every_variant_matches_the_hand_written_policies(self) -> None:
         for variant in scenario.VARIANTS[1:]:
@@ -182,7 +182,7 @@ class EquivalenceTests(unittest.TestCase):
 
     def _scans(self, statement: str) -> int:
         with self.engine.connect() as connection, connection.begin() as transaction:
-            scenario.set_session(connection, scenario.sessions()["staff"])
+            scenario.set_session(connection, scenario.sessions()["provider"])
             plan = connection.execute(sa.text(f"EXPLAIN {statement}")).scalars().all()
             transaction.rollback()
         # Scans of the application's tables: the policies' tree.  (Not the
@@ -270,7 +270,7 @@ class EquivalenceTests(unittest.TestCase):
 
 
 def _count_as_other(
-    engine: sa.Engine, statement: str, session: str = "staff"
+    engine: sa.Engine, statement: str, session: str = "provider"
 ) -> int | str:
     """The count ``statement`` returns to access_set_other in ``session``,
     or "denied" if a view raised that it may not read its tables."""
@@ -303,15 +303,15 @@ class GrantTests(unittest.TestCase):
         cls.postgresql.stop()
 
     def _note_count(self, strategy: access_set.Strategy, grant_to: list[str]) -> int:
-        staff_patients = access_set.AccessSet.from_sqla(
-            "grant_patients",
+        provider_accounts = access_set.AccessSet.from_sqla(
+            "grant_accounts",
             lambda provider: (
-                sa.select(scenario.T_USER_PRACTICE.c.account_id)
+                sa.select(scenario.T_ACCOUNT_PRACTICE.c.account_id)
                 .select_from(
-                    scenario.T_USER_PRACTICE.join(
+                    scenario.T_ACCOUNT_PRACTICE.join(
                         scenario.T_PROVIDER_PRACTICE,
                         scenario.T_PROVIDER_PRACTICE.c.practice_id
-                        == scenario.T_USER_PRACTICE.c.practice_id,
+                        == scenario.T_ACCOUNT_PRACTICE.c.practice_id,
                     )
                 )
                 .where(scenario.T_PROVIDER_PRACTICE.c.provider_id == provider)
@@ -329,7 +329,9 @@ class GrantTests(unittest.TestCase):
             sa.Table("note", Base.metadata, sa.Column("account_id", sa.Integer)),
             [
                 policy.Policy.from_sqla(
-                    expr=lambda: staff_patients.contains(scenario.T_NOTE.c.account_id),
+                    expr=lambda: provider_accounts.contains(
+                        scenario.T_NOTE.c.account_id
+                    ),
                     condition_args=[],
                     cmd=policy.Command.select,
                 )
@@ -339,7 +341,7 @@ class GrantTests(unittest.TestCase):
             scenario.drop_policies(connection)
             create_policies.create_policies_no_commit(Base, connection)
         with self.engine.connect() as connection, connection.begin():
-            scenario.set_session(connection, scenario.sessions()["staff"])
+            scenario.set_session(connection, scenario.sessions()["provider"])
             return connection.execute(sa.text("SELECT count(*) FROM note")).scalar_one()
 
     def test_views_need_table_wide_select_on_their_tables(self) -> None:
@@ -427,7 +429,7 @@ class GrantTests(unittest.TestCase):
                         connection.execute(sa.text(grant))
                 # Also with the context unset: the view returns no keys to
                 # anyone then, but must refuse the denied role first.
-                for session in ("staff", "unset"):
+                for session in ("provider", "unset"):
                     counts.append(
                         _count_as_other(
                             self.engine, "SELECT count(*) FROM negated_rows", session
@@ -441,7 +443,7 @@ class GrantTests(unittest.TestCase):
                 )
                 connection.execute(sa.text(ddl.drop))
         # Denied: an error, as the inline subquery would raise.  Allowed:
-        # the rows outside the staff's practices; unset, every row.
+        # the rows outside the provider's practices; unset, every row.
         self.assertEqual(counts[:2], ["denied", "denied"])
         self.assertGreater(typing.cast(int, counts[2]), 0)
         self.assertEqual(counts[3], 5)
@@ -517,7 +519,7 @@ class GrantTests(unittest.TestCase):
             for statement in (
                 "CREATE SCHEMA hidden_schema",
                 "CREATE TABLE hidden_schema.hidden_keys (owner int, k int)",
-                f"INSERT INTO hidden_schema.hidden_keys VALUES ({scenario.STAFF}, 1)",
+                f"INSERT INTO hidden_schema.hidden_keys VALUES ({scenario.PROVIDER}, 1)",
                 "GRANT SELECT ON hidden_schema.hidden_keys TO access_set_other",
             ):
                 connection.execute(sa.text(statement))
@@ -566,12 +568,12 @@ class GrantTests(unittest.TestCase):
                 ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
                 with self.engine.begin() as connection:
                     create_policies.create_access_set(connection, ddl)
-                staff = scenario.sessions()["staff"]
+                provider = scenario.sessions()["provider"]
                 statement = "SELECT count(*) FROM " + source.format(
                     name=ddl.qualified_name
                 )
                 with self.engine.connect() as connection, connection.begin():
-                    scenario.set_session(connection, staff)
+                    scenario.set_session(connection, provider)
                     connection.execute(sa.text(f"SET LOCAL ROLE {scenario.APP_ROLE}"))
                     self.assertGreater(
                         connection.execute(sa.text(statement)).scalar_one(), 0
@@ -693,7 +695,7 @@ class GrantTests(unittest.TestCase):
         with self.engine.begin() as connection:
             create_policies.create_access_set(connection, ddl)
         with self.engine.connect() as connection, connection.begin():
-            scenario.set_session(connection, scenario.sessions()["staff"])
+            scenario.set_session(connection, scenario.sessions()["provider"])
             count = connection.execute(
                 sa.text(f"SELECT count(*) FROM {ddl.qualified_name}")
             ).scalar_one()
@@ -870,7 +872,7 @@ class PolicyShapeTests(unittest.TestCase):
         return counts
 
     def test_an_aggregate_access_set_has_no_keys_while_unset(self) -> None:
-        sessions = {"unset": {}, "patient": {"account_id": str(scenario.PATIENT)}}
+        sessions = {"unset": {}, "account": {"account_id": str(scenario.ACCOUNT)}}
         for strategy in access_set.Strategy:
             with self.subTest(strategy):
                 used = access_set.AccessSet.from_sqla(
@@ -884,13 +886,13 @@ class PolicyShapeTests(unittest.TestCase):
                 counts = self._count(
                     "note", _membership(used, scenario.T_NOTE.c.account_id), sessions
                 )
-                self.assertEqual(counts, {"unset": 0, "patient": 3})
+                self.assertEqual(counts, {"unset": 0, "account": 3})
 
     def test_selecting_from_the_helper_gives_no_keys_while_unset(self) -> None:
         """A role granted the helper can call it directly, without the
         policy's unset-value check; the helper has its own, so even a query
         that is not strict in the value (coalesce) returns nothing."""
-        sessions = {"unset": {}, "patient": {"account_id": str(scenario.PATIENT)}}
+        sessions = {"unset": {}, "account": {"account_id": str(scenario.ACCOUNT)}}
         account = scenario.T_ACCOUNT.c.id
         queries = {
             "not strict": lambda a: sa.select(account).where(
@@ -926,7 +928,7 @@ class PolicyShapeTests(unittest.TestCase):
                             counts[name] = connection.execute(
                                 sa.text(f"SELECT count(*) FROM {source}")
                             ).scalar_one()
-                    self.assertEqual(counts, {"unset": 0, "patient": 1})
+                    self.assertEqual(counts, {"unset": 0, "account": 1})
 
     def test_conditions_that_fail_while_unset_are_not_evaluated(self) -> None:
         """A plain key, but a condition on another table that fails while
@@ -1024,7 +1026,7 @@ class PolicyShapeTests(unittest.TestCase):
                 Base.metadata.drop_all(connection)
 
     def test_negated_access_sets_agree_with_null_keys(self) -> None:
-        """A patient without a guide has the key NULL; NOT contains() must
+        """An account without a guide has the key NULL; NOT contains() must
         allow every provider whatever the strategy."""
         with self.engine.connect() as connection:
             unguided = connection.execute(
@@ -1032,7 +1034,7 @@ class PolicyShapeTests(unittest.TestCase):
             ).scalar_one()
         sessions = {
             "unguided": {"account_id": str(unguided)},
-            "guided": {"account_id": str(scenario.PATIENT)},
+            "guided": {"account_id": str(scenario.ACCOUNT)},
             "unset": {},
         }
         results = {}
@@ -1685,7 +1687,7 @@ class AlembicTests(unittest.TestCase):
     ) -> type[orm.DeclarativeBase]:
         """Tables lk_<name>, whose policy uses a function access set in the
         helpers schema if the value is True."""
-        staff_practices = access_set.AccessSet.from_sqla(
+        current_provider_practices = access_set.AccessSet.from_sqla(
             "lk_practices",
             lambda provider: sa.select(
                 scenario.T_PROVIDER_PRACTICE.c.practice_id
@@ -1711,7 +1713,7 @@ class AlembicTests(unittest.TestCase):
                 table,
                 [
                     policy.Policy.from_sqla(
-                        expr=_membership(staff_practices, column)
+                        expr=_membership(current_provider_practices, column)
                         if uses_access_set
                         else sa.false,
                         condition_args=[],
@@ -2168,7 +2170,7 @@ class AlembicTests(unittest.TestCase):
         self.assertEqual(_all_visibility(self.engine), expected)
         self.assertEqual(self._autogenerate(function_base), [])
 
-        # provider_patients becomes a view: the new view is created before
+        # provider_accounts becomes a view: the new view is created before
         # the policies that use it, the old function dropped after the
         # policies that used it.
         mixed_base = scenario.build("mixed")
