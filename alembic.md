@@ -112,3 +112,4 @@ op.disable_rls("accounts")
 
 ## Limitations
 - All custom operations are not picked up by mypy and will throw an error when type checked.
+- Postgres refuses to change the type of a column that a policy or an access set's view reads (`cannot alter type of a column used in a policy definition`, or one a view depends on), even when the policy and the helper do not change. Autogenerate does not drop and recreate them around the change: drop them in the migration before the `alter_column` and recreate them after it (the reversed `create_policy`/`create_rls_access_set_*` operations of the same migration).

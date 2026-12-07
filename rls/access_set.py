@@ -296,13 +296,18 @@ class AccessSet:
         # NULL (e.g. GIN rejects some array searches containing NULLs).
         guards: list[typing.Any] = [value.is_not(None) for value in values]
         if strategy is Strategy.view:
-            # A view reads its tables with its owner's privileges, so it
-            # returns nothing to a role that may not select from all of them
-            # (in one statement-wide check, like the unset check).
+            # A view reads its tables with its owner's privileges, so for a
+            # role that may not select from all of them it raises an error,
+            # as the inline subquery would (in one statement-wide check, like
+            # the unset check).  Returning no keys instead would let NOT
+            # contains() grant every row.
             privileges = _view_privileges(name, select)
             if privileges:
                 guards.append(
-                    sqlalchemy.select(sql.and_(*privileges)).scalar_subquery()
+                    _or_raise(
+                        sqlalchemy.select(sql.and_(*privileges)).scalar_subquery(),
+                        f"permission denied for the tables access set {name} reads",
+                    )
                 )
         plain = (
             isinstance(key, sqlalchemy.ColumnClause)
@@ -524,6 +529,23 @@ class AccessSet:
                     .exists()
                 )
         raise AssertionError(self.strategy)
+
+
+def _or_raise(check: elements.ColumnElement, message: str) -> elements.ColumnElement:
+    """True if ``check`` is true; raises an error (an invalid integer that
+    reads ``message`` and the current role) if it is false.
+
+    Plain SQL has no RAISE.  The cast reads ``current_user``, so Postgres
+    cannot fold it at plan time, and CASE only evaluates it when ``check``
+    is false (a session setting, which any role can SET, could not be
+    relied on to fail).
+    """
+    failure = sql.cast(
+        sql.literal(f"{message}: ", sqlalchemy.Text())
+        + sql.cast(sql.func.current_user(), sqlalchemy.Text()),
+        sqlalchemy.Integer(),
+    )
+    return sql.case((check, sql.true()), else_=failure == 0)
 
 
 def _truncated(name: str) -> str:
