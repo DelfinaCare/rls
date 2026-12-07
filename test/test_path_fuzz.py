@@ -56,6 +56,8 @@ from rls import policy
 from rls import register
 
 CASES = int(os.environ.get("RLS_FUZZ_CASES", "40"))
+# The SQLSTATE of a view refusing a role that may not read its tables.
+VIEW_DENIED = "22P02"
 FIRST_SEED = int(os.environ.get("RLS_FUZZ_SEED", "0"))
 
 ARGS = {
@@ -1077,7 +1079,14 @@ def compare(
             # fails (a row level security violation is also 42501).
             if not isinstance(expected, str) and not (
                 role == "fz_r3"
-                and isinstance(ref_r3[index, role, table, operation], str)
+                and (
+                    isinstance(ref_r3[index, role, table, operation], str)
+                    # A view raises for a role without table-wide SELECT on
+                    # its tables (an invalid integer that reads "permission
+                    # denied ...", see access_set._or_raise), where the
+                    # inline subquery only needs its columns.
+                    or got == VIEW_DENIED
+                )
             ):
                 problems.append(f"{where}: lib failed ({got}), ref got {expected}")
             continue

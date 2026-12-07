@@ -265,6 +265,20 @@ class EquivalenceTests(unittest.TestCase):
         self.assertLess(counts["auto"] * 2, counts["baseline"])
 
 
+def _count_as_other(engine: sa.Engine, statement: str) -> int | str:
+    """The count ``statement`` returns to access_set_other in the staff
+    session, or "denied" if a view raised that it may not read its tables."""
+    try:
+        with engine.connect() as connection, connection.begin():
+            scenario.set_session(connection, scenario.sessions()["staff"])
+            connection.execute(sa.text("SET LOCAL ROLE access_set_other"))
+            return connection.execute(sa.text(statement)).scalar_one()
+    except sa.exc.DataError as error:
+        if "permission denied for the tables access set" in str(error):
+            return "denied"
+        raise
+
+
 class GrantTests(unittest.TestCase):
     """Roles need access to the helpers of the policies they are subject to."""
 
@@ -338,7 +352,7 @@ class GrantTests(unittest.TestCase):
         ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
         with self.engine.begin() as connection:
             create_policies.create_access_set(connection, ddl)
-        counts = []
+        counts: list[int | str] = []
         try:
             for grant in (
                 None,
@@ -351,22 +365,74 @@ class GrantTests(unittest.TestCase):
                 with self.engine.begin() as connection:
                     if grant:
                         connection.execute(sa.text(grant))
-                with self.engine.connect() as connection, connection.begin():
-                    scenario.set_session(connection, scenario.sessions()["staff"])
-                    connection.execute(sa.text("SET LOCAL ROLE access_set_other"))
-                    counts.append(
-                        connection.execute(
-                            sa.text(f"SELECT count(*) FROM {ddl.qualified_name}")
-                        ).scalar_one()
+                counts.append(
+                    _count_as_other(
+                        self.engine, f"SELECT count(*) FROM {ddl.qualified_name}"
                     )
+                )
         finally:
             with self.engine.begin() as connection:
                 connection.execute(
                     sa.text("REVOKE ALL ON provider_practice FROM access_set_other")
                 )
                 connection.execute(sa.text(ddl.drop))
-        self.assertEqual(counts[:2], [0, 0])
-        self.assertGreater(counts[2], 0)
+        self.assertEqual(counts[:2], ["denied", "denied"])
+        self.assertGreater(typing.cast(int, counts[2]), 0)
+
+    def test_negated_views_deny_roles_that_may_not_read_their_tables(self) -> None:
+        """The view gives no keys to a role that may not read its tables;
+        NOT contains() must not turn that into every row (the inline
+        subquery would raise an error)."""
+        table = scenario.T_PROVIDER_PRACTICE
+        used = access_set.AccessSet.from_sqla(
+            "denied_negated",
+            lambda provider: sa.select(table.c.practice_id).where(
+                table.c.provider_id == provider
+            ),
+            [scenario.PROVIDER_ID],
+            access_set.Strategy.view,
+        )
+        guarded = sa.table("negated_rows", sa.column("practice_id", sa.Integer))
+        expr = str(
+            sa.not_(used.contains(guarded.c.practice_id)).compile(
+                dialect=policy._POSTGRES_DIALECT,
+                compile_kwargs={"literal_binds": True},
+            )
+        )
+        ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
+        with self.engine.begin() as connection:
+            create_policies.create_access_set(connection, ddl)
+            for statement in (
+                "CREATE TABLE negated_rows (practice_id int)",
+                "INSERT INTO negated_rows SELECT generate_series(1, 5)",
+                "ALTER TABLE negated_rows ENABLE ROW LEVEL SECURITY",
+                f"CREATE POLICY negated ON negated_rows FOR SELECT USING ({expr})",
+                "GRANT SELECT ON negated_rows TO access_set_other",
+            ):
+                connection.execute(sa.text(statement.replace(":", "\\:")))
+        counts: list[int | str] = []
+        try:
+            for grant in (
+                None,
+                "GRANT SELECT ON provider_practice TO access_set_other",
+            ):
+                with self.engine.begin() as connection:
+                    if grant:
+                        connection.execute(sa.text(grant))
+                counts.append(
+                    _count_as_other(self.engine, "SELECT count(*) FROM negated_rows")
+                )
+        finally:
+            with self.engine.begin() as connection:
+                connection.execute(sa.text("DROP TABLE negated_rows"))
+                connection.execute(
+                    sa.text("REVOKE ALL ON provider_practice FROM access_set_other")
+                )
+                connection.execute(sa.text(ddl.drop))
+        # Denied: an error, as the inline subquery would raise.  Allowed:
+        # the rows outside the staff's practices.
+        self.assertEqual(counts[0], "denied")
+        self.assertGreater(typing.cast(int, counts[1]), 0)
 
     def test_views_need_usage_on_the_schemas_of_their_tables(self) -> None:
         """SELECT on a table is not enough to read it without USAGE on its
@@ -393,7 +459,7 @@ class GrantTests(unittest.TestCase):
             ):
                 connection.execute(sa.text(statement))
             create_policies.create_access_set(connection, ddl)
-        counts = []
+        counts: list[int | str] = []
         try:
             for grant in (
                 None,
@@ -402,19 +468,16 @@ class GrantTests(unittest.TestCase):
                 with self.engine.begin() as connection:
                     if grant:
                         connection.execute(sa.text(grant))
-                with self.engine.connect() as connection, connection.begin():
-                    scenario.set_session(connection, scenario.sessions()["staff"])
-                    connection.execute(sa.text("SET LOCAL ROLE access_set_other"))
-                    counts.append(
-                        connection.execute(
-                            sa.text(f"SELECT count(*) FROM {ddl.qualified_name}")
-                        ).scalar_one()
+                counts.append(
+                    _count_as_other(
+                        self.engine, f"SELECT count(*) FROM {ddl.qualified_name}"
                     )
+                )
         finally:
             with self.engine.begin() as connection:
                 connection.execute(sa.text(ddl.drop))
                 connection.execute(sa.text("DROP SCHEMA hidden_schema CASCADE"))
-        self.assertEqual(counts, [0, 1])
+        self.assertEqual(counts, ["denied", 1])
 
     def test_granted_roles_can_use_the_helper(self) -> None:
         for strategy in (access_set.Strategy.function, access_set.Strategy.view):
@@ -422,10 +485,10 @@ class GrantTests(unittest.TestCase):
                 with self.subTest(strategy=strategy, grant_to=grant_to):
                     self.assertGreater(self._note_count(strategy, grant_to), 0)
 
-    def test_helpers_return_nothing_without_the_tables_privileges(self) -> None:
+    def test_helpers_refuse_roles_without_the_tables_privileges(self) -> None:
         """Views read their tables with the owner's privileges; a role
-        granted the view but not the tables gets nothing, as reading the
-        tables would fail.  (Invoker functions read them as the caller.)"""
+        granted the view but not the tables gets an error, as reading the
+        tables would.  (Invoker functions read them as the caller.)"""
         for strategy, definer, source in ((access_set.Strategy.view, False, "{name}"),):
             with self.subTest(strategy=strategy):
                 used = access_set.AccessSet.from_sqla(
@@ -441,19 +504,16 @@ class GrantTests(unittest.TestCase):
                 with self.engine.begin() as connection:
                     create_policies.create_access_set(connection, ddl)
                 staff = scenario.sessions()["staff"]
-                counts = {}
-                for role in (scenario.APP_ROLE, "access_set_other"):
-                    with self.engine.connect() as connection, connection.begin():
-                        scenario.set_session(connection, staff)
-                        connection.execute(sa.text(f"SET LOCAL ROLE {role}"))
-                        counts[role] = connection.execute(
-                            sa.text(
-                                "SELECT count(*) FROM "
-                                + source.format(name=ddl.qualified_name)
-                            )
-                        ).scalar_one()
-                self.assertGreater(counts[scenario.APP_ROLE], 0)
-                self.assertEqual(counts["access_set_other"], 0)
+                statement = "SELECT count(*) FROM " + source.format(
+                    name=ddl.qualified_name
+                )
+                with self.engine.connect() as connection, connection.begin():
+                    scenario.set_session(connection, staff)
+                    connection.execute(sa.text(f"SET LOCAL ROLE {scenario.APP_ROLE}"))
+                    self.assertGreater(
+                        connection.execute(sa.text(statement)).scalar_one(), 0
+                    )
+                self.assertEqual(_count_as_other(self.engine, statement), "denied")
 
     def test_columns_of_no_known_table_need_table_wide_select(self) -> None:
         """sqlalchemy.column("practice_id") could come from any table the view
@@ -505,7 +565,7 @@ class GrantTests(unittest.TestCase):
                 ddl = typing.cast(access_set.AccessSetDDL, used.ddl)
                 with self.engine.begin() as connection:
                     create_policies.create_access_set(connection, ddl)
-                counts = []
+                counts: list[int | str] = []
                 try:
                     for grant in (
                         (
@@ -516,20 +576,12 @@ class GrantTests(unittest.TestCase):
                     ):
                         with self.engine.begin() as connection:
                             connection.execute(sa.text(grant))
-                        with self.engine.connect() as connection, connection.begin():
-                            scenario.set_session(
-                                connection, scenario.sessions()["staff"]
+                        counts.append(
+                            _count_as_other(
+                                self.engine,
+                                f"SELECT count(*) FROM {ddl.qualified_name}",
                             )
-                            connection.execute(
-                                sa.text("SET LOCAL ROLE access_set_other")
-                            )
-                            counts.append(
-                                connection.execute(
-                                    sa.text(
-                                        f"SELECT count(*) FROM {ddl.qualified_name}"
-                                    )
-                                ).scalar_one()
-                            )
+                        )
                 finally:
                     with self.engine.begin() as connection:
                         connection.execute(
@@ -537,8 +589,8 @@ class GrantTests(unittest.TestCase):
                                 "REVOKE ALL ON provider_practice FROM access_set_other"
                             )
                         )
-                self.assertEqual(counts[0], 0)
-                self.assertGreater(counts[1], 0)
+                self.assertEqual(counts[0], "denied")
+                self.assertGreater(typing.cast(int, counts[1]), 0)
 
     def test_owner_keywords_are_resolved(self) -> None:
         """owner="CURRENT_USER" is rendered as the keyword; the object's
@@ -1574,6 +1626,38 @@ class AlembicTests(unittest.TestCase):
                     )
                 ).scalars()
             )
+
+    def test_helpers_of_excluded_tables_are_not_created(self) -> None:
+        """include_object leaves a table out: no helper only its policies
+        use is created (it could read tables that are left out too)."""
+        with self.engine.begin() as connection:
+            connection.execute(sa.text("CREATE SCHEMA IF NOT EXISTS helpers"))
+        base = self._lk_base({"lk_note_f": False, "lk_excluded": True})
+
+        def include_object(
+            obj: typing.Any, name: str | None, type_: str, *args: typing.Any
+        ) -> bool:
+            return not (type_ == "table" and name == "lk_excluded")
+
+        with self.engine.connect() as connection:
+            context = migration.MigrationContext.configure(
+                connection,
+                opts={
+                    "target_metadata": base.metadata,
+                    "include_object": include_object,
+                },
+            )
+            script = autogenerate.produce_migrations(context, base.metadata)
+        assert script.upgrade_ops is not None
+        ops = _flat_ops(script.upgrade_ops)
+        self.assertFalse(
+            any(isinstance(op, alembic_ops.CreateAccessSetOp) for op in ops)
+        )
+        # Nor checked: the migration does not create it.
+        self.assertFalse(
+            any(isinstance(op, alembic_ops.CheckAccessSetOwnersOp) for op in ops)
+        )
+        self.assertNotIn("lk_excluded", {getattr(op, "table_name", None) for op in ops})
 
     def test_unused_helpers_are_found_and_dropped_with_their_policies(self) -> None:
         with self.engine.begin() as connection:

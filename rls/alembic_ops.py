@@ -1110,6 +1110,32 @@ def _policies_using_are_in(
     )
 
 
+def _included_ddls(
+    autogen_context: autogenerate_api.AutogenContext, metadata: sa.MetaData
+) -> list[access_set.AccessSetDDL]:
+    """The helpers the policies of the tables this run includes use.
+
+    A table the ``include_object``/``include_name`` filters leave out gets
+    no operations, so the helpers only its policies use are not created
+    here either (they could read tables that are left out too).
+    """
+    found: dict[str, access_set.AccessSetDDL] = {}
+    for fullname, policies in policy.resolved_policies(metadata).items():
+        table = metadata.tables.get(fullname)
+        if table is not None and not (
+            autogen_context.run_name_filters(table.schema, "schema", {})
+            and autogen_context.run_object_filters(
+                table, table.name, "table", False, None
+            )
+        ):
+            continue
+        for p in policies:
+            for used in getattr(p, "access_sets", ()):
+                if used.ddl is not None:
+                    found.setdefault(used.ddl.qualified_name, used.ddl)
+    return list(found.values())
+
+
 def _access_set_ops(
     autogen_context: autogenerate_api.AutogenContext,
     upgrade_ops: migrate_ops.UpgradeOps,
@@ -1126,7 +1152,9 @@ def _access_set_ops(
     """
     metadatas = [m for m in _metadatas(autogen_context) if "rls_policies" in m.info]
     ddls = [
-        ddl for metadata in metadatas for ddl in access_set.access_set_ddls(metadata)
+        ddl
+        for metadata in metadatas
+        for ddl in _included_ddls(autogen_context, metadata)
     ]
     connection = autogen_context.connection
     assert connection is not None, "RLS autogenerate requires a database connection"
@@ -1228,7 +1256,7 @@ def _owner_check_op(
     """The check of what access sets rely on (see ``CheckAccessSetOwnersOp``),
     if the migration changes any of it."""
     metadatas = [m for m in _metadatas(autogen_context) if "rls_policies" in m.info]
-    ddls = [ddl for m in metadatas for ddl in access_set.access_set_ddls(m)]
+    ddls = [ddl for m in metadatas for ddl in _included_ddls(autogen_context, m)]
     if not ddls:
         return []
     sub_ops = [

@@ -490,20 +490,24 @@ class AccessSet:
         # fields, such as (1, NULL), is not NULL to IS DISTINCT FROM (though
         # IS NOT NULL is false for it), and it equals itself as a record.
         #
-        # A view reads its tables with its owner's privileges, so it also
-        # returns nothing to a role that may not select from all of them,
-        # table-wide (as the inline subquery would fail; see
-        # _view_privileges).  The tables are cast to regclass
+        # A view reads its tables with its owner's privileges, so it raises
+        # an error for a role that may not select from all of them,
+        # table-wide, as the inline subquery would (see _view_privileges);
+        # returning no keys would let NOT contains() grant every row.  The
+        # check is outside the CASE, which would only drop the keys.  The
+        # tables are cast to regclass
         # when the view is created, so the caller's search_path cannot
         # substitute others.  (A SECURITY DEFINER function cannot check: in
         # it, the current role is its owner; only grant_to limits callers.)
         conditions: list[typing.Any] = [value.is_not(None) for value in values]
+        permitted: typing.Any = None
         if strategy is Strategy.view:
             privileges = _view_privileges(name, select)
             if privileges:
                 # In a scalar subquery, evaluated once per statement.
-                conditions.append(
-                    sqlalchemy.select(sql.and_(*privileges)).scalar_subquery()
+                permitted = _or_raise(
+                    sqlalchemy.select(sql.and_(*privileges)).scalar_subquery(),
+                    f"permission denied for the tables access set {name} reads",
                 )
         keys = select.subquery(f"{_OBJECT_PREFIX}keys")
         guarded = sqlalchemy.select(keys.c[VIEW_KEY_COLUMN]).where(
@@ -511,6 +515,8 @@ class AccessSet:
                 None
             )
         )
+        if permitted is not None:
+            guarded = guarded.where(permitted)
         query_sql = str(
             guarded.compile(
                 dialect=policy._POSTGRES_DIALECT,
@@ -724,6 +730,23 @@ class AccessSet:
                     .exists()
                 )
         raise AssertionError(self.strategy)
+
+
+def _or_raise(check: elements.ColumnElement, message: str) -> elements.ColumnElement:
+    """True if ``check`` is true; raises an error (an invalid integer that
+    reads ``message`` and the current role) if it is false.
+
+    Plain SQL has no RAISE.  The cast reads ``current_user``, so Postgres
+    cannot fold it at plan time, and CASE only evaluates it when ``check``
+    is false (a session setting, which any role can SET, could not be
+    relied on to fail).
+    """
+    failure = sql.cast(
+        sql.literal(f"{message}: ", sqlalchemy.Text())
+        + sql.cast(sql.func.current_user(), sqlalchemy.Text()),
+        sqlalchemy.Integer(),
+    )
+    return sql.case((check, sql.true()), else_=failure == 0)
 
 
 def _truncated(name: str) -> str:
