@@ -510,6 +510,7 @@ class TestErrors(unittest.TestCase):
                 policy.Policy.from_path("parent", condition_arg=_OWNER)
             ]
 
+        Base.models = (Person,)  # type: ignore[attr-defined]
         with self.assertRaisesRegex(ValueError, "own table"):
             policy.resolved_policies(Base.metadata)
 
@@ -527,6 +528,7 @@ class TestErrors(unittest.TestCase):
                 policy.Policy.from_primary_key(_OWNER)
             ]
 
+        Base.models = (Pair,)  # type: ignore[attr-defined]
         with self.assertRaisesRegex(
             ValueError, "single-column primary key; pass column="
         ):
