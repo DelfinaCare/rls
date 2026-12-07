@@ -130,9 +130,21 @@ class AccessSetDDL:
             return self
         unqualified = policy.quote_identifier(self.name)
         qualified = AccessSetDDL(self.kind, self.name, schema, ("",), "").qualified_name
+        # The name also appears in string literals ('name()'::regprocedure),
+        # where the schema's quotes must be escaped; placeholders keep the
+        # identifier replacement out of them.
+        literals = {
+            "\x00rls_function\x00": (f"{unqualified}()", f"{qualified}()"),
+            "\x00rls_relation\x00": (unqualified, qualified),
+        }
 
         def qualify(statement: str) -> str:
-            return statement.replace(unqualified, qualified)
+            for marker, (old, _) in literals.items():
+                statement = statement.replace(_sql_string(old), marker)
+            statement = statement.replace(unqualified, qualified)
+            for marker, (_, new) in literals.items():
+                statement = statement.replace(marker, _sql_string(new))
+            return statement
 
         return AccessSetDDL(
             self.kind,
@@ -434,7 +446,8 @@ class AccessSet:
                 if (
                     isinstance(key, sqlalchemy.ColumnClause)
                     and isinstance(key.table, sqlalchemy.TableClause)
-                    and table.name not in names
+                    and names is not None
+                    and _truncated(table.name) not in names
                     and _is_plain(self.query)
                 ):
                     # The correlated EXISTS a policy would be written with.
@@ -450,12 +463,13 @@ class AccessSet:
                 # a set-returning key (e.g. unnest()) stays out of WHERE, and
                 # the comparison applies after LIMIT, GROUP BY, DISTINCT...
                 # The alias must not be the policy table's name either.
-                alias = f"{_OBJECT_PREFIX}{self.name}"
-                if alias == table.name:
-                    alias = f"{_OBJECT_PREFIX}q_{self.name}"
-                alias = alias.encode()[: policy._MAX_IDENTIFIER_BYTES].decode(
-                    errors="ignore"
-                )
+                # Postgres truncates both names to the same length, so
+                # they are compared truncated.
+                alias = _truncated(f"{_OBJECT_PREFIX}{self.name}")
+                if alias == _truncated(table.name):
+                    alias = _truncated(f"{_OBJECT_PREFIX}q_{self.name}")
+                if alias == _truncated(table.name):
+                    alias = _truncated(f"{_OBJECT_PREFIX}r_{self.name}")
                 derived = self.query.subquery(alias)
                 return (
                     sqlalchemy.select(sql.literal_column("1"))
@@ -495,14 +509,23 @@ class AccessSet:
         raise AssertionError(self.strategy)
 
 
-def _from_names(query: selectable.Select) -> set[str]:
+def _truncated(name: str) -> str:
+    """``name`` as Postgres stores it: at most NAMEDATALEN - 1 bytes."""
+    return name.encode()[: policy._MAX_IDENTIFIER_BYTES].decode(errors="ignore")
+
+
+def _from_names(query: selectable.Select) -> set[str] | None:
     """The names of every table, alias, subquery and CTE the query uses, at
-    any depth: a reference qualified with one of them resolves to it."""
-    return {
-        element.name
-        for element in visitors.iterate(query)
-        if isinstance(element, selectable.NamedFromClause)
-    }
+    any depth, as Postgres reads them: a reference qualified with one of
+    them resolves to it.  None if one is anonymous (``alias()`` without a
+    name), whose rendered name (``members_1``) is only known once compiled."""
+    names = set()
+    for element in visitors.iterate(query):
+        if isinstance(element, selectable.NamedFromClause):
+            if isinstance(element.name, elements._anonymous_label):
+                return None
+            names.add(_truncated(element.name))
+    return names
 
 
 class _RegClass(sqlalchemy.types.UserDefinedType):
