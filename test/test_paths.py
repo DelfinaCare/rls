@@ -252,7 +252,7 @@ class TestStrategy(unittest.TestCase):
         self.assertEqual(warned, [])
         self.assertEqual(
             exprs["note"][0],
-            f"note.account_id = {_SETTING.replace('owner_id', 'account_id')}",
+            f"note.patient_id = {_SETTING.replace('owner_id', 'patient_id')}",
         )
         definitions = sorted(
             " ".join(v.definition.split()) for v in paths.path_views(Base.metadata)
@@ -262,18 +262,18 @@ class TestStrategy(unittest.TestCase):
             definitions,
             [
                 (
-                    "SELECT account.id AS path_key FROM account "
-                    f"WHERE account.guide_id = {provider}"
+                    "SELECT patient.id AS path_key FROM patient "
+                    f"WHERE patient.guide_id = {provider}"
+                ),
+                (
+                    "SELECT patient_practice.patient_id AS path_key FROM patient_practice "
+                    "JOIN provider_practice ON patient_practice.practice_id = "
+                    "provider_practice.practice_id "
+                    f"WHERE provider_practice.provider_id = {provider}"
                 ),
                 (
                     "SELECT provider_practice.practice_id AS path_key "
                     "FROM provider_practice "
-                    f"WHERE provider_practice.provider_id = {provider}"
-                ),
-                (
-                    "SELECT user_practice.account_id AS path_key FROM user_practice "
-                    "JOIN provider_practice ON user_practice.practice_id = "
-                    "provider_practice.practice_id "
                     f"WHERE provider_practice.provider_id = {provider}"
                 ),
             ],

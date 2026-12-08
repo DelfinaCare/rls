@@ -605,19 +605,19 @@ PostgreSQL 16.16, on another machine with 4 vCPUs. Three policies per table. The
 (the `EXISTS` subquery over every table of the path, each read under its
 own policies) and the default `strategy="auto"` (proven tables left out or
 read through views), on the care platform schema of
-[`test/path_models.py`](../test/path_models.py): notes belong to accounts,
-accounts to practices (through `user_practice`) and have a guide, and
+[`test/path_models.py`](../test/path_models.py): notes belong to patients,
+patients to practices (through `patient_practice`) and have a guide, and
 providers work at practices (through `provider_practice`). Every table
 declares the policies a patient, a provider and a guide need, so a note's
-policies reach four tables deep. Each account has five notes; there is a
-practice per 100 accounts, a provider per practice and one provider at
+policies reach four tables deep. Each patient has five notes; there is a
+practice per 100 patients, a provider per practice and one provider at
 every practice. The tables use `RlsMode.enable` and are owned by the
 superuser that creates the views, as when migrations run as the tables'
 owner. The script checks that both variants return the same rows for every
 session and query.
 
 ```bash
-python -m loadtest.path_policies --accounts 1000 10000 100000
+python -m loadtest.path_policies --patients 1000 10000 100000
 ```
 
 ## Results
@@ -625,79 +625,79 @@ python -m loadtest.path_policies --accounts 1000 10000 100000
 Median planning + execution ms over 7 runs (`EXPLAIN (ANALYZE, TIMING OFF)`,
 JIT off), Postgres 18 in a cloud container.
 
-### 1000 accounts (planning + execution ms)
+### 1000 patients (planning + execution ms)
 
 | session | query | inline | auto |
 |---|---|---|---|
 | provider at one practice | read one note | 38.44 + 12.45 | 0.39 + 0.07 |
 | provider at one practice | update one note | 144.47 + 64.52 | 0.74 + 0.15 |
-| provider at one practice | read one account | 4.32 + 0.74 | 0.22 + 0.05 |
+| provider at one practice | read one patient | 4.32 + 0.74 | 0.22 + 0.05 |
 | provider at one practice | count notes | 46.94 + 12.04 | 0.32 + 0.82 |
 | provider at every practice | read one note | 35.32 + 10.65 | 0.29 + 0.07 |
 | provider at every practice | update one note | 137.71 + 56.28 | 0.94 + 0.17 |
-| provider at every practice | read one account | 5.03 + 1.13 | 0.21 + 0.04 |
+| provider at every practice | read one patient | 5.03 + 1.13 | 0.21 + 0.04 |
 | provider at every practice | count notes | 40.71 + 16.52 | 0.28 + 0.80 |
 | patient | read one note | 36.23 + 10.82 | 0.32 + 0.06 |
 | patient | update one note | 155.78 + 66.87 | 0.79 + 0.21 |
-| patient | read one account | 4.57 + 0.84 | 0.23 + 0.05 |
+| patient | read one patient | 4.57 + 0.84 | 0.23 + 0.05 |
 | patient | count notes | 40.34 + 11.70 | 0.28 + 0.41 |
 | guide | read one note | 42.97 + 12.22 | 0.37 + 0.10 |
 | guide | update one note | 146.28 + 63.83 | 0.85 + 0.27 |
-| guide | read one account | 6.03 + 1.11 | 0.28 + 0.06 |
+| guide | read one patient | 6.03 + 1.11 | 0.28 + 0.06 |
 | guide | count notes | 40.59 + 11.73 | 0.40 + 0.98 |
 | bypass | read one note | 39.74 + 11.50 | 0.38 + 0.05 |
 | bypass | update one note | 156.59 + 57.28 | 0.79 + 0.14 |
-| bypass | read one account | 4.25 + 0.69 | 0.21 + 0.03 |
+| bypass | read one patient | 4.25 + 0.69 | 0.21 + 0.03 |
 | bypass | count notes | 35.41 + 10.30 | 0.29 + 0.34 |
 
-### 10000 accounts (planning + execution ms)
+### 10000 patients (planning + execution ms)
 
 | session | query | inline | auto |
 |---|---|---|---|
 | provider at one practice | read one note | 36.40 + 17.53 | 0.33 + 0.06 |
 | provider at one practice | update one note | 136.96 + 64.12 | 0.96 + 0.26 |
-| provider at one practice | read one account | 4.47 + 0.72 | 0.24 + 0.04 |
+| provider at one practice | read one patient | 4.47 + 0.72 | 0.24 + 0.04 |
 | provider at one practice | count notes | 37.23 + 21.30 | 0.37 + 6.44 |
 | provider at every practice | read one note | 37.03 + 13.93 | 0.31 + 0.05 |
 | provider at every practice | update one note | 138.75 + 64.65 | 0.98 + 0.24 |
-| provider at every practice | read one account | 4.73 + 1.08 | 0.29 + 0.06 |
+| provider at every practice | read one patient | 4.73 + 1.08 | 0.29 + 0.06 |
 | provider at every practice | count notes | 42.51 + 127.77 | 0.39 + 12.01 |
 | patient | read one note | 36.98 + 14.24 | 0.28 + 0.06 |
 | patient | update one note | 142.04 + 64.54 | 0.97 + 0.18 |
-| patient | read one account | 5.88 + 0.93 | 0.37 + 0.06 |
+| patient | read one patient | 5.88 + 0.93 | 0.37 + 0.06 |
 | patient | count notes | 40.16 + 20.20 | 0.33 + 3.98 |
 | guide | read one note | 48.54 + 14.27 | 0.36 + 0.08 |
 | guide | update one note | 139.81 + 70.43 | 0.94 + 0.26 |
-| guide | read one account | 4.80 + 0.77 | 0.29 + 0.06 |
+| guide | read one patient | 4.80 + 0.77 | 0.29 + 0.06 |
 | guide | count notes | 39.99 + 19.83 | 0.34 + 7.40 |
 | bypass | read one note | 47.10 + 16.90 | 0.46 + 0.06 |
 | bypass | update one note | 136.88 + 61.07 | 1.01 + 0.17 |
-| bypass | read one account | 4.67 + 0.59 | 0.30 + 0.04 |
+| bypass | read one patient | 4.67 + 0.59 | 0.30 + 0.04 |
 | bypass | count notes | 42.31 + 17.70 | 0.31 + 3.29 |
 
-### 100000 accounts (planning + execution ms)
+### 100000 patients (planning + execution ms)
 
 | session | query | inline | auto |
 |---|---|---|---|
 | provider at one practice | read one note | 36.28 + 13.26 | 0.32 + 0.05 |
 | provider at one practice | update one note | 175.13 + 68.22 | 1.25 + 0.16 |
-| provider at one practice | read one account | 4.71 + 1.04 | 0.27 + 0.04 |
+| provider at one practice | read one patient | 4.71 + 1.04 | 0.27 + 0.04 |
 | provider at one practice | count notes | 42.62 + 74.32 | 0.49 + 64.68 |
 | provider at every practice | read one note | 45.73 + 19.48 | 0.39 + 0.08 |
 | provider at every practice | update one note | 155.87 + 83.39 | 1.04 + 0.28 |
-| provider at every practice | read one account | 5.47 + 3.15 | 0.40 + 0.09 |
+| provider at every practice | read one patient | 5.47 + 3.15 | 0.40 + 0.09 |
 | provider at every practice | count notes | 38.34 + 758.15 | 0.49 + 154.39 |
 | patient | read one note | 37.84 + 13.82 | 0.43 + 0.06 |
 | patient | update one note | 161.13 + 69.88 | 1.04 + 0.15 |
-| patient | read one account | 4.72 + 0.81 | 0.30 + 0.05 |
+| patient | read one patient | 4.72 + 0.81 | 0.30 + 0.05 |
 | patient | count notes | 43.31 + 60.71 | 0.47 + 39.97 |
 | guide | read one note | 38.48 + 14.65 | 0.35 + 0.06 |
 | guide | update one note | 143.91 + 62.00 | 1.02 + 0.18 |
-| guide | read one account | 4.29 + 1.05 | 0.34 + 0.06 |
+| guide | read one patient | 4.29 + 1.05 | 0.34 + 0.06 |
 | guide | count notes | 37.77 + 80.37 | 0.46 + 59.12 |
 | bypass | read one note | 44.32 + 16.25 | 0.37 + 0.04 |
 | bypass | update one note | 142.54 + 60.75 | 1.19 + 0.13 |
-| bypass | read one account | 4.32 + 0.79 | 0.32 + 0.04 |
+| bypass | read one patient | 4.32 + 0.79 | 0.32 + 0.04 |
 | bypass | count notes | 43.48 + 44.41 | 0.45 + 31.55 |
 
 ## Findings
@@ -705,16 +705,16 @@ JIT off), Postgres 18 in a cloud container.
 - **Planning drops from 40–180 ms to under 1.5 ms** for every statement on
   `note`, including `bypass_rls` sessions. Inline, Postgres plans the
   policies of every table under every subquery (a note's policies read
-  accounts, whose policies read `user_practice`, whose policies read
+  patients, whose policies read `patient_practice`, whose policies read
   practices, ...); with views, a note's policies are a few index probes and
   plan like any other query. Prepared statements would hide part of the
   inline planning, but not its execution start-up.
 - **Point reads and writes run in under 0.3 ms instead of 13–83 ms**,
-  whatever the number of accounts: the view is inlined into an index probe
+  whatever the number of patients: the view is inlined into an index probe
   on the row's key.
 - **Scans are cheaper too, but still scale with the rows**: counting every
   note a provider at every practice can see takes 154 ms instead of 758 ms at
-  100,000 accounts (500,000 notes), and 32–65 ms instead of 44–80 ms for
+  100,000 patients (500,000 notes), and 32–65 ms instead of 44–80 ms for
   the other sessions, which still evaluate the policy for every row.
 
 ## Compared with `from_relationship`

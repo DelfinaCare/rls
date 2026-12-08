@@ -296,41 +296,41 @@ The join condition is only known once SQLAlchemy has configured the mappers, so 
 
 #### Policy.from_path and Policy.from_primary_key
 
-Most policies that read other tables follow relationships to the row the session's identity points at: a note belongs to an account, which is at a practice, where providers work, one of whom is the current provider. `Policy.from_path` declares such a policy by its relationships, which lets the library choose how to write it:
+Most policies that read other tables follow relationships to the row the session's identity points at: a note belongs to a patient, which is at a practice, where providers work, one of whom is the current provider. `Policy.from_path` declares such a policy by its relationships, which lets the library choose how to write it:
 
 ```python
-account_id = ConditionArg(comparator_name="account_id", type=Integer)
+patient_id = ConditionArg(comparator_name="patient_id", type=Integer)
 provider_id = ConditionArg(comparator_name="provider_id", type=Integer)
 
 
 class Note(Base):
     __tablename__ = "note"
     ...
-    account = relationship(Account)
+    patient = relationship(Patient)
 
     __rls_policies__ = [
         # The patient's own notes.
-        Policy.from_path("account", condition_arg=account_id),
+        Policy.from_path("patient", condition_arg=patient_id),
         # Notes of patients at the current provider's practices.
-        Policy.from_path("account", "practice", "providers", condition_arg=provider_id),
+        Policy.from_path("patient", "practice", "providers", condition_arg=provider_id),
     ]
 
 
-class Account(Base):
-    __tablename__ = "account"
+class Patient(Base):
+    __tablename__ = "patient"
     ...
-    practice = relationship(Practice, secondary="user_practice")
+    practice = relationship(Practice, secondary="patient_practice")
 
     __rls_policies__ = [
-        # account.id = <account_id>
-        Policy.from_primary_key(account_id),
+        # patient.id = <patient_id>
+        Policy.from_primary_key(patient_id),
         Policy.from_path("practice", "providers", condition_arg=provider_id),
     ]
 ```
 
 Each name is a relationship of the model the previous one leads to: many-to-one, one-to-many, or many-to-many through an association table, joining on a single column equality. A row is accessible when the path leads from it to a row of the last model whose primary key (or `column=`, a column of that model) equals the context value. Without a path, `from_path(condition_arg=..., column=...)` compares a column of the model itself, and `Policy.from_primary_key(condition_arg)` its primary key. `cmd`, `name` (default `<policy_type>_<path>_<comparator name>_<cmd>`), `policy_type`, `allow_bypass_rls` and `roles` behave as in [`Policy.from_sqla`](#policyfrom_sqla), and the policy is resolved with the mappers, like `from_relationship`.
 
-**What it means.** A path policy grants what the `EXISTS` subquery you would write by hand grants: every table of the path is read under its own policies, so the second policy above only reaches accounts, practices and providers the session can see. Unlike `from_relationship(..., condition_arg=...)`, which compares a foreign key without consulting the related table, it never ignores the policies of the tables in between. `strategy="inline"` writes exactly that subquery.
+**What it means.** A path policy grants what the `EXISTS` subquery you would write by hand grants: every table of the path is read under its own policies, so the second policy above only reaches patients, practices and providers the session can see. Unlike `from_relationship(..., condition_arg=...)`, which compares a foreign key without consulting the related table, it never ignores the policies of the tables in between. `strategy="inline"` writes exactly that subquery.
 
 **What it is written as.** Such subqueries are what makes policies slow: Postgres applies the policies of every table the subquery reads, recursively, and plans the whole tree for every statement on the table, including `bypass_rls()` sessions (see the [warning above](#policyfrom_relationship)). With the default `strategy="auto"`, the library looks at the declarations of the tables on the path. A table is **proven** when:
 
@@ -339,16 +339,16 @@ Each name is a relationship of the model the previous one leads to: many-to-one,
 
 Its other permissive policies don't matter. A proven table shows every session every row that is on the way from a row to the context value, so reading it under its policies or not makes no difference. Then:
 
-1. A proven table that the path enters and leaves by its primary key, where an immediate, valid, single-column foreign key from the neighbouring column guarantees the row exists, is **left out**: `note → account` compares `note.account_id` directly, and `practice` is left out between the two association tables.
-2. If no table is left, the policy is a **comparison** on the row (`note.account_id = <account_id>`).
-3. If every table left is proven, they are read through a **view**: `EXISTS (SELECT 1 FROM rls_path_<table>_<hash> WHERE path_key = note.account_id)`, where the view is `SELECT user_practice.account_id AS path_key FROM user_practice JOIN provider_practice ON ... WHERE provider_practice.provider_id = <provider_id>`. Postgres inlines the view, so the policy stays an index probe whose cost does not depend on how many rows the session can reach, and its plan holds none of the tables' own policies.
+1. A proven table that the path enters and leaves by its primary key, where an immediate, valid, single-column foreign key from the neighbouring column guarantees the row exists, is **left out**: `note → patient` compares `note.patient_id` directly, and `practice` is left out between the two association tables.
+2. If no table is left, the policy is a **comparison** on the row (`note.patient_id = <patient_id>`).
+3. If every table left is proven, they are read through a **view**: `EXISTS (SELECT 1 FROM rls_path_<table>_<hash> WHERE path_key = note.patient_id)`, where the view is `SELECT patient_practice.patient_id AS path_key FROM patient_practice JOIN provider_practice ON ... WHERE provider_practice.provider_id = <provider_id>`. Postgres inlines the view, so the policy stays an index probe whose cost does not depend on how many rows the session can reach, and its plan holds none of the tables' own policies.
 4. Otherwise the policy is the **inline** subquery over the tables left, and resolving it warns with `rls.paths.PathPolicyWarning`, naming the tables that are not proven and why.
 
 Take the warning seriously for paths that are queried often. An inline subquery reads every table under its own policies, and when those are path policies too, each reads the rest of the path again, so the tree Postgres plans grows exponentially with the length of the path: in the [load tests](loadtest/README.md#compared-with-from_relationship), planning a point query through a chain of 2, 4, 6 and 8 tables takes 0.4, 3.7, 45 and 426 ms written inline, and 2.3 ms at depth 8 with `auto`. With JIT on, Postgres also compiles that whole tree whenever the estimated cost exceeds `jit_above_cost`, which [`statement_timeout`](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-STATEMENT-TIMEOUT) cannot interrupt: on Postgres 16, an `UPDATE` of every note in [`test/path_models.py`](test/path_models.py), with the default estimates of unanalyzed tables, compiles 16,915 functions in 117 s written inline, against 159 functions in 0.06 s with `auto`. If a path cannot be proven, make it provable where you can, and consider turning JIT off. `from_relationship(...)` without `condition_arg` reads only the next table, but it grants whatever that table's policies grant, so it means the same as the path only when each table on the path grants exactly its own path (apart from policies every table on it shares, such as a bypass or admin policy).
 
-Declaring the tables in between with `from_path` is what makes the views possible: in the example, `user_practice` needs `Policy.from_path("practice", "providers", condition_arg=provider_id)`, `practice` needs `Policy.from_path("providers", condition_arg=provider_id)`, `provider_practice` needs `Policy.from_path("provider", condition_arg=provider_id)` and `provider` needs `Policy.from_primary_key(provider_id)`. An association table needs a mapped class to declare them (a class mapped to the table, besides the `secondary=` relationship), since `from_path` follows relationships. [`test/path_models.py`](test/path_models.py) declares the whole schema.
+Declaring the tables in between with `from_path` is what makes the views possible: in the example, `patient_practice` needs `Policy.from_path("practice", "providers", condition_arg=provider_id)`, `practice` needs `Policy.from_path("providers", condition_arg=provider_id)`, `provider_practice` needs `Policy.from_path("provider", condition_arg=provider_id)` and `provider` needs `Policy.from_primary_key(provider_id)`. An association table needs a mapped class to declare them (a class mapped to the table, besides the `secondary=` relationship), since `from_path` follows relationships. [`test/path_models.py`](test/path_models.py) declares the whole schema.
 
-The guarantee that `auto` grants exactly what `inline` grants holds under the [assumptions](#assumptions) above; `test/test_paths_db.py` checks it for every session against a database, including with a restrictive policy, an external policy, and views owned by a role subject to row level security. Two differences remain, both in writes: a row that references a missing row of a table the path left out is rejected by the foreign key rather than by the policy, and a statement that inserts the referenced row itself in a data-modifying CTE (`WITH a AS (INSERT INTO account ...) INSERT INTO note ...`) passes a policy that left `account` out, while the inline subquery, reading the statement's snapshot, does not see that row.
+The guarantee that `auto` grants exactly what `inline` grants holds under the [assumptions](#assumptions) above; `test/test_paths_db.py` checks it for every session against a database, including with a restrictive policy, an external policy, and views owned by a role subject to row level security. Two differences remain, both in writes: a row that references a missing row of a table the path left out is rejected by the foreign key rather than by the policy, and a statement that inserts the referenced row itself in a data-modifying CTE (`WITH a AS (INSERT INTO patient ...) INSERT INTO note ...`) passes a policy that left `patient` out, while the inline subquery, reading the statement's snapshot, does not see that row.
 
 **Views.** Views are named after their query, shared by every policy that reads the same tables the same way, and never altered: a changed path gets a new view. Alembic autogenerate creates them (`create_rls_path_view`) before the policies that use them, and drops the ones no policy uses any more (`drop_rls_path_view`) right after the policies, before the tables they read may be dropped; `create_policies_no_commit` creates them too, but does not drop unused ones. A view reads its tables with its owner's privileges, which is the role that ran the migration, and is granted `SELECT` to `PUBLIC`, since every role querying a table whose policy reads it needs that privilege. Selecting from it directly returns the keys of the session's own context values, which any role can set (see the [threat model](#goals-and-threat-model)). Two things depend on the owner:
 

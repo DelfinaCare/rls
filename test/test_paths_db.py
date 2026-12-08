@@ -28,7 +28,7 @@ from test import path_models
 
 _APP = "path_app"
 _MIGRATOR = "path_migrator"
-_INSERT_ACCOUNTS = (*range(1, 8), None, 99)
+_INSERT_PATIENTS = (*range(1, 8), None, 99)
 
 # Waits fail instead of hanging the suite: a lock wait raises an error that
 # names the statement, and a stuck test dumps every thread's stack. JIT is
@@ -166,13 +166,13 @@ def _observe_session(Base: typing.Any, sess: session.RlsSession) -> dict[str, li
         sess.rollback()
     note = Base.metadata.tables["note"]
     inserts = []
-    for i, account_id in enumerate(_INSERT_ACCOUNTS):
+    for i, patient_id in enumerate(_INSERT_PATIENTS):
         try:
             with sess.begin_nested():
-                sess.execute(note.insert().values(id=100 + i, account_id=account_id))
-            inserts.append((account_id, "ok"))
+                sess.execute(note.insert().values(id=100 + i, patient_id=patient_id))
+            inserts.append((patient_id, "ok"))
         except exc.DBAPIError as error:
-            inserts.append((account_id, _outcome(error)))
+            inserts.append((patient_id, _outcome(error)))
     seen["note insert"] = inserts
     sess.rollback()
     return seen
@@ -236,28 +236,28 @@ class PlainEquivalenceTests(_Equivalence):
     def test_expected_rows(self) -> None:
         """Not just equal: what the policies mean."""
         notes = self.auto["provider 1"]["note read"]
-        # Practices 1 and 2: accounts 1, 2, 3 and 5; and the guide of 5.
+        # Practices 1 and 2: patients 1, 2, 3 and 5; and the guide of 5.
         self.assertEqual(notes, [(1,), (2,), (3,), (4,), (6,)])
         self.assertEqual(self.auto["provider 3"]["note read"], [(1,), (2,), (3,), (5,)])
-        self.assertEqual(self.auto["account 1"]["note read"], [(1,), (2,)])
+        self.assertEqual(self.auto["patient 1"]["note read"], [(1,), (2,)])
         self.assertEqual(self.auto["unset"]["note read"], [])
         self.assertEqual(len(self.auto["bypass"]["note read"]), 9)
         self.assertEqual(len(self.auto["admin"]["note read"]), 9)
-        inserts = dict(self.auto["account 1"]["note insert"])
+        inserts = dict(self.auto["patient 1"]["note insert"])
         self.assertEqual(inserts[1], "ok")
         self.assertEqual(inserts[2], "rejected")
         self.assertEqual(inserts[99], "rejected")
 
 
 class RestrictedAccountEquivalenceTests(_Equivalence):
-    """A restrictive policy on account keeps it in the paths that read it."""
+    """A restrictive policy on patient keeps it in the paths that read it."""
 
     options = path_models.Options(restrict_accounts=True)
-    # Account's and user_practice's own paths still use views.
+    # Patient's and patient_practice's own paths still use views.
     expected_views = 2
 
     def test_archived_accounts_stay_hidden(self) -> None:
-        # Account 5 is archived: provider 1 no longer sees note 6.
+        # Patient 5 is archived: provider 1 no longer sees note 6.
         self.assertEqual(self.auto["provider 1"]["note read"], [(1,), (2,), (3,), (4,)])
 
 
@@ -269,7 +269,7 @@ class ExternalPolicyEquivalenceTests(_Equivalence):
     expected_views = 2
 
     def test_hidden_practice_stays_hidden(self) -> None:
-        # Account 3 is at practice 2.
+        # Patient 3 is at practice 2.
         self.assertEqual(self.auto["provider 1"]["note read"], [(1,), (2,), (3,), (6,)])
 
 
@@ -310,13 +310,13 @@ class PatientSideTests(unittest.TestCase):
         self.addCleanup(admin.dispose)
         self.addCleanup(app.dispose)
         observed = _observe(Base, app)
-        # Account 3 is at practice 2, where providers 1 and 2 work.
-        self.assertEqual(observed["account 3"]["provider read"], [(1,), (2,)])
-        self.assertEqual(observed["account 3"]["practice read"], [(2,)])
+        # Patient 3 is at practice 2, where providers 1 and 2 work.
+        self.assertEqual(observed["patient 3"]["provider read"], [(1,), (2,)])
+        self.assertEqual(observed["patient 3"]["practice read"], [(2,)])
         self.assertEqual(
-            observed["account 3"]["provider_practice read"], [(1, 2), (2, 2)]
+            observed["patient 3"]["provider_practice read"], [(1, 2), (2, 2)]
         )
-        self.assertEqual(observed["account 6"]["provider read"], [])
+        self.assertEqual(observed["patient 6"]["provider read"], [])
         # Providers see what they see without the patient side.
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", paths.PathPolicyWarning)
@@ -326,8 +326,8 @@ class PatientSideTests(unittest.TestCase):
         self.addCleanup(reference_app.dispose)
         reference = _observe(reference_base, reference_app)
         for label, _, _ in path_models.SESSIONS:
-            if label.startswith("provider") and "account" not in label:
-                for table in ("note", "account", "user_practice"):
+            if label.startswith("provider") and "patient" not in label:
+                for table in ("note", "patient", "patient_practice"):
                     self.assertEqual(
                         observed[label][f"{table} read"],
                         reference[label][f"{table} read"],
@@ -339,7 +339,7 @@ class PatientSideTests(unittest.TestCase):
         Base, admin, app = _setup(path_models.Options(patient_side=True), _MIGRATOR)
         self.addCleanup(admin.dispose)
         self.addCleanup(app.dispose)
-        context = path_models.Context(account_id=3)
+        context = path_models.Context(patient_id=3)
         with (
             session.RlsSession(context=context, bind=app) as sess,
             self.assertRaisesRegex(exc.DBAPIError, "infinite recursion"),
@@ -438,13 +438,13 @@ class AlembicTests(unittest.TestCase):
         self.assertEqual(len(_views(self.admin)), 3)
         self.assertEqual(self._ops(Base), [])
 
-        # A restrictive policy on account: note's paths no longer use the
-        # view of accounts by guide, which is dropped after the policies.
+        # A restrictive policy on patient: note's paths no longer use the
+        # view of patients by guide, which is dropped after the policies.
         restricted = self._build(restrict_accounts=True)
         change = self._flat(self._ops(restricted))
         drops = [op for op in change if isinstance(op, alembic_ops.DropPathViewOp)]
         self.assertEqual(len(drops), 1)
-        self.assertTrue(drops[0].name.startswith("rls_path_account_"))
+        self.assertTrue(drops[0].name.startswith("rls_path_patient_"))
         last_policy_drop = max(
             i for i, op in enumerate(change) if isinstance(op, alembic_ops.DropPolicyOp)
         )
