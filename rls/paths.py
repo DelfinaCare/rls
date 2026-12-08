@@ -125,7 +125,8 @@ class PathView:
         statement, so every role that queries a table with a policy reading
         it needs ``SELECT`` on it.  It only returns the keys of the current
         session's context values, which any role can set (see the threat
-        model in the README).
+        model in the README), and only to roles with a privilege on the
+        table whose policy reads it (see ``_may_access``).
         """
         return [
             (
@@ -138,6 +139,28 @@ class PathView:
     @property
     def drop_sql(self) -> str:
         return f"DROP VIEW {self.qualified_name}"
+
+
+def _may_access(table: sqlalchemy.Table) -> elements.ColumnElement:
+    """Whether the current role has a privilege on ``table`` that its
+    policies apply to (on the table or on any of its columns).
+
+    A view reads its tables with its owner's privileges and is granted to
+    every role, so it returns nothing to a role that may not access the
+    table whose policy reads it: such a role cannot read the path's links
+    through it.  It reads the role's privileges when queried, so later
+    grants and revocations apply.  ``current_user`` is the role running the
+    query, not the view's owner, and the check reads no column, so Postgres
+    evaluates it once per query.
+    """
+    name = policy.quote_table(table.name, table.schema).replace("'", "''")
+    regclass: elements.ColumnElement = sql.literal_column(f"'{name}'::regclass")
+    return sqlalchemy.or_(
+        sqlalchemy.func.has_any_column_privilege(
+            regclass, sql.literal_column("'SELECT, INSERT, UPDATE'")
+        ),
+        sqlalchemy.func.has_table_privilege(regclass, sql.literal_column("'DELETE'")),
+    )
 
 
 def path_views(metadata: sqlalchemy.MetaData) -> list[PathView]:
@@ -423,7 +446,11 @@ class PathPolicy(policy.DeferredPolicy):
         reasons = {
             raw.steps[i].table.fullname: unproven[i] for i in kept if i in unproven
         }
-        view = self._view(chain) if chain.steps and not reasons else None
+        view = (
+            self._view(chain, typing.cast(sqlalchemy.Table, mapper.local_table))
+            if chain.steps and not reasons
+            else None
+        )
         return _Plan(chain, view, reasons)
 
     @staticmethod
@@ -492,14 +519,14 @@ class PathPolicy(policy.DeferredPolicy):
             self.condition_arg.comparator_name, self.condition_arg.type
         )
 
-    def _view(self, chain: _Chain) -> PathView:
+    def _view(self, chain: _Chain, table: sqlalchemy.Table) -> PathView:
         # The key is projected as stored: a type's column_expression (e.g. a
         # TypeDecorator that lowercases it) would change which rows match.
         key = sqlalchemy.type_coerce(chain.steps[0].in_col, sqltypes.NullType())
         query = (
             sqlalchemy.select(key.label("path_key"))
             .select_from(self._join(chain))
-            .where(chain.steps[-1].out_col == self._value())
+            .where(chain.steps[-1].out_col == self._value(), _may_access(table))
         )
         definition = str(
             query.compile(

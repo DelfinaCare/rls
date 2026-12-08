@@ -92,8 +92,22 @@ def _library(
 
 
 _BOOK_PATH = policy.Policy.from_path("author", "owner", condition_arg=_OWNER)
+
+
+def _gate(table: str) -> str:
+    """The condition of a view read by ``table``'s policy: the role may
+    access ``table``."""
+    return (
+        f" AND (has_any_column_privilege('{table}'::regclass, "
+        f"'SELECT, INSERT, UPDATE') OR has_table_privilege('{table}'::regclass, "
+        "'DELETE'))"
+    )
+
+
 _VIEW_SQL = (
-    "SELECT authors.id AS path_key FROM authors WHERE authors.owner_id = " + _SETTING
+    "SELECT authors.id AS path_key FROM authors WHERE authors.owner_id = "
+    + _SETTING
+    + _gate("books")
 )
 
 
@@ -247,7 +261,7 @@ class TestStrategy(unittest.TestCase):
 
     def test_gaia_shape(self) -> None:
         """The provider's patients: one join of the two association tables,
-        shared by every table on the way."""
+        shared by the policies of each table on the way."""
         Base = path_models.build()
         exprs, warned = _resolve(Base)
         self.assertEqual(warned, [])
@@ -259,24 +273,28 @@ class TestStrategy(unittest.TestCase):
             " ".join(v.definition.split()) for v in paths.path_views(Base.metadata)
         )
         provider = _SETTING.replace("owner_id", "provider_id")
+        patients = (
+            "SELECT patient_practice.patient_id AS path_key FROM patient_practice "
+            "JOIN provider_practice ON patient_practice.practice_id = "
+            "provider_practice.practice_id "
+            f"WHERE provider_practice.provider_id = {provider}"
+        )
+        practices = (
+            "SELECT provider_practice.practice_id AS path_key "
+            "FROM provider_practice "
+            f"WHERE provider_practice.provider_id = {provider}"
+        )
         self.assertEqual(
             definitions,
             [
                 (
                     "SELECT patient.id AS path_key FROM patient "
-                    f"WHERE patient.guide_id = {provider}"
+                    f"WHERE patient.guide_id = {provider}" + _gate("note")
                 ),
-                (
-                    "SELECT patient_practice.patient_id AS path_key FROM patient_practice "
-                    "JOIN provider_practice ON patient_practice.practice_id = "
-                    "provider_practice.practice_id "
-                    f"WHERE provider_practice.provider_id = {provider}"
-                ),
-                (
-                    "SELECT provider_practice.practice_id AS path_key "
-                    "FROM provider_practice "
-                    f"WHERE provider_practice.provider_id = {provider}"
-                ),
+                patients + _gate("note"),
+                patients + _gate("patient"),
+                practices + _gate("patient_practice"),
+                practices + _gate("practice"),
             ],
         )
 
@@ -579,7 +597,9 @@ class TestForeignKeys(unittest.TestCase):
         [view] = paths.path_views(Base.metadata)
         self.assertEqual(
             " ".join(view.definition.split()),
-            "SELECT users.id AS path_key FROM users WHERE users.id = " + _SETTING,
+            "SELECT users.id AS path_key FROM users WHERE users.id = "
+            + _SETTING
+            + _gate("authors"),
         )
         self.assertIn(view.name, exprs["authors"][0])
 

@@ -233,7 +233,7 @@ class _Equivalence(unittest.TestCase):
 
 class PlainEquivalenceTests(_Equivalence):
     options = path_models.Options()
-    expected_views = 3
+    expected_views = 5
 
     def test_expected_rows(self) -> None:
         """Not just equal: what the policies mean."""
@@ -256,7 +256,7 @@ class RestrictedAccountEquivalenceTests(_Equivalence):
 
     options = path_models.Options(restrict_accounts=True)
     # Patient's and patient_practice's own paths still use views.
-    expected_views = 2
+    expected_views = 3
 
     def test_archived_accounts_stay_hidden(self) -> None:
         # Patient 5 is archived: provider 1 no longer sees note 6.
@@ -282,7 +282,7 @@ class OwnerSubjectToRlsEquivalenceTests(_Equivalence):
 
     options = path_models.Options()
     owner = _MIGRATOR
-    expected_views = 3
+    expected_views = 5
 
 
 class OwnerBypassingRlsEquivalenceTests(_Equivalence):
@@ -291,7 +291,7 @@ class OwnerBypassingRlsEquivalenceTests(_Equivalence):
 
     options = path_models.Options(mode=policy.RlsMode.enable)
     owner = _MIGRATOR
-    expected_views = 3
+    expected_views = 5
 
 
 class PatientSideTests(unittest.TestCase):
@@ -430,6 +430,55 @@ class KeyTypeTests(unittest.TestCase):
             self.assertEqual(seen["auto", value], seen["inline", value], value)
 
 
+class ViewPrivilegeTests(unittest.TestCase):
+    """A view is granted to every role, but returns nothing to a role that
+    may not access the table whose policy reads it."""
+
+    def test_views_follow_the_privileges_on_the_policy_table(self) -> None:
+        Base = test_paths._library([test_paths._BOOK_PATH])
+        policy.resolved_policies(Base.metadata)
+        [view] = paths.path_views(Base.metadata)
+        admin, app = _new_database()
+        self.addCleanup(admin.dispose)
+        self.addCleanup(app.dispose)
+        other = f"{_APP}_other"
+        with admin.begin() as connection:
+            Base.metadata.create_all(connection)
+            create_policies.create_policies_no_commit(Base, connection)
+            connection.execute(
+                sqlalchemy.text(
+                    f"CREATE ROLE {other};"
+                    "INSERT INTO users VALUES (1), (2);"
+                    "INSERT INTO authors VALUES (1, 1), (2, 2);"
+                    "INSERT INTO books VALUES (1, 1), (2, 2);"
+                )
+            )
+
+        def read(*grants: str) -> list[int]:
+            with admin.begin() as connection:
+                for grant in grants:
+                    connection.execute(sqlalchemy.text(f"{grant} TO {other}"))
+                connection.execute(
+                    sqlalchemy.text(f"SET LOCAL ROLE {other}; SET rls.owner_id = '1'")
+                )
+                keys = connection.execute(
+                    sqlalchemy.text(f"SELECT path_key FROM {view.name}")
+                )
+                return list(keys.scalars())
+
+        # Even with the path's tables, which its policies let it read.
+        self.assertEqual(read(), [])
+        self.assertEqual(read("GRANT SELECT ON users, authors"), [])
+        # Privileges are read when the view is queried.
+        self.assertEqual(read("GRANT SELECT (id) ON books"), [1])
+        with admin.begin() as connection:
+            connection.execute(
+                sqlalchemy.text(f"SET LOCAL ROLE {other}; SET rls.owner_id = '1'")
+            )
+            ids = connection.execute(sqlalchemy.text("SELECT id FROM books"))
+            self.assertEqual(list(ids.scalars()), [1])
+
+
 class AlembicTests(unittest.TestCase):
     def setUp(self) -> None:
         self.admin, self.app = _new_database()
@@ -476,7 +525,7 @@ class AlembicTests(unittest.TestCase):
         view_creates = [
             i for i, kind in enumerate(kinds) if kind is alembic_ops.CreatePathViewOp
         ]
-        self.assertEqual(len(view_creates), 3)
+        self.assertEqual(len(view_creates), 5)
         last_table = max(
             i
             for i, kind in enumerate(kinds)
@@ -485,27 +534,28 @@ class AlembicTests(unittest.TestCase):
         first_policy = kinds.index(alembic_ops.CreatePolicyOp)
         self.assertTrue(all(last_table < i < first_policy for i in view_creates))
         self._run(ops)
-        self.assertEqual(len(_views(self.admin)), 3)
+        self.assertEqual(len(_views(self.admin)), 5)
         self.assertEqual(self._ops(Base), [])
 
-        # A restrictive policy on patient: note's paths no longer use the
-        # view of patients by guide, which is dropped after the policies.
+        # A restrictive policy on patient: note's paths no longer use views
+        # (they read patient under its policies), so its two views (of
+        # patients by guide and by practice) are dropped after the policies.
         restricted = self._build(restrict_accounts=True)
         change = self._flat(self._ops(restricted))
         drops = [op for op in change if isinstance(op, alembic_ops.DropPathViewOp)]
-        self.assertEqual(len(drops), 1)
-        self.assertTrue(drops[0].name.startswith("rls_path_patient_"))
+        self.assertEqual(len(drops), 2)
+        self.assertTrue(all("'note'::regclass" in op.definition for op in drops))
         last_policy_drop = max(
             i for i, op in enumerate(change) if isinstance(op, alembic_ops.DropPolicyOp)
         )
-        self.assertGreater(change.index(drops[0]), last_policy_drop)
+        self.assertTrue(all(change.index(op) > last_policy_drop for op in drops))
         self._run(change)
-        self.assertEqual(len(_views(self.admin)), 2)
+        self.assertEqual(len(_views(self.admin)), 3)
         self.assertEqual(self._ops(restricted), [])
 
         # The downgrade recreates the view from its stored definition.
         self._run([op.reverse() for op in reversed(change)])
-        self.assertEqual(len(_views(self.admin)), 3)
+        self.assertEqual(len(_views(self.admin)), 5)
         self.assertEqual(self._ops(Base), [])
 
     def test_views_are_dropped_before_tables(self) -> None:
@@ -519,7 +569,7 @@ class AlembicTests(unittest.TestCase):
         view_drops = [
             i for i, kind in enumerate(kinds) if kind is alembic_ops.DropPathViewOp
         ]
-        self.assertEqual(len(view_drops), 3)
+        self.assertEqual(len(view_drops), 5)
         self.assertTrue(all(i < first_table_drop for i in view_drops))
 
     def test_views_in_a_schema_left_empty_are_dropped(self) -> None:
