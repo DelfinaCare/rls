@@ -17,6 +17,7 @@ from alembic import operations as alembic_operations
 from alembic.operations import ops as alembic_ops_module
 from sqlalchemy import exc
 from sqlalchemy import orm
+from sqlalchemy.dialects import postgresql
 
 from rls import alembic_ops
 from rls import create_policies
@@ -25,6 +26,7 @@ from rls import policy
 from rls import register
 from rls import session
 from test import path_models
+from test import test_paths
 
 _APP = "path_app"
 _MIGRATOR = "path_migrator"
@@ -378,6 +380,54 @@ class CreatePoliciesTests(unittest.TestCase):
                 )
             ).scalars()
             self.assertEqual(list(created), sorted(names))
+
+
+class KeyTypeTests(unittest.TestCase):
+    def test_a_case_insensitive_key_grants_what_inline_grants(self) -> None:
+        """A citext key compared with a VARCHAR context value: the foreign
+        key matches case-insensitively, the policy's comparison does not."""
+        seen: dict[tuple[str, str], list[int]] = {}
+        values = ("Alice@example.com", "alice@example.com")
+        for strategy in ("auto", "inline"):
+            Base = test_paths._keyed(
+                postgresql.CITEXT(),
+                postgresql.CITEXT(),
+                sqlalchemy.String(),
+                strategy=strategy,
+            )
+            admin, app = _new_database()
+            self.addCleanup(admin.dispose)
+            self.addCleanup(app.dispose)
+            with admin.begin() as connection:
+                connection.execute(sqlalchemy.text("CREATE EXTENSION citext"))
+                Base.metadata.create_all(connection)
+                create_policies.create_policies_no_commit(Base, connection)
+                connection.execute(
+                    sqlalchemy.text(
+                        f"GRANT SELECT ON ALL TABLES IN SCHEMA public TO {_APP}"
+                    )
+                )
+                connection.execute(
+                    sqlalchemy.text(
+                        "INSERT INTO account VALUES ('Alice@example.com');"
+                        "INSERT INTO note VALUES (1, 'Alice@example.com'), "
+                        "(2, 'alice@example.com')"
+                    )
+                )
+            for value in values:
+                with app.connect() as connection:
+                    connection.execute(
+                        sqlalchemy.text("SELECT set_config('rls.key', :value, false)"),
+                        {"value": value},
+                    )
+                    seen[strategy, value] = sorted(
+                        connection.execute(
+                            sqlalchemy.text("SELECT id FROM note")
+                        ).scalars()
+                    )
+        self.assertEqual(seen["inline", "alice@example.com"], [])
+        for value in values:
+            self.assertEqual(seen["auto", value], seen["inline", value], value)
 
 
 class AlembicTests(unittest.TestCase):

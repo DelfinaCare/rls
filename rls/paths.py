@@ -42,6 +42,7 @@ import dataclasses
 import enum
 import hashlib
 import json
+import re
 import typing
 import warnings
 
@@ -178,6 +179,13 @@ def _type_sql(type_: typing.Any) -> str:
     return str(
         sqlalchemy.types.to_instance(type_).compile(dialect=policy._POSTGRES_DIALECT)
     )
+
+
+def _equality_type(type_: typing.Any) -> str:
+    """A type as Postgres compares its values: the length or precision of
+    ``VARCHAR(255)`` or ``NUMERIC(10, 2)`` does not change its ``=``, its
+    collation does."""
+    return re.sub(r"\(\s*\d+(\s*,\s*\d+)?\s*\)", "", _type_sql(type_))
 
 
 def _same_value(a: policy.ConditionArg, b: policy.ConditionArg) -> bool:
@@ -407,7 +415,9 @@ class PathPolicy(policy.DeferredPolicy):
             if reason is not None:
                 unproven[i] = reason
         kept = [
-            i for i in range(len(raw.steps)) if i not in self._left_out(raw, unproven)
+            i
+            for i in range(len(raw.steps))
+            if i not in self._left_out(raw, unproven, self.condition_arg.type)
         ]
         chain = _Chain(raw.start, tuple(raw.steps[i] for i in kept))
         reasons = {
@@ -417,10 +427,20 @@ class PathPolicy(policy.DeferredPolicy):
         return _Plan(chain, view, reasons)
 
     @staticmethod
-    def _left_out(raw: _Chain, unproven: dict[int, str]) -> set[int]:
+    def _left_out(
+        raw: _Chain, unproven: dict[int, str], value_type: typing.Any
+    ) -> set[int]:
         """The proven steps of ``raw`` entered and left by their primary key,
         whose row a foreign key from the neighbouring kept column
-        guarantees, so that the neighbours can be compared directly."""
+        guarantees, so that the neighbours can be compared directly.
+
+        Comparing the neighbours directly is only the same as comparing each
+        with the key if they compare values the way the key does, so the
+        neighbouring columns (or, after the last step, the context value)
+        must have the key's type and collation. The foreign key compares
+        with the key's equality: a ``citext`` column referencing a ``citext``
+        key matches it case-insensitively, while the key compared with a
+        ``VARCHAR`` context value matches case-sensitively."""
         left_out: set[int] = set()
         changed = True
         while changed:
@@ -446,6 +466,12 @@ class PathPolicy(policy.DeferredPolicy):
                     if position + 1 < len(kept)
                     else None
                 )
+                compared = following.type if following is not None else value_type
+                if any(
+                    _equality_type(type_) != _equality_type(pk.type)
+                    for type_ in (previous.type, compared)
+                ):
+                    continue
                 if _references(previous, pk) or (
                     following is not None and _references(following, pk)
                 ):

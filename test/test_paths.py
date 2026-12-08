@@ -10,6 +10,7 @@ import pydantic
 import sqlalchemy
 from sqlalchemy import orm
 from sqlalchemy import sql
+from sqlalchemy.dialects import postgresql
 
 from rls import paths
 from rls import policy
@@ -278,6 +279,88 @@ class TestStrategy(unittest.TestCase):
                 ),
             ],
         )
+
+
+def _keyed(
+    key_type: typing.Any,
+    fk_type: typing.Any,
+    value_type: typing.Any,
+    strategy: str = "auto",
+) -> typing.Any:
+    """Notes reference an account by a ``key_type`` key through an
+    ``fk_type`` column; the context value is cast to ``value_type``."""
+
+    class Base(orm.DeclarativeBase):
+        pass
+
+    register.base_wrapper(Base)
+    key_arg = policy.ConditionArg(comparator_name="key", type=value_type)
+
+    class Account(Base):
+        __tablename__ = "account"
+        key = sqlalchemy.Column(key_type, primary_key=True)
+        __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+            policy.Policy.from_primary_key(key_arg)
+        ]
+
+    class Note(Base):
+        __tablename__ = "note"
+        id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+        account_key = sqlalchemy.Column(
+            fk_type, sqlalchemy.ForeignKey("account.key"), nullable=False
+        )
+        account = orm.relationship(Account)
+        __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+            policy.Policy.from_path("account", condition_arg=key_arg, strategy=strategy)
+        ]
+
+    Base.models = (Account, Note)
+    return Base
+
+
+class TestLeftOutTypes(unittest.TestCase):
+    """A table is only left out when its neighbours compare values the way
+    its key does."""
+
+    def _note(self, *types: typing.Any) -> str:
+        exprs, warned = _resolve(_keyed(*types))
+        self.assertEqual(warned, [])
+        [expr] = exprs["note"]
+        return expr
+
+    def test_same_types_are_left_out(self) -> None:
+        self.assertTrue(
+            self._note(
+                postgresql.CITEXT(), postgresql.CITEXT(), postgresql.CITEXT()
+            ).startswith("note.account_key = ")
+        )
+
+    def test_length_does_not_matter(self) -> None:
+        self.assertTrue(
+            self._note(
+                sqlalchemy.String(255), sqlalchemy.String(255), sqlalchemy.String()
+            ).startswith("note.account_key = ")
+        )
+
+    def test_value_of_another_type_reads_the_key(self) -> None:
+        # citext = citext (the foreign key) ignores case, but the key
+        # compared with a VARCHAR value does not.
+        expr = self._note(postgresql.CITEXT(), postgresql.CITEXT(), sqlalchemy.String())
+        self.assertTrue(expr.startswith("(EXISTS (SELECT 1 FROM rls_path_account_"))
+
+    def test_column_of_another_type_reads_the_key(self) -> None:
+        expr = self._note(
+            sqlalchemy.Integer(), sqlalchemy.BigInteger(), sqlalchemy.Integer()
+        )
+        self.assertTrue(expr.startswith("(EXISTS (SELECT 1 FROM rls_path_account_"))
+
+    def test_collation_matters(self) -> None:
+        expr = self._note(
+            sqlalchemy.String(collation="und-x-icu"),
+            sqlalchemy.String(),
+            sqlalchemy.String(collation="und-x-icu"),
+        )
+        self.assertTrue(expr.startswith("(EXISTS (SELECT 1 FROM rls_path_account_"))
 
 
 class TestProof(unittest.TestCase):
