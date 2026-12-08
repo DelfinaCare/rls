@@ -39,6 +39,10 @@ def create_policies_no_commit(
     # Policies may call these helper functions, so they are created first.
     for function in policy_module.row_visible_functions(Base.metadata):
         connection.execute(sqlalchemy.text(function.create_sql.replace(":", "\\:")))
+    # Path views and policies call the privilege check functions.
+    for check in paths.path_privilege_checks(Base.metadata):
+        for statement in check.create_sql:
+            connection.execute(sqlalchemy.text(statement.replace(":", "\\:")))
     # Views are named after their definition, so an existing one is current.
     # It is looked up in its own schema only, never along the search_path.
     for view in paths.path_views(Base.metadata):

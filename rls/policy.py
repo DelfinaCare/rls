@@ -782,8 +782,9 @@ class DeferredPolicy(pydantic.BaseModel):
     def resolve_with_views(
         self, mapper: orm.Mapper
     ) -> tuple[Policy, tuple[typing.Any, ...]]:
-        """Build the ``Policy`` and the ``rls.paths.PathView`` objects it
-        reads, which must exist before it is created."""
+        """Build the ``Policy`` and the ``rls.paths.PathView`` and
+        ``rls.paths.PrivilegeCheck`` objects it uses, which must exist before
+        it is created."""
         return self.resolve(mapper), ()
 
     def referenced_tables(self, mapper: orm.Mapper) -> frozenset[str]:

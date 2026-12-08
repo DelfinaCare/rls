@@ -1,6 +1,7 @@
 """Path policies: how ``Strategy.auto`` writes them, and when it may leave
 tables out or read them through a view (see ``rls.paths``)."""
 
+import re
 import types
 import typing
 import unittest
@@ -21,9 +22,29 @@ _OWNER = policy.ConditionArg(comparator_name="owner_id", type=sqlalchemy.Integer
 _SETTING = "(SELECT CAST(nullif(current_setting('rls.owner_id', true), '') AS INTEGER))"
 
 
+_CHECK = re.compile(
+    r"\(SELECT rls_require_select_[0-9a-f]{12}\('([^']*)'::regclass, "
+    r"ARRAY\[([^\]]*)\]::text\[\]\)\)( AND )?"
+)
+
+
+def _checks(sql_text: str) -> list[tuple[str, list[str]]]:
+    """The tables and columns whose privileges ``sql_text`` checks."""
+    return [
+        (table, [c.strip().strip("'") for c in columns.split(",")])
+        for table, columns, _ in _CHECK.findall(" ".join(sql_text.split()))
+    ]
+
+
+def _unchecked(sql_text: str) -> str:
+    """``sql_text`` without the privilege checks, whitespace normalised."""
+    return _CHECK.sub("", " ".join(sql_text.split())).removesuffix(" AND ")
+
+
 def _expr(p: typing.Any) -> str:
-    """A policy's expression without the bypass check, whitespace normalised."""
-    expr = " ".join(p.expr.split())
+    """A policy's expression without the bypass check or the privilege
+    checks, whitespace normalised."""
+    expr = _unchecked(p.expr)
     bypass = "(SELECT CAST(nullif(current_setting('rls.bypass_rls', true), '') AS BOOLEAN)) OR "
     return expr.removeprefix(bypass)
 
@@ -94,20 +115,8 @@ def _library(
 _BOOK_PATH = policy.Policy.from_path("author", "owner", condition_arg=_OWNER)
 
 
-def _gate(table: str) -> str:
-    """The condition of a view read by ``table``'s policy: the role may
-    access ``table``."""
-    return (
-        f" AND (has_any_column_privilege('{table}'::regclass, "
-        f"'SELECT, INSERT, UPDATE') OR has_table_privilege('{table}'::regclass, "
-        "'DELETE'))"
-    )
-
-
 _VIEW_SQL = (
-    "SELECT authors.id AS path_key FROM authors WHERE authors.owner_id = "
-    + _SETTING
-    + _gate("books")
+    "SELECT authors.id AS path_key FROM authors WHERE authors.owner_id = " + _SETTING
 )
 
 
@@ -126,7 +135,7 @@ class TestStrategy(unittest.TestCase):
         Base = _library([_BOOK_PATH])
         exprs, warned = _resolve(Base)
         [view] = paths.path_views(Base.metadata)
-        self.assertEqual(" ".join(view.definition.split()), _VIEW_SQL)
+        self.assertEqual(_unchecked(view.definition), _VIEW_SQL)
         self.assertTrue(view.name.startswith("rls_path_authors_"))
         self.assertEqual(
             exprs["books"],
@@ -189,7 +198,7 @@ class TestStrategy(unittest.TestCase):
         _resolve(Base)
         [view] = paths.path_views(Base.metadata)
         # Not abs(authors.id), which would match the keys of other authors.
-        self.assertEqual(" ".join(view.definition.split()), _VIEW_SQL)
+        self.assertEqual(_unchecked(view.definition), _VIEW_SQL)
 
     def test_inline_reads_every_table(self) -> None:
         Base = _library(
@@ -252,7 +261,7 @@ class TestStrategy(unittest.TestCase):
         exprs, _ = _resolve(Base)
         self.assertEqual(exprs["authors"], [f"authors.owner_id = {_SETTING}"])
         [view] = paths.path_views(Base.metadata)
-        self.assertEqual(" ".join(view.definition.split()), _VIEW_SQL)
+        self.assertEqual(_unchecked(view.definition), _VIEW_SQL)
 
     def test_default_names(self) -> None:
         Base = _library([_BOOK_PATH])
@@ -261,7 +270,7 @@ class TestStrategy(unittest.TestCase):
 
     def test_gaia_shape(self) -> None:
         """The provider's patients: one join of the two association tables,
-        shared by the policies of each table on the way."""
+        shared by every table on the way."""
         Base = path_models.build()
         exprs, warned = _resolve(Base)
         self.assertEqual(warned, [])
@@ -270,7 +279,7 @@ class TestStrategy(unittest.TestCase):
             f"note.patient_id = {_SETTING.replace('owner_id', 'patient_id')}",
         )
         definitions = sorted(
-            " ".join(v.definition.split()) for v in paths.path_views(Base.metadata)
+            _unchecked(v.definition) for v in paths.path_views(Base.metadata)
         )
         provider = _SETTING.replace("owner_id", "provider_id")
         patients = (
@@ -289,12 +298,10 @@ class TestStrategy(unittest.TestCase):
             [
                 (
                     "SELECT patient.id AS path_key FROM patient "
-                    f"WHERE patient.guide_id = {provider}" + _gate("note")
+                    f"WHERE patient.guide_id = {provider}"
                 ),
-                patients + _gate("note"),
-                patients + _gate("patient"),
-                practices + _gate("patient_practice"),
-                practices + _gate("practice"),
+                patients,
+                practices,
             ],
         )
 
@@ -334,6 +341,101 @@ def _keyed(
 
     Base.models = (Account, Note)
     return Base
+
+
+class TestPrivilegeChecks(unittest.TestCase):
+    """The tables a policy does not read itself are checked for the
+    privileges the inline subquery needs (the columns it reads of each),
+    from the end of the path, as Postgres reports the inline subquery's.
+    A view checks those reading its tables under their policies needs."""
+
+    def _policy_checks(self, Base: typing.Any, table: str) -> list[typing.Any]:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", paths.PathPolicyWarning)
+            resolved = policy.resolved_policies(Base.metadata)
+        return [
+            _checks(p.expr) for p in resolved[table] if isinstance(p, policy.Policy)
+        ]
+
+    def test_left_out_tables_are_checked_by_the_policy(self) -> None:
+        Base = _library([_BOOK_PATH])
+        # authors -> users: users is left out.
+        self.assertEqual(self._policy_checks(Base, "authors"), [[("users", ["id"])]])
+
+    def test_tables_read_through_a_view_are_checked_by_the_policy(self) -> None:
+        Base = _library([_BOOK_PATH])
+        self.assertEqual(
+            self._policy_checks(Base, "books"),
+            [[("users", ["id"]), ("authors", ["id", "owner_id"])]],
+        )
+
+    def test_view_tables_are_checked_by_the_view(self) -> None:
+        Base = _library([_BOOK_PATH])
+        [view] = paths.path_views(Base.metadata)
+        # Reading authors under its policies reads users.
+        self.assertEqual(
+            _checks(view.definition),
+            [("users", ["id"]), ("authors", ["id", "owner_id"])],
+        )
+
+    def test_gaia_shape(self) -> None:
+        Base = path_models.build()
+        provider = ("provider", ["id"])
+        provider_practice = ("provider_practice", ["practice_id", "provider_id"])
+        self.assertEqual(
+            sorted(
+                tuple(_checks(v.definition)) for v in paths.path_views(Base.metadata)
+            ),
+            [
+                (provider, ("patient", ["id", "guide_id"])),
+                (provider, provider_practice),
+                (
+                    provider,
+                    provider_practice,
+                    ("practice", ["id"]),
+                    ("patient_practice", ["patient_id", "practice_id"]),
+                ),
+            ],
+        )
+        self.assertEqual(
+            self._policy_checks(Base, "note"),
+            [
+                [("patient", ["id"])],
+                [
+                    provider,
+                    provider_practice,
+                    ("practice", ["id"]),
+                    ("patient_practice", ["patient_id", "practice_id"]),
+                    ("patient", ["id"]),
+                ],
+                [provider, ("patient", ["id", "guide_id"])],
+                [],
+            ],
+        )
+
+    def test_tables_read_inline_are_not_checked(self) -> None:
+        Base = _library([_BOOK_PATH], author_policies=[])
+        # authors is not proven, so books reads it inline (and Postgres
+        # checks its privileges); users is still left out.
+        self.assertEqual(self._policy_checks(Base, "books"), [[("users", ["id"])]])
+        self.assertEqual(paths.path_views(Base.metadata), [])
+
+    def test_inline_checks_nothing(self) -> None:
+        Base = _library(
+            [
+                policy.Policy.from_path(
+                    "author", "owner", condition_arg=_OWNER, strategy="inline"
+                )
+            ]
+        )
+        self.assertEqual(self._policy_checks(Base, "books"), [[]])
+
+    def test_one_function_per_schema(self) -> None:
+        Base = path_models.build()
+        [check] = paths.path_privilege_checks(Base.metadata)
+        self.assertIsNone(check.schemaname)
+        self.assertTrue(check.name.startswith(paths.CHECK_PREFIX))
+        self.assertIn("ERRCODE = '42501'", check.create_sql[0])
 
 
 class TestLeftOutTypes(unittest.TestCase):
@@ -596,10 +698,8 @@ class TestForeignKeys(unittest.TestCase):
         self.assertEqual(warned, [])
         [view] = paths.path_views(Base.metadata)
         self.assertEqual(
-            " ".join(view.definition.split()),
-            "SELECT users.id AS path_key FROM users WHERE users.id = "
-            + _SETTING
-            + _gate("authors"),
+            _unchecked(view.definition),
+            "SELECT users.id AS path_key FROM users WHERE users.id = " + _SETTING,
         )
         self.assertIn(view.name, exprs["authors"][0])
 

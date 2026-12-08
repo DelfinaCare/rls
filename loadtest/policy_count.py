@@ -362,7 +362,10 @@ def _chain_models(depth: int, strategy: str | None = None) -> type[orm.Declarati
 
 def _chain_policies(
     depth: int,
-) -> dict[str, tuple[dict[str, list[policy.Policy]], list[paths.PathView]]]:
+) -> dict[
+    str,
+    tuple[dict[str, list[policy.Policy]], list[paths.PathView | paths.PrivilegeCheck]],
+]:
     """The policies of each style of the chain, and the views they read."""
     styles = {}
     for style, strategy in (
@@ -374,7 +377,11 @@ def _chain_policies(
         resolved = typing.cast(
             dict[str, list[policy.Policy]], policy.resolved_policies(Base.metadata)
         )
-        styles[style] = (resolved, paths.path_views(Base.metadata))
+        objects: list[paths.PathView | paths.PrivilegeCheck] = [
+            *paths.path_privilege_checks(Base.metadata),
+            *paths.path_views(Base.metadata),
+        ]
+        styles[style] = (resolved, objects)
     styles["legacy"] = styles["generated"]
     return styles
 
@@ -424,8 +431,9 @@ def run_chain(admin: sqlalchemy.Engine, timer: Timer, args: argparse.Namespace) 
     for style in ("legacy", "generated", "path_inline", "path_auto"):
         style_policies, views = styles[style]
         with admin.begin() as connection:
-            # The views are created by the (superuser) admin, so they read
-            # the tables without their policies.
+            # The views (and the function they call) are created by the
+            # (superuser) admin, so they read the tables without their
+            # policies.
             for view in views:
                 for statement in view.create_sql:
                     _execute(connection, statement)

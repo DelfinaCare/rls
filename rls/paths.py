@@ -36,6 +36,11 @@ What is left after leaving tables out is written as:
 - the view, if every table left is proven;
 - the inline subquery otherwise, with a ``PathPolicyWarning`` naming the
   tables that are not proven.
+
+The tables a policy no longer reads itself are not checked for the
+privileges of the role running the statement, so the policy (and the view)
+calls a function that raises the error the inline subquery would (see
+``PrivilegeCheck``).
 """
 
 import dataclasses
@@ -55,6 +60,31 @@ from sqlalchemy.sql import sqltypes
 from rls import policy
 
 VIEW_PREFIX = "rls_path_"
+CHECK_PREFIX = "rls_require_select_"
+
+# The body of the function that raises Postgres's own error when the role
+# running the statement may not read the columns a path reads without
+# Postgres checking them.  No "%" or ":", which the statements' execution
+# would interpret; every name is from pg_catalog.
+_CHECK_BODY = """
+DECLARE
+    relation ALIAS FOR $1;
+    columns ALIAS FOR $2;
+    column_name text;
+BEGIN
+    FOREACH column_name IN ARRAY columns LOOP
+        IF NOT pg_catalog.has_column_privilege(relation, column_name, 'SELECT') THEN
+            RAISE EXCEPTION USING
+                ERRCODE = '42501',
+                MESSAGE = 'permission denied for table ' OPERATOR(pg_catalog.||) (
+                    SELECT c.relname FROM pg_catalog.pg_class c
+                    WHERE c.oid OPERATOR(pg_catalog.=) relation
+                );
+        END IF;
+    END LOOP;
+    RETURN true;
+END
+"""
 
 
 class Strategy(str, enum.Enum):
@@ -101,6 +131,82 @@ class _Chain:
 
 
 @dataclasses.dataclass(frozen=True)
+class PrivilegeCheck:
+    """The function that path policies with ``Strategy.auto``, and their
+    views, call to check the privileges the inline subquery needs.
+
+    ``Strategy.inline`` reads every table of the path with the privileges of
+    the role running the statement, so a role that may not ``SELECT`` a
+    column it reads gets ``permission denied for table ...``.  A table left
+    out of the path is not read, and a view reads its tables with its
+    owner's privileges, so they call this function instead, with each such
+    table and the columns the inline subquery reads from it: it raises the
+    same error (SQLSTATE 42501).  It runs with the caller's privileges
+    (``SECURITY INVOKER``; in a view too, where ``current_user`` is the role
+    running the statement), reads them when it runs, so later grants and
+    revocations apply, and its arguments are constants, so Postgres calls it
+    once per statement.
+
+    ``body`` is its PL/pgSQL body; the name ends with a hash of it, so the
+    function is never replaced by a different one.  One lives in each
+    schema of the views and tables whose policies call it.
+    """
+
+    name: str
+    schemaname: str | None
+    body: str
+
+    @classmethod
+    def in_schema(cls, schemaname: str | None) -> PrivilegeCheck:
+        digest = hashlib.sha256(_CHECK_BODY.encode()).hexdigest()[:12]
+        return cls(f"{CHECK_PREFIX}{digest}", schemaname, _CHECK_BODY)
+
+    @property
+    def qualified_name(self) -> str:
+        return policy.quote_table(self.name, self.schemaname)
+
+    @property
+    def signature(self) -> str:
+        return f"{self.qualified_name}(regclass, text[])"
+
+    @property
+    def create_sql(self) -> list[str]:
+        """The statement that creates (or replaces) the function, in
+        ``current_schema()`` if it has no schema.  Its ``search_path`` is
+        fixed, so that the caller's cannot change what it calls."""
+        return [
+            (
+                f"CREATE OR REPLACE FUNCTION {self.signature} RETURNS boolean "
+                "LANGUAGE plpgsql STABLE PARALLEL SAFE "
+                f"SET search_path = pg_catalog, pg_temp AS $rls${self.body}$rls$"
+            )
+        ]
+
+    @property
+    def drop_sql(self) -> str:
+        return f"DROP FUNCTION {self.signature}"
+
+    def call(
+        self, table: sqlalchemy.Table, columns: typing.Iterable[str]
+    ) -> elements.ColumnElement:
+        """The call that checks the privileges on ``columns`` of ``table``."""
+
+        def literal(text: str) -> str:
+            return "'" + text.replace("'", "''") + "'"
+
+        relation = literal(policy.quote_table(table.name, table.schema))
+        names = ", ".join(literal(column) for column in columns)
+        # A scalar subquery, like the context values': Postgres runs it once
+        # per statement (an InitPlan), not once per row, even inside the
+        # OR of a table's permissive policies or in a WITH CHECK.
+        return sql.literal_column(
+            f"(SELECT {self.qualified_name}({relation}::regclass, "
+            f"ARRAY[{names}]::text[]))",
+            sqlalchemy.Boolean,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class PathView:
     """A ``security_barrier`` view of the keys a path leads to from the
     context value, read by path policies with ``Strategy.auto``.
@@ -125,8 +231,8 @@ class PathView:
         statement, so every role that queries a table with a policy reading
         it needs ``SELECT`` on it.  It only returns the keys of the current
         session's context values, which any role can set (see the threat
-        model in the README), and only to roles with a privilege on the
-        table whose policy reads it (see ``_may_access``).
+        model in the README), and raises ``permission denied`` to a role that
+        may not read the columns of its tables (see ``PrivilegeCheck``).
         """
         return [
             (
@@ -141,35 +247,43 @@ class PathView:
         return f"DROP VIEW {self.qualified_name}"
 
 
-def _may_access(table: sqlalchemy.Table) -> elements.ColumnElement:
-    """Whether the current role has a privilege on ``table`` that its
-    policies apply to (on the table or on any of its columns).
-
-    A view reads its tables with its owner's privileges and is granted to
-    every role, so it returns nothing to a role that may not access the
-    table whose policy reads it: such a role cannot read the path's links
-    through it.  It reads the role's privileges when queried, so later
-    grants and revocations apply.  ``current_user`` is the role running the
-    query, not the view's owner, and the check reads no column, so Postgres
-    evaluates it once per query.
-    """
-    name = policy.quote_table(table.name, table.schema).replace("'", "''")
-    regclass: elements.ColumnElement = sql.literal_column(f"'{name}'::regclass")
-    return sqlalchemy.or_(
-        sqlalchemy.func.has_any_column_privilege(
-            regclass, sql.literal_column("'SELECT, INSERT, UPDATE'")
-        ),
-        sqlalchemy.func.has_table_privilege(regclass, sql.literal_column("'DELETE'")),
-    )
-
-
 def path_views(metadata: sqlalchemy.MetaData) -> list[PathView]:
     """The views read by the path policies registered on ``metadata``."""
     policy.resolved_policies(metadata)
     views: dict[str, PathView] = {}
     for by_name in metadata.info.get(policy.PATH_VIEWS_KEY, {}).values():
-        views.update(by_name)
+        views.update(
+            (name, item) for name, item in by_name.items() if isinstance(item, PathView)
+        )
     return list(views.values())
+
+
+def path_privilege_checks(metadata: sqlalchemy.MetaData) -> list[PrivilegeCheck]:
+    """The privilege check functions that the path policies registered on
+    ``metadata``, and their views, call."""
+    policy.resolved_policies(metadata)
+    checks: dict[str, PrivilegeCheck] = {}
+    for by_name in metadata.info.get(policy.PATH_VIEWS_KEY, {}).values():
+        checks.update(
+            (name, item)
+            for name, item in by_name.items()
+            if isinstance(item, PrivilegeCheck)
+        )
+    return list(checks.values())
+
+
+def _read_columns(
+    steps: typing.Sequence[_Step],
+) -> list[tuple[sqlalchemy.Table, list[str]]]:
+    """The columns the inline subquery reads from each table of ``steps``,
+    from the end of the path."""
+    read: dict[sqlalchemy.Table, list[str]] = {}
+    for step in reversed(steps):
+        columns = read.setdefault(step.table, [])
+        for column in (step.in_col, step.out_col):
+            if column.name not in columns:
+                columns.append(column.name)
+    return list(read.items())
 
 
 def _single_pk(table: sqlalchemy.Table) -> sqlalchemy.Column | None:
@@ -269,6 +383,9 @@ class _Plan:
     chain: _Chain
     view: PathView | None
     unproven: dict[str, str]
+    # The steps the policy does not read itself (left out, or read through
+    # the view), in the path's order.
+    unread: tuple[_Step, ...] = ()
 
 
 class PathPolicy(policy.DeferredPolicy):
@@ -437,21 +554,23 @@ class PathPolicy(policy.DeferredPolicy):
             )
             if reason is not None:
                 unproven[i] = reason
-        kept = [
-            i
-            for i in range(len(raw.steps))
-            if i not in self._left_out(raw, unproven, self.condition_arg.type)
-        ]
+        left_out = self._left_out(raw, unproven, self.condition_arg.type)
+        kept = [i for i in range(len(raw.steps)) if i not in left_out]
         chain = _Chain(raw.start, tuple(raw.steps[i] for i in kept))
         reasons = {
             raw.steps[i].table.fullname: unproven[i] for i in kept if i in unproven
         }
         view = (
-            self._view(chain, typing.cast(sqlalchemy.Table, mapper.local_table))
+            self._view(chain, raw.steps[kept[0] :])
             if chain.steps and not reasons
             else None
         )
-        return _Plan(chain, view, reasons)
+        unread = tuple(
+            step
+            for i, step in enumerate(raw.steps)
+            if i in left_out or view is not None
+        )
+        return _Plan(chain, view, reasons, unread)
 
     @staticmethod
     def _left_out(
@@ -519,14 +638,18 @@ class PathPolicy(policy.DeferredPolicy):
             self.condition_arg.comparator_name, self.condition_arg.type
         )
 
-    def _view(self, chain: _Chain, table: sqlalchemy.Table) -> PathView:
+    def _view(self, chain: _Chain, rest: tuple[_Step, ...]) -> PathView:
         # The key is projected as stored: a type's column_expression (e.g. a
         # TypeDecorator that lowercases it) would change which rows match.
         key = sqlalchemy.type_coerce(chain.steps[0].in_col, sqltypes.NullType())
+        check = PrivilegeCheck.in_schema(chain.steps[0].table.schema)
         query = (
             sqlalchemy.select(key.label("path_key"))
             .select_from(self._join(chain))
-            .where(chain.steps[-1].out_col == self._value(), _may_access(table))
+            .where(
+                chain.steps[-1].out_col == self._value(),
+                *(check.call(table, columns) for table, columns in _read_columns(rest)),
+            )
         )
         definition = str(
             query.compile(
@@ -544,6 +667,21 @@ class PathPolicy(policy.DeferredPolicy):
         return PathView(f"{prefix}_{digest}", schemaname, definition)
 
     def _expression(
+        self, plan: _Plan, check: PrivilegeCheck
+    ) -> typing.Callable[[elements.ColumnElement], elements.ColumnElement]:
+        # Check the privileges reading the tables the policy does not read
+        # would need first, in the path's order, as Postgres checks those of
+        # the inline subquery's tables.  A view checks its tables itself, for
+        # a role selecting from it directly, but that comes later.
+        checks = [
+            check.call(table, columns) for table, columns in _read_columns(plan.unread)
+        ]
+        expression = self._unchecked_expression(plan)
+        if not checks:
+            return expression
+        return lambda value: sqlalchemy.and_(*checks, expression(value))
+
+    def _unchecked_expression(
         self, plan: _Plan
     ) -> typing.Callable[[elements.ColumnElement], elements.ColumnElement]:
         start = policy._policy_table_column(plan.chain.start)
@@ -569,8 +707,11 @@ class PathPolicy(policy.DeferredPolicy):
 
     def resolve_with_views(
         self, mapper: orm.Mapper
-    ) -> tuple[policy.Policy, tuple[PathView, ...]]:
+    ) -> tuple[policy.Policy, tuple[PathView | PrivilegeCheck, ...]]:
         plan = self._plan(mapper)
+        check = PrivilegeCheck.in_schema(
+            typing.cast(sqlalchemy.Table, mapper.local_table).schema
+        )
         if plan.unproven:
             details = "; ".join(
                 f"{table!r} {reason}" for table, reason in plan.unproven.items()
@@ -593,7 +734,7 @@ class PathPolicy(policy.DeferredPolicy):
                 ]
             )
         resolved = policy.Policy.from_sqla(
-            expr=self._expression(plan),
+            expr=self._expression(plan, check),
             condition_args=[self.condition_arg],
             cmd=self.cmd,
             name=name,
@@ -601,7 +742,12 @@ class PathPolicy(policy.DeferredPolicy):
             policy_type=self.policy_type,
             roles=self.roles,
         )
-        return resolved, (plan.view,) if plan.view is not None else ()
+        needed: list[PathView | PrivilegeCheck] = []
+        if plan.unread:
+            needed.append(check)
+        if plan.view is not None:
+            needed += [PrivilegeCheck.in_schema(plan.view.schemaname), plan.view]
+        return resolved, tuple(needed)
 
     def resolve(self, mapper: orm.Mapper) -> policy.Policy:
         return self.resolve_with_views(mapper)[0]

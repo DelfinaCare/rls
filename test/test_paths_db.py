@@ -233,7 +233,7 @@ class _Equivalence(unittest.TestCase):
 
 class PlainEquivalenceTests(_Equivalence):
     options = path_models.Options()
-    expected_views = 5
+    expected_views = 3
 
     def test_expected_rows(self) -> None:
         """Not just equal: what the policies mean."""
@@ -256,7 +256,7 @@ class RestrictedAccountEquivalenceTests(_Equivalence):
 
     options = path_models.Options(restrict_accounts=True)
     # Patient's and patient_practice's own paths still use views.
-    expected_views = 3
+    expected_views = 2
 
     def test_archived_accounts_stay_hidden(self) -> None:
         # Patient 5 is archived: provider 1 no longer sees note 6.
@@ -282,7 +282,7 @@ class OwnerSubjectToRlsEquivalenceTests(_Equivalence):
 
     options = path_models.Options()
     owner = _MIGRATOR
-    expected_views = 5
+    expected_views = 3
 
 
 class OwnerBypassingRlsEquivalenceTests(_Equivalence):
@@ -291,7 +291,7 @@ class OwnerBypassingRlsEquivalenceTests(_Equivalence):
 
     options = path_models.Options(mode=policy.RlsMode.enable)
     owner = _MIGRATOR
-    expected_views = 5
+    expected_views = 3
 
 
 class PatientSideTests(unittest.TestCase):
@@ -430,53 +430,148 @@ class KeyTypeTests(unittest.TestCase):
             self.assertEqual(seen["auto", value], seen["inline", value], value)
 
 
-class ViewPrivilegeTests(unittest.TestCase):
-    """A view is granted to every role, but returns nothing to a role that
-    may not access the table whose policy reads it."""
+class PrivilegeTests(unittest.TestCase):
+    """``auto`` raises the error ``inline`` raises for a role that may not
+    read the columns of the path, though it does not read them itself."""
 
-    def test_views_follow_the_privileges_on_the_policy_table(self) -> None:
-        Base = test_paths._library([test_paths._BOOK_PATH])
+    _GRANTS: typing.ClassVar[list[str]] = [
+        "SELECT ON books, authors, users",
+        "SELECT ON books, authors",
+        "SELECT ON books, users",
+        "SELECT ON books",
+        (
+            "SELECT ON books; GRANT SELECT (id, owner_id) ON authors; "
+            "GRANT SELECT (id) ON users"
+        ),
+        "SELECT ON books; GRANT SELECT (id) ON authors; GRANT SELECT (id) ON users",
+    ]
+
+    def _database(self, strategy: str) -> tuple[typing.Any, sqlalchemy.Engine]:
+        Base = test_paths._library(
+            [
+                policy.Policy.from_path(
+                    "author",
+                    "owner",
+                    condition_arg=test_paths._OWNER,
+                    strategy=strategy,
+                )
+            ],
+            author_policies=[
+                policy.Policy.from_path(
+                    "owner", condition_arg=test_paths._OWNER, strategy=strategy
+                )
+            ],
+        )
         policy.resolved_policies(Base.metadata)
-        [view] = paths.path_views(Base.metadata)
         admin, app = _new_database()
         self.addCleanup(admin.dispose)
         self.addCleanup(app.dispose)
-        other = f"{_APP}_other"
         with admin.begin() as connection:
             Base.metadata.create_all(connection)
             create_policies.create_policies_no_commit(Base, connection)
             connection.execute(
                 sqlalchemy.text(
-                    f"CREATE ROLE {other};"
                     "INSERT INTO users VALUES (1), (2);"
                     "INSERT INTO authors VALUES (1, 1), (2, 2);"
                     "INSERT INTO books VALUES (1, 1), (2, 2);"
                 )
             )
+        return Base, admin
 
-        def read(*grants: str) -> list[int]:
+    @staticmethod
+    def _result(admin: sqlalchemy.Engine, role: str, statement: str) -> typing.Any:
+        try:
             with admin.begin() as connection:
-                for grant in grants:
-                    connection.execute(sqlalchemy.text(f"{grant} TO {other}"))
                 connection.execute(
-                    sqlalchemy.text(f"SET LOCAL ROLE {other}; SET rls.owner_id = '1'")
+                    sqlalchemy.text(
+                        f"SET LOCAL ROLE {role}; SET LOCAL rls.owner_id = '1'; "
+                        "SET LOCAL rls.provider_id = '1'"
+                    )
                 )
-                keys = connection.execute(
-                    sqlalchemy.text(f"SELECT path_key FROM {view.name}")
-                )
-                return list(keys.scalars())
+                result = connection.execute(sqlalchemy.text(statement))
+                outcome = sorted(result.scalars()) if result.returns_rows else "done"
+                connection.rollback()
+                return outcome
+        except exc.DBAPIError as error:
+            orig = typing.cast(typing.Any, error.orig)
+            return (orig.sqlstate, str(orig).splitlines()[0])
 
-        # Even with the path's tables, which its policies let it read.
-        self.assertEqual(read(), [])
-        self.assertEqual(read("GRANT SELECT ON users, authors"), [])
-        # Privileges are read when the view is queried.
-        self.assertEqual(read("GRANT SELECT (id) ON books"), [1])
-        with admin.begin() as connection:
-            connection.execute(
-                sqlalchemy.text(f"SET LOCAL ROLE {other}; SET rls.owner_id = '1'")
-            )
-            ids = connection.execute(sqlalchemy.text("SELECT id FROM books"))
-            self.assertEqual(list(ids.scalars()), [1])
+    def test_errors_are_those_of_inline(self) -> None:
+        _, inline = self._database("inline")
+        Base, auto = self._database("auto")
+        [view] = paths.path_views(Base.metadata)
+        statements = [
+            "SELECT id FROM books",
+            "SELECT id FROM authors",
+            "INSERT INTO books VALUES (3, 1) RETURNING id",
+            "UPDATE books SET author_id = 1 WHERE id = 1 RETURNING id",
+        ]
+        for i, grants in enumerate(self._GRANTS):
+            role = f"{_APP}_grants_{i}"
+            for admin in (inline, auto):
+                with admin.begin() as connection:
+                    connection.execute(
+                        sqlalchemy.text(
+                            f"DO $$ BEGIN CREATE ROLE {role}; "
+                            "EXCEPTION WHEN duplicate_object THEN NULL; END $$;"
+                            f"GRANT {grants.replace('; GRANT', f' TO {role}; GRANT')} "
+                            f"TO {role}; GRANT INSERT, UPDATE ON books TO {role}"
+                        )
+                    )
+            for statement in statements:
+                with self.subTest(grants=grants, statement=statement):
+                    self.assertEqual(
+                        self._result(auto, role, statement),
+                        self._result(inline, role, statement),
+                    )
+            # Selecting from the view directly needs the privileges that
+            # reading its table under its policies does (though the table
+            # the error names may differ).
+            with self.subTest(grants=grants, statement="view"):
+                direct = self._result(auto, role, f"SELECT path_key FROM {view.name}")
+                reads = self._result(auto, role, "SELECT owner_id FROM authors")
+                if isinstance(reads, tuple):
+                    self.assertIsInstance(direct, tuple)
+                    self.assertEqual(direct[0], reads[0])
+                else:
+                    self.assertEqual(direct, [1])
+
+
+class PathModelPrivilegeTests(unittest.TestCase):
+    """On the care platform schema: a role without the privileges on one
+    table, or on any, gets from ``auto`` what it gets from ``inline``."""
+
+    def test_errors_are_those_of_inline(self) -> None:
+        _, auto, _ = _setup(path_models.Options(strategy="auto"))
+        _, inline, _ = _setup(path_models.Options(strategy="inline"))
+        for engine in (auto, inline):
+            self.addCleanup(engine.dispose)
+        for missing in (*path_models.TABLES, "all"):
+            role = f"{_APP}_without_{missing}"
+            granted = [t for t in path_models.TABLES if missing not in (t, "all")]
+            for admin in (auto, inline):
+                with admin.begin() as connection:
+                    connection.execute(
+                        sqlalchemy.text(
+                            f"DO $$ BEGIN CREATE ROLE {role}; "
+                            "EXCEPTION WHEN duplicate_object THEN NULL; END $$"
+                        )
+                    )
+                    if granted:
+                        connection.execute(
+                            sqlalchemy.text(
+                                f"GRANT SELECT ON {', '.join(granted)} TO {role}"
+                            )
+                        )
+            for table in path_models.TABLES:
+                if table == missing:
+                    continue
+                statement = f"SELECT count(*) FROM {table}"
+                with self.subTest(missing=missing, table=table):
+                    self.assertEqual(
+                        PrivilegeTests._result(auto, role, statement),
+                        PrivilegeTests._result(inline, role, statement),
+                    )
 
 
 class AlembicTests(unittest.TestCase):
@@ -525,7 +620,7 @@ class AlembicTests(unittest.TestCase):
         view_creates = [
             i for i, kind in enumerate(kinds) if kind is alembic_ops.CreatePathViewOp
         ]
-        self.assertEqual(len(view_creates), 5)
+        self.assertEqual(len(view_creates), 3)
         last_table = max(
             i
             for i, kind in enumerate(kinds)
@@ -533,29 +628,35 @@ class AlembicTests(unittest.TestCase):
         )
         first_policy = kinds.index(alembic_ops.CreatePolicyOp)
         self.assertTrue(all(last_table < i < first_policy for i in view_creates))
+        # The views call the privilege check, so it is created first.
+        [check_create] = [
+            i
+            for i, kind in enumerate(kinds)
+            if kind is alembic_ops.CreatePrivilegeCheckOp
+        ]
+        self.assertTrue(last_table < check_create < min(view_creates))
         self._run(ops)
-        self.assertEqual(len(_views(self.admin)), 5)
+        self.assertEqual(len(_views(self.admin)), 3)
         self.assertEqual(self._ops(Base), [])
 
-        # A restrictive policy on patient: note's paths no longer use views
-        # (they read patient under its policies), so its two views (of
-        # patients by guide and by practice) are dropped after the policies.
+        # A restrictive policy on patient: note's paths no longer use the
+        # view of patients by guide, which is dropped after the policies.
         restricted = self._build(restrict_accounts=True)
         change = self._flat(self._ops(restricted))
         drops = [op for op in change if isinstance(op, alembic_ops.DropPathViewOp)]
-        self.assertEqual(len(drops), 2)
-        self.assertTrue(all("'note'::regclass" in op.definition for op in drops))
+        self.assertEqual(len(drops), 1)
+        self.assertTrue(drops[0].name.startswith("rls_path_patient_"))
         last_policy_drop = max(
             i for i, op in enumerate(change) if isinstance(op, alembic_ops.DropPolicyOp)
         )
-        self.assertTrue(all(change.index(op) > last_policy_drop for op in drops))
+        self.assertGreater(change.index(drops[0]), last_policy_drop)
         self._run(change)
-        self.assertEqual(len(_views(self.admin)), 3)
+        self.assertEqual(len(_views(self.admin)), 2)
         self.assertEqual(self._ops(restricted), [])
 
         # The downgrade recreates the view from its stored definition.
         self._run([op.reverse() for op in reversed(change)])
-        self.assertEqual(len(_views(self.admin)), 5)
+        self.assertEqual(len(_views(self.admin)), 3)
         self.assertEqual(self._ops(Base), [])
 
     def test_views_are_dropped_before_tables(self) -> None:
@@ -569,8 +670,30 @@ class AlembicTests(unittest.TestCase):
         view_drops = [
             i for i, kind in enumerate(kinds) if kind is alembic_ops.DropPathViewOp
         ]
-        self.assertEqual(len(view_drops), 5)
+        self.assertEqual(len(view_drops), 3)
         self.assertTrue(all(i < first_table_drop for i in view_drops))
+        # The privilege check goes once the views calling it are gone.
+        [check_drop] = [
+            i
+            for i, kind in enumerate(kinds)
+            if kind is alembic_ops.DropPrivilegeCheckOp
+        ]
+        self.assertGreater(check_drop, max(view_drops))
+
+    def test_privilege_check_is_dropped_and_restored(self) -> None:
+        Base = self._build()
+        self._run(self._flat(self._ops(Base)))
+        # Written inline, the policies use no view or privilege check.
+        inline = self._build(strategy="inline")
+        change = self._flat(self._ops(inline))
+        kinds = [type(op) for op in change]
+        self.assertEqual(kinds.count(alembic_ops.DropPathViewOp), 3)
+        self.assertEqual(kinds.count(alembic_ops.DropPrivilegeCheckOp), 1)
+        self._run(change)
+        self.assertEqual(self._ops(inline), [])
+        # The downgrade recreates the function from its stored body.
+        self._run([op.reverse() for op in reversed(change)])
+        self.assertEqual(self._ops(Base), [])
 
     def test_views_in_a_schema_left_empty_are_dropped(self) -> None:
         owner_arg = policy.ConditionArg(
@@ -644,6 +767,13 @@ class AlembicTests(unittest.TestCase):
                 migration_context=context,
             )
         self.assertIn("typing.cast(alembic_ops.RLSOp, op).create_rls_path_view(", code)
+        self.assertIn(
+            "typing.cast(alembic_ops.RLSOp, op).create_rls_privilege_check(", code
+        )
+        check = next(
+            op for op in ops if isinstance(op, alembic_ops.CreatePrivilegeCheckOp)
+        )
+        self.assertIn(repr(check.body), code)
         view = next(op for op in ops if isinstance(op, alembic_ops.CreatePathViewOp))
         self.assertIn(repr(view.definition), code)
         self.assertEqual(

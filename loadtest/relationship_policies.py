@@ -210,7 +210,9 @@ class Article(Base):
 @functools.cache
 def _path_policies(
     strategy: str,
-) -> tuple[dict[str, list[policy.Policy]], tuple[paths.PathView, ...]]:
+) -> tuple[
+    dict[str, list[policy.Policy]], tuple[paths.PathView | paths.PrivilegeCheck, ...]
+]:
     """The policies of the tables declared with ``Policy.from_path``, and the
     views they read."""
 
@@ -284,7 +286,10 @@ def _path_policies(
         resolved = policy.resolved_policies(PathBase.metadata)
     return (
         typing.cast(dict[str, list[policy.Policy]], resolved),
-        tuple(paths.path_views(PathBase.metadata)),
+        (
+            *paths.path_privilege_checks(PathBase.metadata),
+            *paths.path_views(PathBase.metadata),
+        ),
     )
 
 
@@ -531,6 +536,8 @@ def _set_variant(connection: sqlalchemy.Connection, variant: str) -> bool:
     exprs = _variant_exprs()[variant]
     if variant.startswith("path_"):
         for view in _path_policies(variant.removeprefix("path_"))[1]:
+            # The privilege check is not a relation, so it is always
+            # created (or replaced).
             exists = connection.execute(
                 sqlalchemy.text("SELECT to_regclass(:name) IS NOT NULL"),
                 {"name": view.name},

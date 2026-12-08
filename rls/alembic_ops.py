@@ -279,6 +279,85 @@ def drop_rls_path_view(
     operations.execute(_escape_colons(operation.to_view().drop_sql))
 
 
+class _PrivilegeCheckOp(alembic_operations.MigrateOperation):
+    """Base class of the operations on the function that path policies and
+    their views call to check privileges (see ``rls.paths.PrivilegeCheck``).
+    ``body`` is its PL/pgSQL body, so that each operation can be reversed
+    without the models."""
+
+    def __init__(self, name: str, body: str, schemaname: str | None = None) -> None:
+        self.name = name
+        self.body = body
+        self.schemaname = schemaname
+
+    def _kwargs(self) -> dict[str, typing.Any]:
+        return {"name": self.name, "body": self.body, "schemaname": self.schemaname}
+
+    def to_check(self) -> paths.PrivilegeCheck:
+        return paths.PrivilegeCheck(self.name, self.schemaname, self.body)
+
+    @classmethod
+    def from_check(cls, check: paths.PrivilegeCheck) -> typing.Self:
+        return cls(check.name, check.body, schemaname=check.schemaname)
+
+
+@alembic_operations.Operations.register_operation("create_rls_privilege_check")
+class CreatePrivilegeCheckOp(_PrivilegeCheckOp):
+    """Create the privilege check function of path policies."""
+
+    @classmethod
+    def create_rls_privilege_check(
+        cls,
+        operations: alembic_operations.Operations,
+        name: str,
+        body: str,
+        **kw: typing.Any,
+    ) -> None:
+        operations.invoke(CreatePrivilegeCheckOp(name, body, **kw))
+
+    def reverse(self) -> DropPrivilegeCheckOp:
+        return DropPrivilegeCheckOp(**self._kwargs())
+
+    def to_diff_tuple(self) -> tuple:
+        return ("create_rls_privilege_check", self.schemaname, self.name)
+
+
+@alembic_operations.Operations.register_operation("drop_rls_privilege_check")
+class DropPrivilegeCheckOp(_PrivilegeCheckOp):
+    """Drop the privilege check function of path policies."""
+
+    @classmethod
+    def drop_rls_privilege_check(
+        cls,
+        operations: alembic_operations.Operations,
+        name: str,
+        body: str,
+        **kw: typing.Any,
+    ) -> None:
+        operations.invoke(DropPrivilegeCheckOp(name, body, **kw))
+
+    def reverse(self) -> CreatePrivilegeCheckOp:
+        return CreatePrivilegeCheckOp(**self._kwargs())
+
+    def to_diff_tuple(self) -> tuple:
+        return ("drop_rls_privilege_check", self.schemaname, self.name)
+
+
+@alembic_operations.Operations.implementation_for(CreatePrivilegeCheckOp)
+def create_rls_privilege_check(
+    operations: alembic_operations.Operations, operation: CreatePrivilegeCheckOp
+) -> None:
+    for statement in operation.to_check().create_sql:
+        operations.execute(_escape_colons(statement))
+
+
+@alembic_operations.Operations.implementation_for(DropPrivilegeCheckOp)
+def drop_rls_privilege_check(
+    operations: alembic_operations.Operations, operation: DropPrivilegeCheckOp
+) -> None:
+    operations.execute(_escape_colons(operation.to_check().drop_sql))
+
+
 def _qualified_name(tablename: str, schemaname: str | None) -> str:
     return f"{schemaname}.{tablename}" if schemaname is not None else tablename
 
@@ -358,6 +437,14 @@ class RLSOp(typing.Protocol):
 
     def drop_rls_path_view(
         self, name: str, definition: str, schemaname: str | None = None
+    ) -> None: ...
+
+    def create_rls_privilege_check(
+        self, name: str, body: str, schemaname: str | None = None
+    ) -> None: ...
+
+    def drop_rls_privilege_check(
+        self, name: str, body: str, schemaname: str | None = None
     ) -> None: ...
 
     def create_policy(
@@ -468,6 +555,29 @@ def render_drop_rls_path_view(
 ) -> str:
     _add_rls_imports(autogen_context)
     return _render_path_view_op("drop_rls_path_view", op)
+
+
+def _render_privilege_check_op(name: str, op: _PrivilegeCheckOp) -> str:
+    return (
+        f"typing.cast(alembic_ops.RLSOp, op).{name}({op.name!r}, {op.body!r}"
+        f"{_render_schemaname(op.schemaname)})"
+    )
+
+
+@autogenerate.renderers.dispatch_for(CreatePrivilegeCheckOp)
+def render_create_rls_privilege_check(
+    autogen_context: autogenerate_api.AutogenContext, op: CreatePrivilegeCheckOp
+) -> str:
+    _add_rls_imports(autogen_context)
+    return _render_privilege_check_op("create_rls_privilege_check", op)
+
+
+@autogenerate.renderers.dispatch_for(DropPrivilegeCheckOp)
+def render_drop_rls_privilege_check(
+    autogen_context: autogenerate_api.AutogenContext, op: DropPrivilegeCheckOp
+) -> str:
+    _add_rls_imports(autogen_context)
+    return _render_privilege_check_op("drop_rls_privilege_check", op)
 
 
 def _schema_expr(schemaname: str | None) -> typing.Any:
@@ -840,9 +950,15 @@ def _manages_function(
 def _path_view_ops(
     autogen_context: autogenerate_api.AutogenContext,
     upgrade_ops: migrate_ops.UpgradeOps,
-) -> tuple[list[CreatePathViewOp], list[DropPathViewOp]]:
-    """Return the operations that create the views the path policies in the
-    metadata read, and that drop the ones they no longer read.
+) -> tuple[
+    list[CreatePathViewOp],
+    list[DropPathViewOp],
+    list[CreatePrivilegeCheckOp],
+    list[DropPrivilegeCheckOp],
+]:
+    """Return the operations that create the views (and privilege check
+    functions) the path policies in the metadata use, and that drop the ones
+    they no longer use.
 
     Views are named after their definition, so an existing view with the
     name of a wanted one is current.  A view with the prefix, in a schema of
@@ -928,6 +1044,88 @@ def _path_view_ops(
                 schemaname=None if schemaname == current_schema else schemaname,
             )
         )
+    check_creates, check_drops = _privilege_check_ops(
+        connection,
+        metadatas,
+        schemas,
+        current_schema,
+        dropped_policies,
+        {(op.schemaname or current_schema, op.name) for op in drops},
+    )
+    return creates, drops, check_creates, check_drops
+
+
+def _privilege_check_ops(
+    connection: sa.Connection,
+    metadatas: list[sa.MetaData],
+    schemas: list[str],
+    current_schema: str,
+    dropped_policies: set[tuple[str, str, str]],
+    dropped_views: set[tuple[str, str]],
+) -> tuple[list[CreatePrivilegeCheckOp], list[DropPrivilegeCheckOp]]:
+    """The operations that create the privilege check functions the path
+    policies and their views call, and drop the ones no longer called, once
+    every policy and view calling one is dropped by this migration.  Their
+    names end with a hash of their body, so an existing one is current."""
+    wanted = {
+        (check.schemaname or current_schema, check.name): check
+        for metadata in metadatas
+        for check in paths.path_privilege_checks(metadata)
+    }
+    existing = {
+        (row.nspname, row.proname): row
+        for row in connection.execute(
+            sa.text(
+                "SELECT p.oid, n.nspname, p.proname, p.prosrc FROM pg_proc p "
+                "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                "WHERE n.nspname = ANY(:schemas) "
+                "AND starts_with(p.proname, :prefix)"
+            ),
+            {"schemas": schemas, "prefix": paths.CHECK_PREFIX},
+        )
+    }
+    creates = [
+        CreatePrivilegeCheckOp.from_check(check)
+        for key, check in sorted(wanted.items())
+        if key not in existing
+    ]
+    drops = []
+    for (schemaname, name), row in sorted(existing.items()):
+        if (schemaname, name) in wanted:
+            continue
+        policies = connection.execute(
+            sa.text(
+                "SELECT n.nspname, c.relname, pol.polname FROM pg_depend d "
+                "JOIN pg_policy pol ON pol.oid = d.objid "
+                "JOIN pg_class c ON c.oid = pol.polrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE d.classid = 'pg_policy'::regclass "
+                "AND d.refclassid = 'pg_proc'::regclass AND d.refobjid = :oid"
+            ),
+            {"oid": row.oid},
+        ).all()
+        views = connection.execute(
+            sa.text(
+                "SELECT n.nspname, c.relname FROM pg_depend d "
+                "JOIN pg_rewrite r ON r.oid = d.objid "
+                "JOIN pg_class c ON c.oid = r.ev_class "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE d.classid = 'pg_rewrite'::regclass "
+                "AND d.refclassid = 'pg_proc'::regclass AND d.refobjid = :oid"
+            ),
+            {"oid": row.oid},
+        ).all()
+        if not all(tuple(p) in dropped_policies for p in policies) or not all(
+            tuple(v) in dropped_views for v in views
+        ):
+            continue
+        drops.append(
+            DropPrivilegeCheckOp(
+                name,
+                row.prosrc,
+                schemaname=None if schemaname == current_schema else schemaname,
+            )
+        )
     return creates, drops
 
 
@@ -966,8 +1164,10 @@ def reorder_policy_operations(
     # Views of path policies likewise, but they are dropped right after the
     # policies, since they read tables the migration may drop.
     view_ops = _path_view_ops(autogen_context, upgrade_ops)
-    view_creates: list[migrate_ops.MigrateOperation] = [*view_ops[0]]
+    # The views call the privilege checks, so these come first and go last.
+    view_creates: list[migrate_ops.MigrateOperation] = [*view_ops[2], *view_ops[0]]
     view_drops: list[migrate_ops.MigrateOperation] = [*view_ops[1]]
+    function_drops += view_ops[3]
     if not changes_schema:
         top_level[:0] = function_creates + view_creates
         top_level.extend(view_drops + function_drops)
