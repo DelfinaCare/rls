@@ -1189,6 +1189,20 @@ def _check_no_recursion(
         visit(table_name, ())
 
 
+def has_resolved_state(metadata: sqlalchemy.MetaData, table_name: str) -> bool:
+    """Whether resolving the deferred policies of ``table_name`` left
+    generated link policies, helper functions or views behind, which
+    resolving it again (even without deferred policies) removes."""
+    return any(
+        table_name in metadata.info.get(key, {})
+        for key in (
+            _GENERATED_LINK_POLICIES_KEY,
+            _ROW_VISIBLE_FUNCTIONS_KEY,
+            PATH_VIEWS_KEY,
+        )
+    )
+
+
 def resolved_policies(
     metadata: sqlalchemy.MetaData,
 ) -> dict[str, list[Policy | ExternalPolicy]]:

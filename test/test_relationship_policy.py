@@ -931,6 +931,18 @@ class TestLinkPolicies(unittest.TestCase):
         # The relationship policy itself is unchanged.
         self.assertEqual(len(_exprs(Base, "books")), 1)
 
+    def test_replaced_declarations_drop_their_link_policies(self) -> None:
+        Base = _library(
+            [policy.Policy.from_relationship("tags", link_policies=True)],
+            link_policies=[],
+        )
+        self.assertIn("book_tags", policy.resolved_policies(Base.metadata))
+        Book = Base.models[0]
+        Book.__rls_policies__ = (_owner_policy("author_id"),)
+        register.base_wrapper(Base)
+        self.assertEqual(policy.resolved_policies(Base.metadata).get("book_tags"), None)
+        self.assertEqual(policy.row_visible_functions(Base.metadata), [])
+
     def test_options_apply_to_link_policies(self) -> None:
         Base = _library(
             [

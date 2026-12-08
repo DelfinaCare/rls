@@ -196,6 +196,21 @@ class TestStrategy(unittest.TestCase):
             ],
         )
 
+    def test_views_of_replaced_declarations_are_dropped(self) -> None:
+        Base = _library([_BOOK_PATH])
+        _resolve(Base)
+        self.assertEqual(len(paths.path_views(Base.metadata)), 1)
+        Book = Base.models[2]
+        Book.__rls_policies__ = (
+            policy.Policy.from_sqla(
+                expr=lambda x: sqlalchemy.column("author_id") == x,
+                condition_args=[_OWNER],
+                cmd=policy.Command.all,
+            ),
+        )
+        register.base_wrapper(Base)
+        self.assertEqual(paths.path_views(Base.metadata), [])
+
     def test_views_are_shared(self) -> None:
         Base = _library(
             [

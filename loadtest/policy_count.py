@@ -150,6 +150,7 @@ class Timer:
     def scalar(self, statement: str) -> typing.Any:
         """The result of ``statement``, as the account."""
         with self._engine.connect() as connection:
+            _execute(connection, f"SET jit = {'on' if self._jit else 'off'}")
             connection.execute(
                 sqlalchemy.text("SELECT set_config('rls.account_id', :value, false)"),
                 {"value": str(self._account)},

@@ -184,8 +184,12 @@ def base_wrapper_hook(mapper: orm.Mapper, class_: orm.DeclarativeMeta) -> None:
     )
     # Policies derived from relationships can only be built once the mappers
     # are configured; policy.resolved_policies does that when they are used.
+    # A table whose earlier declarations were resolved is resolved again even
+    # without deferred policies, which removes what they generated.
     pending = class_.metadata.info.setdefault(policy.RELATIONSHIP_MAPPERS_KEY, {})
-    if any(isinstance(p, policy.DeferredPolicy) for p in rls_policies):
+    if any(
+        isinstance(p, policy.DeferredPolicy) for p in rls_policies
+    ) or policy.has_resolved_state(class_.metadata, table_name):
         pending[table_name] = mapper
     else:
         pending.pop(table_name, None)
