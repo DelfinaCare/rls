@@ -914,6 +914,14 @@ on, so `articles` is written inline in both. Median ms (p95).
   against 26 ms, and planning a point read at depth 8 takes 2.3 ms against
   16 ms. At depth 1 (one parent), a count is about 15% slower (14 ms against
   12 ms in both runs, for `path_inline` too), and planning is within 0.1 ms.
+  That is not the policy doing more work: every style scans `level_1` and
+  probes a hashed subplan of the account's `level_0` ids. `generated` builds
+  it by scanning `level_0` under its `bypass_rls OR account_id = ...`
+  policy, which Postgres estimates at 10,010 rows, while the path styles
+  find the 16 rows with the `account_id` index and estimate 10 to 20. The hash
+  table is sized from the estimate, and the 200,000 probes, nearly all
+  misses, are faster in the larger one: the same two subqueries without RLS
+  show the same 3 ms gap.
   `books.count` varied between runs (11.5 to 23 ms for `generated`), with the
   same plan for all three.
 - **`inline` can cost more than `from_relationship`** for long chains: each
@@ -927,6 +935,14 @@ on, so `articles` is written inline in both. Median ms (p95).
   `from_sqla`.
 - **Link writes through an association table without a mapped class** (the
   `article_tags` writes) take about 0.8 ms against 0.2 ms with
-  `from_relationship`, with both path variants: they call the generated
-  helper function, which checks the article through its (inline) path
-  policy. Reads are unaffected.
+  `from_relationship`, with both path variants. The write policies call the
+  generated helper function, which reads the article under its policy. That
+  policy is inline in both path variants, and the SQL differs from the
+  generated policy only by `tags.account_id = <context>`, which the path
+  states and `tags`' own policy repeats. Given that condition, Postgres
+  plans the article's check from the account's tags (an index scan of
+  `tags.account_id` joined to the article's links) rather than from the
+  article's links, and it does so whenever it plans the function's query
+  afresh, as it does here after each write's `VACUUM`. Once the plan is
+  cached the call takes the same 0.13 ms in every variant. Reads are
+  unaffected.
