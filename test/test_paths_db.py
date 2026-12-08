@@ -31,8 +31,12 @@ _MIGRATOR = "path_migrator"
 _INSERT_ACCOUNTS = (*range(1, 8), None, 99)
 
 # Waits fail instead of hanging the suite: a lock wait raises an error that
-# names the statement, and a stuck test dumps every thread's stack.
-_CONNECT_ARGS = {"options": "-c lock_timeout=30s -c statement_timeout=120s"}
+# names the statement, and a stuck test dumps every thread's stack. JIT is
+# off: the tables are never analyzed, so the planner's default estimates put
+# the inline policies' plans far above jit_above_cost, and compiling them
+# (which statement_timeout cannot interrupt) takes minutes per statement
+# where Postgres is built with LLVM.
+_CONNECT_ARGS = {"options": "-c lock_timeout=30s -c statement_timeout=120s -c jit=off"}
 _MODULE_TIMEOUT = 900
 
 _postgresql: testing.postgresql.Postgresql
