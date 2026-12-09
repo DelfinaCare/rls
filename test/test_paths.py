@@ -525,6 +525,27 @@ class TestProof(unittest.TestCase):
             ]
         )
 
+    def test_no_one_step_without_forced_rls(self) -> None:
+        """The owner of authors sees every author, so reading authors under
+        its policies does not check the rest of the path."""
+        Base = _library(
+            [_BOOK_PATH],
+            [
+                policy.Policy.from_column("owner", "id", condition_arg=_OWNER),
+                policy.Policy.from_sqla(
+                    expr=lambda: sql.true(),
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                    policy_type=policy.PolicyType.restrictive,
+                ),
+            ],
+        )
+        Base.metadata.info["rls_modes"]["authors"] = policy.RlsMode.enable
+        exprs, warned = _resolve(Base)
+        # Written inline: the comparison is stated, not left to the policies.
+        self.assertIn(f"authors.owner_id = {_SETTING}", exprs["books"][0])
+        self.assertTrue(any(" of Book " in w for w in warned), warned)
+
     def test_one_step_to_the_column_compares_it(self) -> None:
         # authors grants exactly owner_id = <setting>; stating it again
         # changes no result but lets Postgres estimate from the column.
@@ -1091,6 +1112,105 @@ class TestDelegation(unittest.TestCase):
         self.assertEqual(warned, [])
         self.assertEqual(exprs["books"][0], f"books.owner_id = {_SETTING}")
         self.assertIn("rls_path_books_", exprs["chapters"][0])
+
+    def test_related_table_without_forced_rls_is_one_exists(self) -> None:
+        """Its owner sees every author, so its paths do not say which
+        authors are visible."""
+        Base = _library([policy.Policy.delegated_access("author")], [_AUTHOR_OWNER])
+        Base.metadata.info["rls_modes"]["authors"] = policy.RlsMode.enable
+        exprs, _ = _resolve(Base)
+        self.assertEqual(exprs["books"][0], _ONE_EXISTS)
+
+    def test_via_of_a_delegation_keeps_the_bypass_of_the_related_table(
+        self,
+    ) -> None:
+        """Chapters have no bypass clause, but the users that Book.by_owner
+        delegates to are visible in bypass_rls sessions: the users are read
+        under their policies rather than compared with the context."""
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class User(Base):
+            __tablename__ = "users"
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                policy.Policy.from_column("id", condition_arg=_OWNER)
+            ]
+
+        class Book(Base):
+            __tablename__ = "books"
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            owner_id = sqlalchemy.Column(
+                sqlalchemy.Integer, sqlalchemy.ForeignKey("users.id")
+            )
+            owner = orm.relationship(User)
+            by_owner = policy.Policy.delegated_access("owner")
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = [by_owner]
+
+        class Chapter(Base):
+            __tablename__ = "chapters"
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            book_id = sqlalchemy.Column(
+                sqlalchemy.Integer, sqlalchemy.ForeignKey("books.id")
+            )
+            book = orm.relationship(Book)
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                policy.Policy.delegated_access(
+                    "book", via=Book.by_owner, allow_bypass_rls=False
+                )
+            ]
+
+        Base.models = (User, Book, Chapter)  # type: ignore[attr-defined]
+        exprs, _ = _resolve(Base)
+        # Books themselves still compare: both have the bypass clause.
+        self.assertEqual(exprs["books"][0], f"books.owner_id = {_SETTING}")
+        self.assertNotIn("current_setting", exprs["chapters"][0])
+        self.assertIn("FROM books JOIN users", exprs["chapters"][0])
+
+    def test_association_table_with_link_policies(self) -> None:
+        """link_policies=True adds policies to the association table that
+        its declared policies do not show."""
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+        memberships = sqlalchemy.Table(
+            "memberships",
+            Base.metadata,
+            sqlalchemy.Column(
+                "group_id", sqlalchemy.ForeignKey("groups.id"), primary_key=True
+            ),
+            sqlalchemy.Column(
+                "user_id", sqlalchemy.ForeignKey("users.id"), primary_key=True
+            ),
+        )
+
+        class User(Base):
+            __tablename__ = "users"
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                policy.Policy.from_column("id", condition_arg=_OWNER)
+            ]
+
+        class Group(Base):
+            __tablename__ = "groups"
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            members = orm.relationship(User, secondary=memberships)
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                policy.Policy.delegated_access("members", link_policies=True)
+            ]
+
+        metadata = Base.metadata
+        users = typing.cast(sqlalchemy.Table, User.__table__)
+        self.assertTrue(paths._gets_link_policies(memberships, metadata))
+        self.assertFalse(paths._gets_link_policies(users, metadata))
+        policy.resolved_policies(metadata)
+        self.assertTrue(paths._gets_link_policies(memberships, metadata))
+        self.assertIsNotNone(Group)
 
     def _assert_via_raises(
         self,

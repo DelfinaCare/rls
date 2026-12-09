@@ -438,6 +438,36 @@ def _declared(
     return metadata.info.get(policy.DECLARATIONS_KEY, {}).get(table.fullname)
 
 
+def _rls_forced(table: sqlalchemy.Table) -> bool:
+    """Whether the table's policies apply to its owner too.  Without
+    ``FORCE``, the owner sees every row, so reading the table under its
+    policies does not mean that its policies hold."""
+    modes = table.metadata.info.get("rls_modes", {})
+    return modes.get(table.fullname) is policy.RlsMode.enable_and_force
+
+
+def _gets_link_policies(table: sqlalchemy.Table, metadata: sqlalchemy.MetaData) -> bool:
+    """Whether ``delegated_access(..., link_policies=True)`` generates
+    policies for ``table``, which its declared policies do not include."""
+    if any(
+        table.fullname in by_table
+        for by_table in metadata.info.get(
+            policy._GENERATED_LINK_POLICIES_KEY, {}
+        ).values()
+    ):
+        return True
+    for mapper, policies in metadata.info.get(policy.DECLARATIONS_KEY, {}).values():
+        if mapper is None:
+            continue
+        for p in policies:
+            if not getattr(p, "link_policies", False) or len(p.path) != 1:
+                continue
+            prop = mapper.relationships.get(p.path[0])
+            if prop is not None and prop.secondary is table:
+                return True
+    return False
+
+
 class _Cycle(Exception):
     """Expanding a policy's terms reached the policy again."""
 
@@ -485,14 +515,29 @@ def _cached(
 
 
 def _policy_terms(
-    p: typing.Any, mapper: orm.Mapper, memo: _Memo | None = None
+    p: typing.Any,
+    mapper: orm.Mapper,
+    memo: _Memo | None = None,
+    allow_bypass_rls: bool = True,
 ) -> list[_Term] | None:
-    """The terms of a declared policy, or None if it is not a path."""
+    """The terms of a declared policy, or None if it is not a path.
+
+    ``allow_bypass_rls=False`` gives the terms for a policy without a
+    bypass clause that uses them (through ``via=`` or expansion): a related
+    table whose policies allow ``bypass_rls`` is then not expanded, since
+    its rows are visible in ``bypass_rls`` sessions whatever its paths."""
     if isinstance(p, ColumnPolicy):
         return [_Term(p.path, p.column, p.condition_arg)]
     if isinstance(p, DelegatedPolicy):
         memo = _memo(mapper) if memo is None else memo
-        return _cached(memo, mapper, "terms", p, lambda: p._terms(mapper, memo))
+        bypass = allow_bypass_rls and p.allow_bypass_rls
+        return _cached(
+            memo,
+            mapper,
+            "terms" if bypass else "terms without bypass",
+            p,
+            lambda: p._terms(mapper, memo, bypass),
+        )
     return None
 
 
@@ -702,6 +747,10 @@ def _ineligible_reason(
     declared = _declared(table, metadata)
     if declared is None or declared[0] is None:
         return "has no declared policies"
+    if not _rls_forced(table):
+        return "does not force RLS, so its owner bypasses its policies"
+    if _gets_link_policies(table, metadata):
+        return "gets the policies of link_policies=True"
     declared_mapper, policies = declared
     assert declared_mapper is not None
     found = False
@@ -1040,7 +1089,9 @@ class _PathPolicy(policy.DeferredPolicy):
             f"{mapper.class_.__name__}: {message}"
         )
 
-    def _terms(self, mapper: orm.Mapper, memo: _Memo) -> list[_Term]:
+    def _terms(
+        self, mapper: orm.Mapper, memo: _Memo, allow_bypass_rls: bool = True
+    ) -> list[_Term]:
         raise NotImplementedError
 
     def _default_name(self) -> list[str]:
@@ -1145,7 +1196,9 @@ class ColumnPolicy(_PathPolicy):
     def label(self) -> str:
         return f"for column {[*self.path, self.column]!r}"
 
-    def _terms(self, mapper: orm.Mapper, memo: _Memo) -> list[_Term]:
+    def _terms(
+        self, mapper: orm.Mapper, memo: _Memo, allow_bypass_rls: bool = True
+    ) -> list[_Term]:
         return [_Term(self.path, self.column, self.condition_arg)]
 
     def _default_name(self) -> list[str]:
@@ -1226,7 +1279,9 @@ class DelegatedPolicy(_PathPolicy):
                 "leads to would be accessible. Declare __rls_policies__ on it.",
             )
 
-    def _terms(self, mapper: orm.Mapper, memo: _Memo) -> list[_Term]:
+    def _terms(
+        self, mapper: orm.Mapper, memo: _Memo, allow_bypass_rls: bool = True
+    ) -> list[_Term]:
         end_mapper = self._end_mapper(mapper)
         end_table = typing.cast(sqlalchemy.Table, end_mapper.local_table)
         declared = _declared(
@@ -1256,7 +1311,7 @@ class DelegatedPolicy(_PathPolicy):
                 )
             via_mapper = declared[0] if declared[0] is not None else end_mapper
             try:
-                sub = _policy_terms(via, via_mapper, memo)
+                sub = _policy_terms(via, via_mapper, memo, allow_bypass_rls)
             except _Cycle:
                 raise self._error(
                     mapper, "its via= policies delegate to each other in a cycle"
@@ -1270,7 +1325,11 @@ class DelegatedPolicy(_PathPolicy):
         # read with the related table's restrictive policies like the rest
         # of the path; otherwise one EXISTS reads the related table.
         opaque = [_Term(self.path)]
-        if declared is None:
+        if (
+            declared is None
+            or not _rls_forced(end_table)
+            or _gets_link_policies(end_table, end_table.metadata)
+        ):
             return opaque
         end_declared_mapper, policies = declared
         if end_declared_mapper is None:
@@ -1283,10 +1342,10 @@ class DelegatedPolicy(_PathPolicy):
                 continue
             if not isinstance(p, _PathPolicy):
                 return opaque
-            if p.allow_bypass_rls and not self.allow_bypass_rls:
+            if p.allow_bypass_rls and not allow_bypass_rls:
                 return opaque
             try:
-                sub = _policy_terms(p, end_declared_mapper, memo)
+                sub = _policy_terms(p, end_declared_mapper, memo, allow_bypass_rls)
             except ValueError, _Cycle:
                 return opaque
             assert sub is not None
