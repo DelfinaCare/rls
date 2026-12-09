@@ -14,7 +14,7 @@ _CONTEXT_MODEL_KEY = "rls_context_model"
 def _check_context_fields(
     table_name: str,
     policies: abc.Iterable[
-        policy.Policy | policy.ExternalPolicy | policy.RelationshipPolicy
+        policy.Policy | policy.ExternalPolicy | policy.DeferredPolicy
     ],
     context_model: type[pydantic.BaseModel],
 ) -> None:
@@ -30,11 +30,7 @@ def _check_context_fields(
             continue
         missing = [name for name in p.comparator_names if name not in fields]
         if missing:
-            label = (
-                f"for relationship {p.relationship!r}"
-                if isinstance(p, policy.RelationshipPolicy)
-                else repr(p.name)
-            )
+            label = p.label if isinstance(p, policy.DeferredPolicy) else repr(p.name)
             raise ValueError(
                 f"RLS policy {label} on table {table_name!r} reads "
                 f"{missing}, which are not fields of "
@@ -81,13 +77,14 @@ def table_policies(
             f"The metadata of table {table.fullname!r} is not registered for "
             "RLS; call rls.register.base_wrapper(Base) first."
         )
-    policies = list(policies)
+    policies = tuple(policies)
     for p in policies:
         if not isinstance(p, policy.Policy | policy.ExternalPolicy):
             raise TypeError(
                 f"Policies of table {table.fullname!r} must be Policy or "
                 f"ExternalPolicy objects, not {type(p).__name__}. "
-                "Policy.from_relationship needs a mapped class."
+                "Policy.from_relationship and Policy.from_path need a mapped "
+                "class."
             )
     if info["rls_policies"].get(table.fullname):
         raise ValueError(f"Table {table.fullname!r} already has RLS policies.")
@@ -96,7 +93,8 @@ def table_policies(
     if context_model is not None:
         _check_context_fields(table.fullname, policies, context_model)
     mode = policy.RlsMode(rls_mode)
-    info["rls_policies"][table.fullname] = policies
+    info["rls_policies"][table.fullname] = list(policies)
+    info.setdefault(policy.DECLARATIONS_KEY, {})[table.fullname] = (None, policies)
     info.setdefault("rls_modes", {})[table.fullname] = mode
 
 
@@ -167,16 +165,31 @@ def base_wrapper_hook(mapper: orm.Mapper, class_: orm.DeclarativeMeta) -> None:
             "cannot declare its own __rls_policies__. Declare them on the "
             "class that defines the table instead."
         )
+    # The declarations are read once, here, so they are frozen: a change
+    # made later would not reach the checks below, the policies to resolve,
+    # or the path policies of other tables that rely on them.
+    rls_policies = tuple(rls_policies)
+    type.__setattr__(class_, "__rls_policies__", rls_policies)
     table_name = typing.cast(sqlalchemy.Table, mapper.local_table).fullname
     policy.check_unique_policy_names(table_name, rls_policies)
     context_model = class_.metadata.info.get(_CONTEXT_MODEL_KEY)
     if context_model is not None:
         _check_context_fields(table_name, rls_policies, context_model)
-    class_.metadata.info["rls_policies"][table_name] = rls_policies
+    class_.metadata.info["rls_policies"][table_name] = list(rls_policies)
+    # Path policies of other tables rely on these declarations, which
+    # resolving replaces in rls_policies.
+    class_.metadata.info.setdefault(policy.DECLARATIONS_KEY, {})[table_name] = (
+        mapper,
+        rls_policies,
+    )
     # Policies derived from relationships can only be built once the mappers
     # are configured; policy.resolved_policies does that when they are used.
+    # A table whose earlier declarations were resolved is resolved again even
+    # without deferred policies, which removes what they generated.
     pending = class_.metadata.info.setdefault(policy.RELATIONSHIP_MAPPERS_KEY, {})
-    if any(isinstance(p, policy.RelationshipPolicy) for p in rls_policies):
+    if any(
+        isinstance(p, policy.DeferredPolicy) for p in rls_policies
+    ) or policy.has_resolved_state(class_.metadata, table_name):
         pending[table_name] = mapper
     else:
         pending.pop(table_name, None)

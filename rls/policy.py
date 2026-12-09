@@ -42,9 +42,13 @@ _ROLE_KEYWORDS = frozenset({"PUBLIC", "CURRENT_ROLE", "CURRENT_USER", "SESSION_U
 
 # ``MetaData.info`` keys.  ``rls_policies`` maps table names to the policies
 # declared for them; ``RELATIONSHIP_MAPPERS_KEY`` maps the tables that still
-# have unresolved ``RelationshipPolicy`` entries to their mapper.
+# have unresolved ``DeferredPolicy`` entries to their mapper.
+# ``DECLARATIONS_KEY`` maps table names to the mapper that declared their
+# policies (None for ``register.table_policies``) and the policies as
+# declared, which ``rls_policies`` no longer holds once they are resolved.
 _POLICIES_KEY = "rls_policies"
 RELATIONSHIP_MAPPERS_KEY = "rls_relationship_mappers"
+DECLARATIONS_KEY = "rls_declarations"
 
 
 class Command(str, enum.Enum):
@@ -224,6 +228,9 @@ class RowVisibleFunction:
 
 
 _ROW_VISIBLE_FUNCTIONS_KEY = "rls_row_visible_functions"
+# ``MetaData.info`` key: the views read by the resolved path policies of each
+# table (see ``rls.paths.path_views``).
+PATH_VIEWS_KEY = "rls_path_views"
 _GENERATED_LINK_POLICIES_KEY = "rls_generated_link_policies"
 
 
@@ -537,6 +544,82 @@ class Policy(pydantic.BaseModel):
             link_policies=link_policies,
         )
 
+    @classmethod
+    def from_path(
+        cls,
+        *path: str,
+        condition_arg: ConditionArg,
+        column: str | None = None,
+        cmd: Command = Command.all,
+        name: str | None = None,
+        allow_bypass_rls: bool = True,
+        policy_type: PolicyType = PolicyType.permissive,
+        roles: abc.Sequence[str] | None = None,
+        strategy: str = "auto",
+    ) -> DeferredPolicy:
+        """Declare a policy that follows a path of relationships to the row
+        identified by a context value.
+
+        ``path`` names relationships, starting from the model the policy is
+        declared on, each one of the model the previous one leads to.  A row
+        is accessible when the path leads from it to a row of the last model
+        whose primary key (or ``column``) equals the ``condition_arg``
+        context value, reading every table on the way under its own
+        policies, as the ``EXISTS`` subquery you would write by hand does.
+        Without a path, the policy compares the model's own primary key (or
+        ``column``) with the context value.
+
+        With the default ``strategy="auto"``, the library leaves out tables
+        whose policies provably show the session every row on the way, and
+        reads the remaining tables through a view when their policies are
+        provably redundant too, under the assumptions in the README.
+        ``strategy="inline"`` always writes the plain subquery.  See
+        ``rls.paths``.
+
+        The remaining arguments behave as in ``from_sqla``; ``name``
+        defaults to ``<policy_type>_<path>_<comparator name>_<cmd>``.
+        """
+        from rls import paths
+
+        if isinstance(roles, str):
+            raise TypeError("roles must be a sequence of role names, not a string")
+        return paths.PathPolicy(
+            path=tuple(path),
+            condition_arg=condition_arg,
+            column=column,
+            cmd=cmd,
+            base_name=name,
+            allow_bypass_rls=allow_bypass_rls,
+            policy_type=policy_type,
+            roles=tuple(roles) if roles is not None else None,
+            strategy=paths.Strategy(strategy),
+        )
+
+    @classmethod
+    def from_primary_key(
+        cls,
+        condition_arg: ConditionArg,
+        cmd: Command = Command.all,
+        name: str | None = None,
+        allow_bypass_rls: bool = True,
+        policy_type: PolicyType = PolicyType.permissive,
+        roles: abc.Sequence[str] | None = None,
+    ) -> DeferredPolicy:
+        """Declare a policy that grants the row whose primary key equals the
+        ``condition_arg`` context value: ``Policy.from_path`` with no path.
+
+        Declaring it this way, rather than with ``from_sqla``, lets the path
+        policies of other tables rely on it (see ``Policy.from_path``).
+        """
+        return cls.from_path(
+            condition_arg=condition_arg,
+            cmd=cmd,
+            name=name,
+            allow_bypass_rls=allow_bypass_rls,
+            policy_type=policy_type,
+            roles=roles,
+        )
+
     def render_policy(
         self, table_name: str, schemaname: str | None = None
     ) -> sqlalchemy.TextClause:
@@ -581,19 +664,19 @@ class Policy(pydantic.BaseModel):
 
 def check_unique_policy_names(
     table_name: str,
-    policies: abc.Iterable[Policy | ExternalPolicy | RelationshipPolicy],
+    policies: abc.Iterable[Policy | ExternalPolicy | DeferredPolicy],
 ) -> None:
     """Raise ``ValueError`` if two policies on a table share a name.
 
     Policy names embed a hash of the definition, so two identical policies
     with the same base name get the same name, which Postgres rejects.
-    Relationship policies have no name until they are resolved, so
+    Relationship and path policies have no name until they are resolved, so
     unresolved ones are skipped.
     """
     seen: set[str] = set()
     duplicates: set[str] = set()
     for p in policies:
-        if isinstance(p, RelationshipPolicy):
+        if isinstance(p, DeferredPolicy):
             continue
         if p.name in seen:
             duplicates.add(p.name)
@@ -657,25 +740,22 @@ def _is_column_equality(
     )
 
 
-class RelationshipPolicy(pydantic.BaseModel):
-    """A policy derived from a relationship, see ``Policy.from_relationship``.
-
-    The policy expression depends on the relationship's join condition, which
-    is only known once SQLAlchemy has configured the mappers, so this is a
-    declaration that is turned into a ``Policy`` by ``resolve`` (done for
-    you by alembic autogenerate and ``create_policies_no_commit``).
+class DeferredPolicy(pydantic.BaseModel):
+    """A policy declaration that depends on the model's relationships, which
+    are only known once SQLAlchemy has configured the mappers.  It is turned
+    into a ``Policy`` by ``resolve`` (done for you by alembic autogenerate
+    and ``create_policies_no_commit``).  See ``Policy.from_relationship``
+    and ``Policy.from_path``.
     """
 
     model_config = pydantic.ConfigDict(frozen=True, arbitrary_types_allowed=True)
 
-    relationship: str
     cmd: Command = Command.all
     condition_arg: ConditionArg | None = None
     base_name: str | None = None
     allow_bypass_rls: bool = True
     policy_type: PolicyType = PolicyType.permissive
     roles: tuple[str, ...] | None = None
-    link_policies: bool = False
 
     @pydantic.model_validator(mode="after")
     def _check_roles(self) -> typing.Self:
@@ -689,6 +769,38 @@ class RelationshipPolicy(pydantic.BaseModel):
         if self.condition_arg is None:
             return ()
         return (self.condition_arg.comparator_name,)
+
+    @property
+    def label(self) -> str:
+        """Describes the declaration in error messages."""
+        raise NotImplementedError
+
+    def resolve(self, mapper: orm.Mapper) -> Policy:
+        """Build the ``Policy`` for the model mapped by ``mapper``."""
+        raise NotImplementedError
+
+    def resolve_with_views(
+        self, mapper: orm.Mapper
+    ) -> tuple[Policy, tuple[typing.Any, ...]]:
+        """Build the ``Policy`` and the ``rls.paths.PathView`` and
+        ``rls.paths.PrivilegeCheck`` objects it uses, which must exist before
+        it is created."""
+        return self.resolve(mapper), ()
+
+    def referenced_tables(self, mapper: orm.Mapper) -> frozenset[str]:
+        """Names of the tables the policy reads under their own policies."""
+        raise NotImplementedError
+
+
+class RelationshipPolicy(DeferredPolicy):
+    """A policy derived from a relationship, see ``Policy.from_relationship``."""
+
+    relationship: str
+    link_policies: bool = False
+
+    @property
+    def label(self) -> str:
+        return f"for relationship {self.relationship!r}"
 
     def _error(self, mapper: orm.Mapper, message: str) -> ValueError:
         return ValueError(
@@ -1033,12 +1145,13 @@ class RelationshipPolicy(pydantic.BaseModel):
 
 def _check_no_recursion(
     relationship_policies: abc.Mapping[
-        str, abc.Sequence[tuple[RelationshipPolicy, orm.Mapper]]
+        str, abc.Sequence[tuple[DeferredPolicy, orm.Mapper]]
     ],
     link_reads: abc.Mapping[str, abc.Set[str]] | None = None,
 ) -> None:
-    """Raise ``ValueError`` if relationship policies read each other's tables
-    in a cycle, which Postgres rejects when the tables are queried.
+    """Raise ``ValueError`` if relationship or path policies read each
+    other's tables in a cycle, which Postgres rejects when the tables are
+    queried.
 
     Only ``SELECT`` and ``ALL`` policies apply to the rows a policy's
     subquery reads, so only those can form a cycle.  ``link_reads`` are the
@@ -1064,7 +1177,7 @@ def _check_no_recursion(
         if table_name in path:
             cycle = [*path[path.index(table_name) :], table_name]
             raise ValueError(
-                "RLS relationship policies read each other's tables in a "
+                "RLS relationship or path policies read each other's tables in a "
                 f"cycle ({' -> '.join(cycle)}), which Postgres rejects as "
                 "infinite recursion. Derive the policies in one direction "
                 "only, e.g. from the child to its parent."
@@ -1077,12 +1190,27 @@ def _check_no_recursion(
         visit(table_name, ())
 
 
+def has_resolved_state(metadata: sqlalchemy.MetaData, table_name: str) -> bool:
+    """Whether resolving the deferred policies of ``table_name`` left
+    generated link policies, helper functions or views behind, which
+    resolving it again (even without deferred policies) removes."""
+    return any(
+        table_name in metadata.info.get(key, {})
+        for key in (
+            _GENERATED_LINK_POLICIES_KEY,
+            _ROW_VISIBLE_FUNCTIONS_KEY,
+            PATH_VIEWS_KEY,
+        )
+    )
+
+
 def resolved_policies(
     metadata: sqlalchemy.MetaData,
 ) -> dict[str, list[Policy | ExternalPolicy]]:
     """Return the policies registered on ``metadata``, keyed by table name.
 
-    Policies declared with ``Policy.from_relationship`` are resolved first,
+    Policies declared with ``Policy.from_relationship`` or
+    ``Policy.from_path`` are resolved first,
     which configures the mappers of their registry.  The result is stored, so they are only
     resolved once.
     """
@@ -1154,19 +1282,27 @@ def resolved_policies(
                     table_name: [
                         (p, mapper)
                         for p in policies[table_name]
-                        if isinstance(p, RelationshipPolicy)
+                        if isinstance(p, DeferredPolicy)
                     ]
                     for table_name, mapper in pending.items()
                 },
                 link_reads,
             )
-            resolved = {
-                table_name: [
-                    p.resolve(mapper) if isinstance(p, RelationshipPolicy) else p
-                    for p in policies[table_name]
-                ]
-                for table_name, mapper in pending.items()
-            }
+            resolved: dict[str, list[Policy | ExternalPolicy]] = {}
+            new_views: dict[str, dict[str, typing.Any]] = {}
+            for table_name, mapper in pending.items():
+                table_policies: list[Policy | ExternalPolicy] = []
+                for p in policies[table_name]:
+                    if isinstance(p, DeferredPolicy):
+                        resolved_policy, views = p.resolve_with_views(mapper)
+                        for view in views:
+                            new_views.setdefault(table_name, {})[
+                                view.qualified_name
+                            ] = view
+                        table_policies.append(resolved_policy)
+                    else:
+                        table_policies.append(p)
+                resolved[table_name] = table_policies
             for table_name, table_policies in resolved.items():
                 check_unique_policy_names(table_name, table_policies)
         except Exception:
@@ -1184,11 +1320,14 @@ def resolved_policies(
             else:
                 policies.pop(link_table, None)
         functions_by = metadata.info.setdefault(_ROW_VISIBLE_FUNCTIONS_KEY, {})
+        views_by = metadata.info.setdefault(PATH_VIEWS_KEY, {})
         for table_name in pending:
             generated_by.pop(table_name, None)
             functions_by.pop(table_name, None)
+            views_by.pop(table_name, None)
         generated_by.update(new_generated)
         functions_by.update(new_functions)
+        views_by.update(new_views)
         policies.update(resolved)
         pending.clear()
     return policies

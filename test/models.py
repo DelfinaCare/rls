@@ -27,7 +27,7 @@ class User(sa_asyncio.AsyncAttrs, Base):
         sqlalchemy.String, unique=True, index=True
     )
 
-    __rls_policies__: typing.ClassVar[list[policy.Policy]] = [
+    __rls_policies__: typing.ClassVar[typing.Sequence[policy.Policy]] = [
         policy.Policy.from_sqla(
             expr=lambda x: sql.column("id") == x,
             condition_args=[
@@ -54,7 +54,7 @@ class Item(sa_asyncio.AsyncAttrs, Base):
 
     owner: orm.Mapped[User | None] = orm.relationship("User")
 
-    __rls_policies__: typing.ClassVar[list[policy.Policy]] = [
+    __rls_policies__: typing.ClassVar[typing.Sequence[policy.Policy]] = [
         policy.Policy.from_sqla(
             expr=lambda x: sql.column("owner_id") == x,
             condition_args=[

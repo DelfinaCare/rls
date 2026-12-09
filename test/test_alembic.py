@@ -154,6 +154,12 @@ class TestAlembicOperations(unittest.TestCase):
                     created.append(op.policy_name)
         return dropped, created
 
+    def _set_item_policies(self, policies: typing.Sequence[typing.Any]) -> None:
+        """Change Item's policies, as editing the model would: declarations
+        are frozen once registered, so the base is registered again."""
+        models.Item.__rls_policies__ = tuple(policies)
+        register.base_wrapper(models.Base)
+
     def _autogenerate_and_upgrade(self, message: str) -> None:
         command.revision(self.alembic_cfg, message=message, autogenerate=True)
         command.upgrade(self.alembic_cfg, "head")
@@ -178,8 +184,9 @@ class TestAlembicOperations(unittest.TestCase):
         new_policy_name = new_policy.name
         self.assertTrue(new_policy_name.startswith("renamed_policy_"))
 
+        old_policies = models.Item.__rls_policies__
         try:
-            models.Item.__rls_policies__[1] = new_policy
+            self._set_item_policies([old_policies[0], new_policy, *old_policies[2:]])
 
             dropped, created = self._pending_policy_ops()
             self.assertEqual(dropped, [old_policy_name])
@@ -191,7 +198,7 @@ class TestAlembicOperations(unittest.TestCase):
             self.assertNotIn(old_policy_name, names)
             self.assertEqual(self._pending_policy_ops(), ([], []))
         finally:
-            models.Item.__rls_policies__[1] = old_policy
+            self._set_item_policies(old_policies)
             self._autogenerate_and_upgrade("restore policy name")
 
         names = self._policy_names("items")
@@ -473,7 +480,7 @@ class TestAlembicOperations(unittest.TestCase):
         self.assertEqual(notes_ops(RolesBase.metadata), [])
 
         # Dropping the policies reads their roles and checks back.
-        del Note.__rls_policies__[:]
+        del RolesBase.metadata.info["rls_policies"][Note.__table__.fullname][:]
         drop_ops = notes_ops(RolesBase.metadata)
         drops = {
             op.policy_name: op
@@ -763,10 +770,11 @@ class TestAlembicOperations(unittest.TestCase):
         self.assertEqual(self._pending_policy_ops(), (["Legacy Policy"], []))
 
         # Phase 2: declaring the policy as external results in no diff.
-        item_policies = models.Item.__rls_policies__
-        original_policies = list(item_policies)
-        self.addCleanup(item_policies.__setitem__, slice(None), original_policies)
-        item_policies.append(policy.ExternalPolicy(name="Legacy Policy"))
+        original_policies = models.Item.__rls_policies__
+        self.addCleanup(self._set_item_policies, original_policies)
+        self._set_item_policies(
+            [*original_policies, policy.ExternalPolicy(name="Legacy Policy")]
+        )
         self.assertEqual(self._pending_policy_ops(), ([], []))
         self._autogenerate_and_upgrade("adopt legacy policy")
         self.assertEqual(self._policy_names("items"), native_names | {"Legacy Policy"})
@@ -778,7 +786,7 @@ class TestAlembicOperations(unittest.TestCase):
             cmd=policy.Command.select,
             name="legacy",
         )
-        item_policies[-1] = native
+        self._set_item_policies([*original_policies, native])
         self.assertEqual(self._pending_policy_ops(), (["Legacy Policy"], [native.name]))
         self._autogenerate_and_upgrade("rewrite legacy policy")
         self.assertEqual(self._policy_names("items"), native_names | {native.name})

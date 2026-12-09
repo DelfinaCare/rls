@@ -31,6 +31,30 @@ class TestRegister(unittest.TestCase):
         self.assertIn("users", models.Base.metadata.info["rls_policies"])
         self.assertIn("items", models.Base.metadata.info["rls_policies"])
 
+    def test_declarations_are_frozen(self) -> None:
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+        owner = policy.ConditionArg(comparator_name="owner_id", type=sqlalchemy.Integer)
+
+        class Doc(Base):
+            __tablename__ = "docs"
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            __rls_policies__: typing.ClassVar[typing.Sequence[typing.Any]] = [
+                policy.Policy.from_primary_key(owner)
+            ]
+
+        self.assertIsInstance(Doc.__rls_policies__, tuple)
+        with self.assertRaises(AttributeError):
+            Doc.__rls_policies__.append(  # type: ignore[attr-defined]
+                policy.ExternalPolicy(name="later")
+            )
+        # The registry holds its own copy.
+        self.assertIsNot(
+            Base.metadata.info["rls_policies"]["docs"], Doc.__rls_policies__
+        )
+
     def test_skips_models_without_rls_policies(self) -> None:
         """Models without __rls_policies__ should not appear in the dict."""
 

@@ -15,12 +15,17 @@ with ``bypass_rls``, in three parts:
     Tables ``level_0`` ... ``level_D``.  ``level_0`` has an owner policy and
     every other table a ``Policy.from_relationship`` policy that follows its
     parent, so reading ``level_D`` applies D + 1 policies on D + 1 tables.
+    The same chain is also declared with ``Policy.from_path`` (every table
+    following its parents to ``level_0.account_id``), written ``inline``
+    and with ``auto`` (through views).
 ``tables``
     T small tables with three policies each: what the library spends
     declaring and creating the policies and comparing them in an Alembic
     autogenerate run, and what a new connection spends on its first query
     of each table (Postgres loads a table's policies when it first opens
-    it).
+    it).  The policies are declared with ``Policy.from_sqla`` and again with
+    ``Policy.from_path`` (which the library resolves later, with the
+    mappers), which write the same SQL.
 
 The first two parts compare two ways of writing the same policies:
 
@@ -43,6 +48,7 @@ is given (the database must be empty and the user a superuser).
 
 import argparse
 import contextlib
+import itertools
 import statistics
 import sys
 import time
@@ -57,12 +63,14 @@ from sqlalchemy import sql
 
 from rls import alembic_ops  # noqa: F401  (registers the comparators)
 from rls import create_policies
+from rls import paths
 from rls import policy
 from rls import register
 
 ROLE = "loadtest_user"
 ACCOUNT_ID = policy.ConditionArg(comparator_name="account_id", type=sqlalchemy.Integer)
 STYLES = ("legacy", "generated")
+PATH_STYLES = ("generated", "path_inline", "path_auto")
 
 # The settings as the library renders them, and as it did before.
 _SETTING = "CAST(nullif(current_setting('rls.{name}', true), '') AS {type})"
@@ -120,7 +128,7 @@ def _replace_policies(
     for name in names:
         _execute(connection, f'DROP POLICY "{name}" ON {table}')
     for index, p in enumerate(policies):
-        expr = p.expr if style == "generated" else legacy(p.expr)
+        expr = legacy(p.expr) if style == "legacy" else p.expr
         _execute(
             connection,
             f"CREATE POLICY p{index} ON {table} AS {p.policy_type.value} "
@@ -138,6 +146,16 @@ class Timer:
         self._account = account
         self._repeats = repeats
         self._jit = jit
+
+    def scalar(self, statement: str) -> typing.Any:
+        """The result of ``statement``, as the account."""
+        with self._engine.connect() as connection:
+            _execute(connection, f"SET jit = {'on' if self._jit else 'off'}")
+            connection.execute(
+                sqlalchemy.text("SELECT set_config('rls.account_id', :value, false)"),
+                {"value": str(self._account)},
+            )
+            return connection.execute(sqlalchemy.text(statement)).scalar_one()
 
     def run(self, statement: str, bypass: bool = False) -> tuple[float, float]:
         """The median execution and planning times of ``statement`` in ms.
@@ -295,7 +313,10 @@ def run_policies(
 # --- Part 2: a chain of relationship policies ------------------------------
 
 
-def _chain_models(depth: int) -> type[orm.DeclarativeBase]:
+def _chain_models(depth: int, strategy: str | None = None) -> type[orm.DeclarativeBase]:
+    """The chain with relationship policies, or with path policies of
+    ``strategy`` if one is given."""
+
     class Base(orm.DeclarativeBase):
         pass
 
@@ -306,31 +327,70 @@ def _chain_models(depth: int) -> type[orm.DeclarativeBase]:
             "__tablename__": f"level_{level}",
             "id": orm.mapped_column(sqlalchemy.Integer, primary_key=True),
         }
-        if parent is None:
-            namespace["account_id"] = orm.mapped_column(sqlalchemy.Integer, index=True)
+        if strategy is not None:
             namespace["__rls_policies__"] = [
-                policy.Policy.from_sqla(
-                    expr=lambda x: sql.column("account_id") == x,
-                    condition_args=[ACCOUNT_ID],
-                    cmd=policy.Command.all,
+                policy.Policy.from_path(
+                    *["parent"] * level,
+                    condition_arg=ACCOUNT_ID,
+                    column="account_id",
+                    strategy=strategy,
                 )
             ]
+        if parent is None:
+            namespace["account_id"] = orm.mapped_column(sqlalchemy.Integer, index=True)
+            namespace.setdefault(
+                "__rls_policies__",
+                [
+                    policy.Policy.from_sqla(
+                        expr=lambda x: sql.column("account_id") == x,
+                        condition_args=[ACCOUNT_ID],
+                        cmd=policy.Command.all,
+                    )
+                ],
+            )
         else:
             namespace["parent_id"] = orm.mapped_column(
                 sqlalchemy.ForeignKey(f"level_{level - 1}.id"), index=True
             )
             namespace["parent"] = orm.relationship(parent)
-            namespace["__rls_policies__"] = [policy.Policy.from_relationship("parent")]
+            namespace.setdefault(
+                "__rls_policies__", [policy.Policy.from_relationship("parent")]
+            )
         parent = type(f"Level{level}", (Base,), namespace)
     return Base
+
+
+def _chain_policies(
+    depth: int,
+) -> dict[
+    str,
+    tuple[dict[str, list[policy.Policy]], list[paths.PathView | paths.PrivilegeCheck]],
+]:
+    """The policies of each style of the chain, and the views they read."""
+    styles = {}
+    for style, strategy in (
+        ("generated", None),
+        ("path_inline", "inline"),
+        ("path_auto", "auto"),
+    ):
+        Base = _chain_models(depth, strategy)
+        resolved = typing.cast(
+            dict[str, list[policy.Policy]], policy.resolved_policies(Base.metadata)
+        )
+        objects: list[paths.PathView | paths.PrivilegeCheck] = [
+            *paths.path_privilege_checks(Base.metadata),
+            *paths.path_views(Base.metadata),
+        ]
+        styles[style] = (resolved, objects)
+    styles["legacy"] = styles["generated"]
+    return styles
 
 
 def run_chain(admin: sqlalchemy.Engine, timer: Timer, args: argparse.Namespace) -> None:
     depth = max(args.depths)
     Base = _chain_models(depth)
-    resolved = typing.cast(
-        dict[str, list[policy.Policy]], policy.resolved_policies(Base.metadata)
-    )
+    styles = _chain_policies(depth)
+    resolved = styles["generated"][0]
     with admin.begin() as connection:
         Base.metadata.create_all(connection)
         _execute(
@@ -367,10 +427,26 @@ def run_chain(admin: sqlalchemy.Engine, timer: Timer, args: argparse.Namespace) 
         }
 
     results: dict[tuple[int, str], list[float]] = {}
-    for style in STYLES:
+    counts: dict[str, list[int]] = {}
+    for style in ("legacy", "generated", "path_inline", "path_auto"):
+        style_policies, views = styles[style]
         with admin.begin() as connection:
-            for table, policies in resolved.items():
-                _replace_policies(connection, table, policies, style)
+            # The views (and the function they call) are created by the
+            # (superuser) admin, so they read the tables without their
+            # policies.
+            for view in views:
+                for statement in view.create_sql:
+                    _execute(connection, statement)
+            for table, policies in style_policies.items():
+                _replace_policies(
+                    connection, table, policies, "legacy" if style == "legacy" else ""
+                )
+        # Every style grants the same rows.
+        counts[style] = [
+            timer.scalar(f"SELECT count(*) FROM level_{level}") for level in args.depths
+        ]
+        if counts[style] != counts["legacy"]:
+            raise AssertionError(f"{style} grants other rows: {counts}")
         for level in args.depths:
             _progress(f"chain     depth {level} {style}")
             count = f"SELECT count(*) FROM level_{level}"
@@ -389,24 +465,49 @@ def run_chain(admin: sqlalchemy.Engine, timer: Timer, args: argparse.Namespace) 
         "policies. Median ms: `legacy` / `generated`.\n"
     )
     names = ("count", "count, bypass_rls", "point", "point, planning")
-    _table(
-        ["depth"] + [f"{name}: {style}" for name in names for style in STYLES],
-        [
-            [str(level)]
-            + [
-                _ms(results[level, style][index])
-                for index in range(len(names))
-                for style in STYLES
-            ]
-            for level in args.depths
-        ],
+
+    def report(styles: tuple[str, ...]) -> None:
+        _table(
+            ["depth"] + [f"{name}: {style}" for name in names for style in styles],
+            [
+                [str(level)]
+                + [
+                    _ms(results[level, style][index])
+                    for index in range(len(names))
+                    for style in styles
+                ]
+                for level in args.depths
+            ],
+        )
+
+    report(STYLES)
+    print(
+        "\nThe same chain declared with `Policy.from_path`: `generated` (the "
+        "relationship policies, as above) / `path_inline` / `path_auto`.\n"
     )
+    report(PATH_STYLES)
 
 
 # --- Part 3: many tables ----------------------------------------------------
 
 
-def _wide_models(tables: int, prefix: str) -> type[orm.DeclarativeBase]:
+DECLARATIONS = ("from_sqla", "from_path")
+
+
+def _wide_models(
+    tables: int, prefix: str, declaration: str = "from_sqla"
+) -> type[orm.DeclarativeBase]:
+    def owner(cmd: policy.Command) -> typing.Any:
+        if declaration == "from_path":
+            return policy.Policy.from_path(
+                condition_arg=ACCOUNT_ID, column="account_id", cmd=cmd
+            )
+        return policy.Policy.from_sqla(
+            expr=lambda x: sql.column("account_id") == x,
+            condition_args=[ACCOUNT_ID],
+            cmd=cmd,
+        )
+
     class Base(orm.DeclarativeBase):
         pass
 
@@ -420,11 +521,7 @@ def _wide_models(tables: int, prefix: str) -> type[orm.DeclarativeBase]:
                 "id": orm.mapped_column(sqlalchemy.Integer, primary_key=True),
                 "account_id": orm.mapped_column(sqlalchemy.Integer, index=True),
                 "__rls_policies__": [
-                    policy.Policy.from_sqla(
-                        expr=lambda x: sql.column("account_id") == x,
-                        condition_args=[ACCOUNT_ID],
-                        cmd=cmd,
-                    )
+                    owner(cmd)
                     for cmd in (
                         policy.Command.select,
                         policy.Command.insert,
@@ -471,11 +568,11 @@ def run_tables(
     admin: sqlalchemy.Engine, user: sqlalchemy.Engine, args: argparse.Namespace
 ) -> None:
     rows = []
-    for count in args.tables:
-        _progress(f"tables    {count}")
-        prefix = f"wide{count}x"
+    for count, declaration in itertools.product(args.tables, DECLARATIONS):
+        _progress(f"tables    {count} {declaration}")
+        prefix = f"wide{count}{declaration[5]}x"
         started = time.perf_counter()
-        Base = _wide_models(count, prefix)
+        Base = _wide_models(count, prefix, declaration)
         resolved = policy.resolved_policies(Base.metadata)
         declare_ms = (time.perf_counter() - started) * 1000
         tables = list(resolved)
@@ -509,6 +606,7 @@ def run_tables(
         rows.append(
             [
                 str(count),
+                declaration,
                 str(sum(len(policies) for policies in resolved.values())),
                 _ms(declare_ms),
                 _ms(create_ms),
@@ -525,6 +623,7 @@ def run_tables(
     _table(
         [
             "tables",
+            "declared with",
             "policies",
             "declare and resolve",
             "create_policies_no_commit",
