@@ -168,7 +168,9 @@ class Patient(Base):
     guide = relationship(Provider)
 
     # Kept in variables so that other models can delegate through them.
-    by_practice = Policy.from_column("practice", "providers", "id", condition_arg=provider_id)
+    by_practice = Policy.from_column(
+        "practice", "providers", "id", condition_arg=provider_id
+    )
     by_guide = Policy.from_column("guide", "id", condition_arg=provider_id)
 
     __rls_policies__ = [
@@ -297,7 +299,7 @@ The new row stays inaccessible to its creator until it is linked, and Postgres a
 
 ##### How they are written
 
-Subqueries are what makes policies slow: Postgres applies the policies of every table a subquery reads, recursively, and plans the whole tree for every statement on the table, including `bypass_rls()` sessions. Written inline, the tree grows exponentially with the length of the path: in the [load tests](loadtest/README.md#compared-with-from_relationship), planning a point query through a chain of 2, 4, 6 and 8 tables takes 0.4, 3.7, 45 and 426 ms. With JIT on, Postgres also compiles that whole tree whenever the estimated cost exceeds `jit_above_cost`, which [`statement_timeout`](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-STATEMENT-TIMEOUT) cannot interrupt: on Postgres 16, an `UPDATE` of every note in [`test/path_models.py`](test/path_models.py), with the default estimates of unanalyzed tables, compiles 16,915 functions in 117 s written inline, against 159 functions in 0.06 s with `auto`.
+Subqueries are what makes policies slow: Postgres applies the policies of every table a subquery reads, recursively, and plans the whole tree for every statement on the table, including `bypass_rls()` sessions. Written inline, the tree grows exponentially with the length of the path: in the [load tests](loadtest/README.md#compared-with-delegated_access), planning a point query through a chain of 2, 4, 6 and 8 tables takes 0.4, 3.7, 45 and 426 ms. With JIT on, Postgres also compiles that whole tree whenever the estimated cost exceeds `jit_above_cost`, which [`statement_timeout`](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-STATEMENT-TIMEOUT) cannot interrupt: on Postgres 16, an `UPDATE` of every note in [`test/path_models.py`](test/path_models.py), with the default estimates of unanalyzed tables, compiles 16,915 functions in 117 s written inline, against 159 functions in 0.06 s with `auto`.
 
 With the default `strategy="auto"`, both functions are reduced to **terms**: paths from the model to a column compared with a context value, or to a row that must be visible. `via` joins its policy's paths onto the declared one. Full delegation is expanded into one term per permissive `SELECT` policy of the related table, when those are all `from_column` or `delegated_access` policies (for any roles), none of them has a bypass clause the delegating policy lacks, and no expanded term would have to be written inline; otherwise it stays one `EXISTS` over the related table. Each term is then written by the first of these that applies, judged only from the declarations of the tables on its path. Two facts about a table on the path decide:
 

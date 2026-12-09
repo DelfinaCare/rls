@@ -445,6 +445,8 @@ def run_chain(admin: sqlalchemy.Engine, timer: Timer, args: argparse.Namespace) 
 
     results: dict[tuple[int, str], list[float]] = {}
     counts: dict[str, list[int]] = {}
+    # Styles can share a view (its name is a hash of its query).
+    created: set[str] = set()
     for style in (
         "legacy",
         "generated",
@@ -459,6 +461,9 @@ def run_chain(admin: sqlalchemy.Engine, timer: Timer, args: argparse.Namespace) 
             # (superuser) admin, so they read the tables without their
             # policies.
             for view in views:
+                if view.qualified_name in created:
+                    continue
+                created.add(view.qualified_name)
                 for statement in view.create_sql:
                     _execute(connection, statement)
             for table, policies in style_policies.items():
