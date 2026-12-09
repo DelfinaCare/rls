@@ -1004,10 +1004,6 @@ class TestContextValidation(unittest.TestCase):
             )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 _AUTHOR_OWNER = policy.Policy.from_column("owner", "id", condition_arg=_OWNER)
 _ANY_AUTHOR = policy.Policy.from_sqla(
     expr=lambda: sql.true(), condition_args=[], cmd=policy.Command.select, name="any"
@@ -1273,3 +1269,7 @@ class TestDelegation(unittest.TestCase):
         [resolved] = policy.resolved_policies(Base.metadata)["books"]
         assert isinstance(resolved, policy.Policy)
         self.assertEqual(resolved.comparator_names, ("owner_id",))
+
+
+if __name__ == "__main__":
+    unittest.main()
