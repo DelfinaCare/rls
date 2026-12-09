@@ -27,7 +27,7 @@ _BYPASS = (
     "(SELECT CAST(nullif(current_setting('rls.bypass_rls', true), '') AS BOOLEAN)) OR "
 )
 
-_Policies = list[policy.Policy | policy.ExternalPolicy | policy.RelationshipPolicy]
+_Policies = list[policy.Policy | policy.ExternalPolicy | policy.DeferredPolicy]
 
 
 def _owner_policy(
@@ -130,7 +130,7 @@ def _library(
 
 class TestRelationshipPolicyExpressions(unittest.TestCase):
     def test_many_to_one_follows_related_row(self) -> None:
-        Base = _library([policy.Policy.from_relationship("author")])
+        Base = _library([policy.Policy.delegated_access("author")])
         self.assertEqual(
             _exprs(Base, "books"),
             [
@@ -139,17 +139,8 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
             ],
         )
 
-    def test_many_to_one_with_condition_arg_compares_foreign_key(self) -> None:
-        Base = _library(
-            [policy.Policy.from_relationship("author", condition_arg=_ACCOUNT_ID)]
-        )
-        self.assertEqual(
-            _exprs(Base, "books"),
-            [_BYPASS + f"books.author_id = {_ACCOUNT_SETTING}"],
-        )
-
     def test_many_to_many_follows_related_rows(self) -> None:
-        Base = _library([policy.Policy.from_relationship("tags")])
+        Base = _library([policy.Policy.delegated_access("tags")])
         self.assertEqual(
             _exprs(Base, "books"),
             [
@@ -159,23 +150,10 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
             ],
         )
 
-    def test_many_to_many_with_condition_arg_reads_association_table(self) -> None:
-        Base = _library(
-            [policy.Policy.from_relationship("tags", condition_arg=_ACCOUNT_ID)]
-        )
-        self.assertEqual(
-            _exprs(Base, "books"),
-            [
-                _BYPASS + "(EXISTS (SELECT 1 FROM book_tags "
-                "WHERE books.id = book_tags.book_id "
-                f"AND book_tags.tag_id = {_ACCOUNT_SETTING}))"
-            ],
-        )
-
     def test_one_to_many_follows_related_rows(self) -> None:
         Base = _library(
             book_policies=_owner_policies("author_id"),
-            author_policies=[policy.Policy.from_relationship("books")],
+            author_policies=[policy.Policy.delegated_access("books")],
         )
         self.assertEqual(
             _exprs(Base, "authors"),
@@ -188,8 +166,8 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
     def test_command(self) -> None:
         Base = _library(
             [
-                policy.Policy.from_relationship("tags"),
-                policy.Policy.from_relationship("author", cmd=policy.Command.insert),
+                policy.Policy.delegated_access("tags"),
+                policy.Policy.delegated_access("author", cmd=policy.Command.insert),
             ]
         )
         self.assertEqual(
@@ -199,10 +177,7 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
     def test_schema_qualified_tables(self) -> None:
         Base = _library(
             [
-                policy.Policy.from_relationship("author"),
-                policy.Policy.from_relationship(
-                    "author", cmd=policy.Command.select, condition_arg=_ACCOUNT_ID
-                ),
+                policy.Policy.delegated_access("author"),
             ],
             schema="lib",
         )
@@ -211,7 +186,6 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
             [
                 _BYPASS + "(EXISTS (SELECT 1 FROM lib.authors "
                 "WHERE lib.authors.id = lib.books.author_id))",
-                _BYPASS + f"lib.books.author_id = {_ACCOUNT_SETTING}",
             ],
         )
 
@@ -231,11 +205,11 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
             )
             user = orm.relationship(User)
             __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship("user", allow_bypass_rls=False),
-                policy.Policy.from_relationship(
-                    "user",
-                    cmd=policy.Command.select,
+                policy.Policy.delegated_access("user", allow_bypass_rls=False),
+                policy.Policy.from_column(
+                    "User Id",
                     condition_arg=_ACCOUNT_ID,
+                    cmd=policy.Command.select,
                     allow_bypass_rls=False,
                 ),
             ]
@@ -251,7 +225,7 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
     def test_policy_options_are_applied(self) -> None:
         Base = _library(
             [
-                policy.Policy.from_relationship(
+                policy.Policy.delegated_access(
                     "author",
                     cmd=policy.Command.select,
                     name="Book Author",
@@ -270,20 +244,22 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
     def test_default_names(self) -> None:
         Base = _library(
             [
-                policy.Policy.from_relationship("author"),
-                policy.Policy.from_relationship(
-                    "tags", cmd=policy.Command.select, condition_arg=_ACCOUNT_ID
+                policy.Policy.delegated_access("author"),
+                policy.Policy.from_column(
+                    "tags", "id", condition_arg=_ACCOUNT_ID, cmd=policy.Command.select
                 ),
             ]
         )
         names = [p.name for p in policy.resolved_policies(Base.metadata)["books"]]
         self.assertRegex(names[0], r"^permissive_author_all_[0-9a-z]{8}$")
-        self.assertRegex(names[1], r"^permissive_tags_account_id_select_[0-9a-z]{8}$")
+        self.assertRegex(
+            names[1], r"^permissive_tags_id_account_id_select_[0-9a-z]{8}$"
+        )
 
     def test_mixed_with_other_policies(self) -> None:
         external = policy.ExternalPolicy(name="legacy")
         (owner,) = _owner_policies("author_id")
-        Base = _library([external, policy.Policy.from_relationship("author"), owner])
+        Base = _library([external, policy.Policy.delegated_access("author"), owner])
         resolved = policy.resolved_policies(Base.metadata)["books"]
         self.assertIs(resolved[0], external)
         self.assertIsInstance(resolved[1], policy.Policy)
@@ -302,7 +278,7 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
                 sqlalchemy.Integer, sqlalchemy.ForeignKey("owners.id")
             )
             __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship("owner", allow_bypass_rls=False)
+                policy.Policy.delegated_access("owner", allow_bypass_rls=False)
             ]
 
             @orm.declared_attr
@@ -328,8 +304,8 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
 
 class TestRelationshipPolicyResolution(unittest.TestCase):
     def test_declaration_is_not_a_policy_until_resolved(self) -> None:
-        declared = policy.Policy.from_relationship("author")
-        self.assertIsInstance(declared, policy.RelationshipPolicy)
+        declared = policy.Policy.delegated_access("author")
+        self.assertIsInstance(declared, policy.DeferredPolicy)
         Base = _library([declared])
         self.assertEqual(Base.metadata.info["rls_policies"]["books"], [declared])
 
@@ -364,7 +340,7 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
                 )
                 author = orm.relationship(Author)
                 __rls_policies__: typing.ClassVar[_Policies] = [
-                    policy.Policy.from_relationship("author")
+                    policy.Policy.delegated_access("author")
                 ]
 
             return policy.resolved_policies(Base.metadata)[Book.__tablename__][0].name
@@ -374,45 +350,44 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
 
     def test_roles_must_not_be_a_string(self) -> None:
         with self.assertRaisesRegex(TypeError, "sequence of role names"):
-            policy.Policy.from_relationship("author", roles="app_user")
+            policy.Policy.delegated_access("author", roles="app_user")
 
     def test_roles_must_not_be_empty(self) -> None:
         with self.assertRaisesRegex(ValueError, "roles must not be empty"):
-            policy.Policy.from_relationship("author", roles=[])
+            policy.Policy.delegated_access("author", roles=[])
 
     def test_unknown_relationship_raises(self) -> None:
-        Base = _library([policy.Policy.from_relationship("writer")])
+        Base = _library([policy.Policy.delegated_access("writer")])
         with self.assertRaisesRegex(
             ValueError, r"Book\.writer: Book has no relationship named 'writer'"
         ):
             policy.resolved_policies(Base.metadata)
 
     def test_column_attribute_is_not_a_relationship(self) -> None:
-        Base = _library([policy.Policy.from_relationship("author_id")])
+        Base = _library([policy.Policy.delegated_access("author_id")])
         with self.assertRaisesRegex(ValueError, "no relationship named 'author_id'"):
             policy.resolved_policies(Base.metadata)
 
     def test_related_table_without_policies_raises(self) -> None:
-        Base = _library([policy.Policy.from_relationship("author")], author_policies=[])
+        Base = _library([policy.Policy.delegated_access("author")], author_policies=[])
         with self.assertRaisesRegex(ValueError, r"\['authors'\] have no RLS policies"):
             policy.resolved_policies(Base.metadata)
 
     def test_association_table_without_policies_raises(self) -> None:
-        for condition_arg in (None, _ACCOUNT_ID):
-            with self.subTest(condition_arg=condition_arg):
-                Base = _library(
-                    [
-                        policy.Policy.from_relationship(
-                            "tags", condition_arg=condition_arg
-                        )
-                    ],
-                    link_policies=[],
-                )
-                with self.assertRaisesRegex(
-                    ValueError,
-                    r"Book\.tags: the association table 'book_tags' has no RLS",
-                ):
-                    policy.resolved_policies(Base.metadata)
+        Base = _library([policy.Policy.delegated_access("tags")], link_policies=[])
+        with self.assertRaisesRegex(
+            ValueError,
+            r"Book\.tags: the association table 'book_tags' has no RLS",
+        ):
+            policy.resolved_policies(Base.metadata)
+        Base = _library(
+            [policy.Policy.from_column("tags", "id", condition_arg=_ACCOUNT_ID)],
+            link_policies=[],
+        )
+        with self.assertRaisesRegex(
+            ValueError, r"the association table 'book_tags' of 'tags' has no RLS"
+        ):
+            policy.resolved_policies(Base.metadata)
 
     def test_mapped_association_table_is_protected_by_its_model(self) -> None:
         Base: typing.Any = _new_base()
@@ -431,8 +406,8 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
             )
             member = orm.relationship(Member)
             __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship(
-                    "member", cmd=policy.Command.select, condition_arg=_ACCOUNT_ID
+                policy.Policy.from_column(
+                    "member", "id", condition_arg=_ACCOUNT_ID, cmd=policy.Command.select
                 )
             ]
 
@@ -441,28 +416,21 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
             id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
             members = orm.relationship(Member, secondary=Membership.__table__)
             __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship("members", condition_arg=_ACCOUNT_ID)
+                policy.Policy.from_column("members", "id", condition_arg=_ACCOUNT_ID)
             ]
 
         self.assertEqual(_cmds(Base, Team.__tablename__), [policy.Command.all])
         self.assertEqual(_cmds(Base, "memberships"), [policy.Command.select])
 
-    def test_condition_arg_does_not_need_related_policies(self) -> None:
-        Base = _library(
-            [policy.Policy.from_relationship("author", condition_arg=_ACCOUNT_ID)],
-            author_policies=[],
-        )
-        self.assertEqual(len(_exprs(Base, "books")), 1)
-
     def test_duplicate_relationship_policies_raise(self) -> None:
-        Base = _library([policy.Policy.from_relationship("author")] * 2)
+        Base = _library([policy.Policy.delegated_access("author")] * 2)
         with self.assertRaisesRegex(ValueError, "Duplicate RLS policy names"):
             policy.resolved_policies(Base.metadata)
 
     def test_policies_in_a_cycle_raise(self) -> None:
         Base = _library(
-            book_policies=[policy.Policy.from_relationship("author")],
-            author_policies=[policy.Policy.from_relationship("books")],
+            book_policies=[policy.Policy.delegated_access("author")],
+            author_policies=[policy.Policy.delegated_access("books")],
         )
         with self.assertRaisesRegex(ValueError, "authors -> books -> authors"):
             policy.resolved_policies(Base.metadata)
@@ -470,10 +438,10 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
     def test_write_only_policy_is_not_a_cycle(self) -> None:
         """Only SELECT policies apply to the rows a policy's subquery reads."""
         Base = _library(
-            book_policies=[policy.Policy.from_relationship("author")],
+            book_policies=[policy.Policy.delegated_access("author")],
             author_policies=[
                 *_owner_policies(),
-                policy.Policy.from_relationship("books", cmd=policy.Command.delete),
+                policy.Policy.delegated_access("books", cmd=policy.Command.delete),
             ],
         )
         self.assertEqual(len(_exprs(Base, "authors")), 2)
@@ -490,14 +458,16 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
             parent = orm.relationship("Node", remote_side=[id])
             __rls_policies__: typing.ClassVar[_Policies] = [
                 *_owner_policies(),
-                policy.Policy.from_relationship("parent"),
+                policy.Policy.delegated_access("parent"),
             ]
 
         self.assertIn(Node.__tablename__, Base.metadata.tables)
         with self.assertRaisesRegex(ValueError, "self-referential"):
             policy.resolved_policies(Base.metadata)
 
-    def test_self_referential_relationship_with_condition_arg(self) -> None:
+    def test_self_referential_foreign_key_column(self) -> None:
+        """What from_relationship("parent", condition_arg=...) wrote: the
+        foreign key compared with the context value."""
         Base: typing.Any = _new_base()
 
         class Node(Base):
@@ -508,8 +478,8 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
             )
             parent = orm.relationship("Node", remote_side=[id])
             __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship(
-                    "parent", condition_arg=_ACCOUNT_ID, allow_bypass_rls=False
+                policy.Policy.from_column(
+                    "parent_id", condition_arg=_ACCOUNT_ID, allow_bypass_rls=False
                 ),
             ]
 
@@ -517,66 +487,6 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
             _exprs(Base, Node.__tablename__),
             [f"nodes.parent_id = {_ACCOUNT_SETTING}"],
         )
-
-    def test_one_to_many_with_condition_arg_raises(self) -> None:
-        Base = _library(
-            book_policies=_owner_policies("author_id"),
-            author_policies=[
-                policy.Policy.from_relationship("books", condition_arg=_ACCOUNT_ID)
-            ],
-        )
-        with self.assertRaisesRegex(ValueError, "not ONETOMANY"):
-            policy.resolved_policies(Base.metadata)
-
-    def test_composite_primary_key_with_condition_arg_raises(self) -> None:
-        Base: typing.Any = _new_base()
-
-        class Edition(Base):
-            __tablename__ = "editions"
-            isbn = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
-            number = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
-
-        class Copy(Base):
-            __tablename__ = "copies"
-            __table_args__ = (
-                sqlalchemy.ForeignKeyConstraint(
-                    ["isbn", "number"], ["editions.isbn", "editions.number"]
-                ),
-            )
-            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
-            isbn = sqlalchemy.Column(sqlalchemy.Integer)
-            number = sqlalchemy.Column(sqlalchemy.Integer)
-            edition = orm.relationship(Edition)
-            __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship("edition", condition_arg=_ACCOUNT_ID)
-            ]
-
-        self.assertIn(Copy.__tablename__, Base.metadata.tables)
-        with self.assertRaisesRegex(ValueError, "composite primary key"):
-            policy.resolved_policies(Base.metadata)
-
-    def test_foreign_key_to_non_primary_key_with_condition_arg_raises(self) -> None:
-        Base: typing.Any = _new_base()
-
-        class Country(Base):
-            __tablename__ = "countries"
-            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
-            code = sqlalchemy.Column(sqlalchemy.String, unique=True)
-
-        class City(Base):
-            __tablename__ = "cities"
-            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
-            country_code = sqlalchemy.Column(
-                sqlalchemy.String, sqlalchemy.ForeignKey("countries.code")
-            )
-            country = orm.relationship(Country)
-            __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship("country", condition_arg=_ACCOUNT_ID)
-            ]
-
-        self.assertIn(City.__tablename__, Base.metadata.tables)
-        with self.assertRaisesRegex(ValueError, "does not join on the primary key"):
-            policy.resolved_policies(Base.metadata)
 
     def test_relationship_columns_on_parent_table_raise(self) -> None:
         """With joined-table inheritance the policy must be declared on the
@@ -596,7 +506,7 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
             )
             owner = orm.relationship(Owner)
             __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship("owner")
+                policy.Policy.delegated_access("owner")
             ]
 
         class Report(Document):
@@ -607,7 +517,7 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
                 primary_key=True,
             )
             __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship("owner")
+                policy.Policy.delegated_access("owner")
             ]
 
         self.assertIn(Report.__tablename__, Base.metadata.tables)
@@ -645,25 +555,16 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
             )
             admin = orm.relationship(Admin)
             __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship("admin")
+                policy.Policy.delegated_access("admin")
             ]
 
         self.assertIn(Ticket.__tablename__, Base.metadata.tables)
-        for condition_arg in (None, _ACCOUNT_ID):
-            with self.subTest(condition_arg=condition_arg):
-                Base.metadata.info["rls_policies"]["tickets"][0] = (
-                    policy.Policy.from_relationship(
-                        "admin", condition_arg=condition_arg
-                    )
-                )
-                with self.assertRaisesRegex(
-                    ValueError, r"Ticket\.admin: .*single table inheritance"
-                ):
-                    policy.resolved_policies(Base.metadata)
+        with self.assertRaisesRegex(
+            ValueError, r"Ticket\.admin: .*single table inheritance"
+        ):
+            policy.resolved_policies(Base.metadata)
 
-    def _book_with_enabled_author(
-        self, condition_arg: policy.ConditionArg | None
-    ) -> typing.Any:
+    def _book_with_enabled_author(self) -> typing.Any:
         Base: typing.Any = _new_base()
 
         class Author(Base):
@@ -685,15 +586,13 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
                 ),
             )
             __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship(
-                    "author", condition_arg=condition_arg, allow_bypass_rls=False
-                )
+                policy.Policy.delegated_access("author", allow_bypass_rls=False)
             ]
 
         return Base
 
     def test_extra_join_criteria_are_kept(self) -> None:
-        Base = self._book_with_enabled_author(condition_arg=None)
+        Base = self._book_with_enabled_author()
         self.assertEqual(
             _exprs(Base, "books"),
             [
@@ -703,45 +602,6 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
                 )
             ],
         )
-
-    def test_extra_join_criteria_with_condition_arg_raise(self) -> None:
-        Base = self._book_with_enabled_author(condition_arg=_ACCOUNT_ID)
-        with self.assertRaisesRegex(ValueError, r"Book\.author: .*other criteria"):
-            policy.resolved_policies(Base.metadata)
-
-    def test_extra_secondary_join_criteria_with_condition_arg_raise(self) -> None:
-        Base: typing.Any = _new_base()
-        memberships = sqlalchemy.Table(
-            "memberships",
-            Base.metadata,
-            sqlalchemy.Column("team_id", sqlalchemy.ForeignKey("teams.id")),
-            sqlalchemy.Column("member_id", sqlalchemy.ForeignKey("members.id")),
-            sqlalchemy.Column("active", sqlalchemy.Boolean),
-        )
-        register.table_policies(memberships, [_owner_policy("member_id")])
-
-        class Member(Base):
-            __tablename__ = "members"
-            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
-
-        class Team(Base):
-            __tablename__ = "teams"
-            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
-            members = orm.relationship(
-                Member,
-                secondary=memberships,
-                secondaryjoin=lambda: sqlalchemy.and_(
-                    Member.id == memberships.c.member_id,
-                    memberships.c.active == sql.true(),
-                ),
-            )
-            __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship("members", condition_arg=_ACCOUNT_ID)
-            ]
-
-        self.assertIn(Team.__tablename__, Base.metadata.tables)
-        with self.assertRaisesRegex(ValueError, r"Team\.members: .*other criteria"):
-            policy.resolved_policies(Base.metadata)
 
     def test_cycle_check_visits_shared_tables_once(self) -> None:
         """Each layer's two tables both read both tables of the next layer,
@@ -767,7 +627,7 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
                         )
                         attrs[target] = orm.relationship(f"{target.upper()}{layer + 1}")
                         attrs["__rls_policies__"].append(
-                            policy.Policy.from_relationship(target)
+                            policy.Policy.delegated_access(target)
                         )
                 models.append(type(f"{name.upper()}{layer}", (Base,), attrs))
 
@@ -801,7 +661,7 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
             )
             admin = orm.relationship(Admin)
             __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship("admin", allow_bypass_rls=False)
+                policy.Policy.delegated_access("admin", allow_bypass_rls=False)
             ]
 
         self.assertIn(Admin.__tablename__, Base.metadata.tables)
@@ -815,81 +675,6 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
             ],
         )
 
-    def test_joined_table_inheritance_target_with_condition_arg_raises(
-        self,
-    ) -> None:
-        Base: typing.Any = _new_base()
-
-        class Person(Base):
-            __tablename__ = "people"
-            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
-
-        class Admin(Person):
-            __tablename__ = "admins"
-            id = sqlalchemy.Column(
-                sqlalchemy.Integer,
-                sqlalchemy.ForeignKey("people.id"),
-                primary_key=True,
-            )
-
-        class Ticket(Base):
-            __tablename__ = "tickets"
-            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
-            admin_id = sqlalchemy.Column(
-                sqlalchemy.Integer, sqlalchemy.ForeignKey("people.id")
-            )
-            admin = orm.relationship(Admin)
-            __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship("admin", condition_arg=_ACCOUNT_ID)
-            ]
-
-        self.assertIn(Admin.__tablename__, Base.metadata.tables)
-        self.assertIn(Ticket.__tablename__, Base.metadata.tables)
-        with self.assertRaisesRegex(
-            ValueError, r"Ticket\.admin: .*Admin inherits from Person"
-        ):
-            policy.resolved_policies(Base.metadata)
-
-    def test_target_columns_in_primary_join_with_condition_arg_raise(
-        self,
-    ) -> None:
-        """Without the secondary join, a related-table column in the primary
-        join would not be correlated with the linked row."""
-        Base: typing.Any = _new_base()
-        memberships = sqlalchemy.Table(
-            "memberships",
-            Base.metadata,
-            sqlalchemy.Column("team_id", sqlalchemy.ForeignKey("teams.id")),
-            sqlalchemy.Column("member_id", sqlalchemy.ForeignKey("members.id")),
-        )
-        register.table_policies(memberships, [_owner_policy("member_id")])
-
-        class Member(Base):
-            __tablename__ = "members"
-            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
-            active = sqlalchemy.Column(sqlalchemy.Boolean)
-
-        class Team(Base):
-            __tablename__ = "teams"
-            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
-            members = orm.relationship(
-                Member,
-                secondary=memberships,
-                primaryjoin=lambda: sqlalchemy.and_(
-                    Team.id == memberships.c.team_id, Member.active == sql.true()
-                ),
-                viewonly=True,
-            )
-            __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship("members", condition_arg=_ACCOUNT_ID)
-            ]
-
-        self.assertIn(Team.__tablename__, Base.metadata.tables)
-        with self.assertRaisesRegex(
-            ValueError, r"Team\.members: .*column members\.active"
-        ):
-            policy.resolved_policies(Base.metadata)
-
 
 _TAG_VISIBLE = "(EXISTS (SELECT 1 FROM tags WHERE tags.id = book_tags.tag_id))"
 _BOOKS_VISIBLE = policy.RowVisibleFunction("books", "id", "INTEGER").name
@@ -899,7 +684,7 @@ _BOTH_VISIBLE = f"{_BOOKS_VISIBLE}(book_tags.book_id) AND " + _TAG_VISIBLE
 class TestLinkPolicies(unittest.TestCase):
     def test_generates_association_table_policies(self) -> None:
         Base = _library(
-            [policy.Policy.from_relationship("tags", link_policies=True)],
+            [policy.Policy.delegated_access("tags", link_policies=True)],
             link_policies=[],
         )
         resolved = typing.cast(
@@ -933,7 +718,7 @@ class TestLinkPolicies(unittest.TestCase):
 
     def test_replaced_declarations_drop_their_link_policies(self) -> None:
         Base = _library(
-            [policy.Policy.from_relationship("tags", link_policies=True)],
+            [policy.Policy.delegated_access("tags", link_policies=True)],
             link_policies=[],
         )
         self.assertIn("book_tags", policy.resolved_policies(Base.metadata))
@@ -946,11 +731,8 @@ class TestLinkPolicies(unittest.TestCase):
     def test_options_apply_to_link_policies(self) -> None:
         Base = _library(
             [
-                policy.Policy.from_relationship(
-                    "tags",
-                    link_policies=True,
-                    allow_bypass_rls=False,
-                    roles=["app"],
+                policy.Policy.delegated_access(
+                    "tags", link_policies=True, allow_bypass_rls=False, roles=["app"]
                 )
             ],
             link_policies=[],
@@ -963,7 +745,7 @@ class TestLinkPolicies(unittest.TestCase):
 
     def test_schema_qualified_tables(self) -> None:
         Base = _library(
-            [policy.Policy.from_relationship("tags", link_policies=True)],
+            [policy.Policy.delegated_access("tags", link_policies=True)],
             link_policies=[],
             schema="lib",
         )
@@ -980,7 +762,7 @@ class TestLinkPolicies(unittest.TestCase):
 
     def test_mixed_case_schema_is_quoted(self) -> None:
         Base = _library(
-            [policy.Policy.from_relationship("tags", link_policies=True)],
+            [policy.Policy.delegated_access("tags", link_policies=True)],
             link_policies=[],
             schema="MixedSchema",
         )
@@ -992,7 +774,7 @@ class TestLinkPolicies(unittest.TestCase):
 
     def test_resolving_again_after_registering_again(self) -> None:
         Base = _library(
-            [policy.Policy.from_relationship("tags", link_policies=True)],
+            [policy.Policy.delegated_access("tags", link_policies=True)],
             link_policies=[],
         )
         first = policy.resolved_policies(Base.metadata)["book_tags"]
@@ -1036,7 +818,7 @@ class TestLinkPolicies(unittest.TestCase):
         self.assertIsNone(policy.RowVisibleFunction.from_body("BEGIN RETURN true; END"))
 
     def test_added_to_declared_table_policies(self) -> None:
-        Base = _library([policy.Policy.from_relationship("tags", link_policies=True)])
+        Base = _library([policy.Policy.delegated_access("tags", link_policies=True)])
         self.assertEqual(
             _cmds(Base, "book_tags"),
             [
@@ -1049,20 +831,8 @@ class TestLinkPolicies(unittest.TestCase):
         )
 
     def test_not_many_to_many_raises(self) -> None:
-        Base = _library([policy.Policy.from_relationship("author", link_policies=True)])
+        Base = _library([policy.Policy.delegated_access("author", link_policies=True)])
         with self.assertRaisesRegex(ValueError, r"Book\.author: .*many-to-many"):
-            policy.resolved_policies(Base.metadata)
-
-    def test_condition_arg_raises(self) -> None:
-        Base = _library(
-            [
-                policy.Policy.from_relationship(
-                    "tags", condition_arg=_ACCOUNT_ID, link_policies=True
-                )
-            ],
-            link_policies=[],
-        )
-        with self.assertRaisesRegex(ValueError, r"Book\.tags: .*condition_arg"):
             policy.resolved_policies(Base.metadata)
 
     def test_link_select_policy_is_part_of_the_cycle_check(self) -> None:
@@ -1083,7 +853,7 @@ class TestLinkPolicies(unittest.TestCase):
             tags = orm.relationship("Tag", secondary=book_tags)
             __rls_policies__: typing.ClassVar[_Policies] = [
                 *_owner_policies("owner_id"),
-                policy.Policy.from_relationship("tags", link_policies=True),
+                policy.Policy.delegated_access("tags", link_policies=True),
             ]
 
         class Tag(Base):
@@ -1094,7 +864,7 @@ class TestLinkPolicies(unittest.TestCase):
             )
             primary_book = orm.relationship(Book)
             __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship("primary_book")
+                policy.Policy.delegated_access("primary_book")
             ]
 
         self.assertIn(Tag.__tablename__, Base.metadata.tables)
@@ -1151,10 +921,10 @@ class TestTablePolicies(unittest.TestCase):
 
     def test_rejects_relationship_policies(self) -> None:
         Base: typing.Any = _new_base()
-        with self.assertRaisesRegex(TypeError, "not RelationshipPolicy"):
+        with self.assertRaisesRegex(TypeError, "not DelegatedPolicy"):
             register.table_policies(
                 self._table(Base),
-                [policy.Policy.from_relationship("left")],  # type: ignore[list-item]
+                [policy.Policy.delegated_access("left")],  # type: ignore[list-item]
             )
 
     def test_rejects_duplicate_names(self) -> None:
@@ -1214,8 +984,9 @@ class TestRelationshipPolicyContextValidation(unittest.TestCase):
             )
             author = orm.relationship(Author)
             __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship(
+                policy.Policy.from_column(
                     "author",
+                    "id",
                     condition_arg=policy.ConditionArg(
                         comparator_name=comparator_name, type=sqlalchemy.Integer
                     ),
@@ -1236,7 +1007,7 @@ class TestRelationshipPolicyContextValidation(unittest.TestCase):
 
         register.base_wrapper(Base, context_model=_Context)
         with self.assertRaisesRegex(
-            ValueError, r"for relationship 'author' .* reads \['acount_id'\]"
+            ValueError, r"for column \['author', 'id'\] .* reads \['acount_id'\]"
         ):
             self._models(Base, "acount_id")
 
@@ -1286,7 +1057,7 @@ class Book(Base):
     )
     author: orm.Mapped[Author | None] = orm.relationship()
     __rls_policies__: typing.ClassVar[_Policies] = [
-        policy.Policy.from_relationship("author")
+        policy.Policy.delegated_access("author")
     ]
 
 
@@ -1299,7 +1070,7 @@ class Chapter(Base):
     book_id: orm.Mapped[int] = orm.mapped_column(sqlalchemy.ForeignKey("books.id"))
     book: orm.Mapped[Book] = orm.relationship()
     __rls_policies__: typing.ClassVar[_Policies] = [
-        policy.Policy.from_relationship("book")
+        policy.Policy.delegated_access("book")
     ]
 
 
@@ -1313,7 +1084,7 @@ class Review(Base):
     )
     reviewer: orm.Mapped[Author] = orm.relationship()
     __rls_policies__: typing.ClassVar[_Policies] = [
-        policy.Policy.from_relationship("reviewer", condition_arg=_ACCOUNT_ID)
+        policy.Policy.from_column("reviewer", "id", condition_arg=_ACCOUNT_ID)
     ]
 
 
@@ -1331,7 +1102,7 @@ class Article(Base):
     id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
     tags: orm.Mapped[list[Tag]] = orm.relationship(secondary=article_tags)
     __rls_policies__: typing.ClassVar[_Policies] = [
-        policy.Policy.from_relationship("tags")
+        policy.Policy.delegated_access("tags")
     ]
 
 
@@ -1342,7 +1113,7 @@ class Shelf(Base):
     id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
     owners: orm.Mapped[list[Author]] = orm.relationship(secondary=shelf_owners)
     __rls_policies__: typing.ClassVar[_Policies] = [
-        policy.Policy.from_relationship("owners", condition_arg=_ACCOUNT_ID),
+        policy.Policy.from_column("owners", "id", condition_arg=_ACCOUNT_ID),
         # A new shelf has no owners yet, so who may insert one is declared
         # separately: here, anyone.
         policy.Policy.from_sqla(
@@ -1369,7 +1140,7 @@ class Project(Base):
     id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
     tags: orm.Mapped[list[Tag]] = orm.relationship(secondary=project_tags)
     __rls_policies__: typing.ClassVar[_Policies] = [
-        policy.Policy.from_relationship("tags", link_policies=True)
+        policy.Policy.delegated_access("tags", link_policies=True)
     ]
 
 
@@ -1848,7 +1619,7 @@ class AutogenerateFromEmptyDatabaseTests(unittest.TestCase):
             )
             author = orm.relationship(Author)
             __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship("author")
+                policy.Policy.delegated_access("author")
             ]
 
         self.assertIn(Book.__tablename__, IndexBase.metadata.tables)
@@ -1882,7 +1653,7 @@ class AutogenerateFromEmptyDatabaseTests(unittest.TestCase):
                 ),
             )
             __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship("author")
+                policy.Policy.delegated_access("author")
             ]
 
         self.assertIn(Book.__tablename__, AlterBase.metadata.tables)
@@ -1958,7 +1729,7 @@ class AutogenerateFromEmptyDatabaseTests(unittest.TestCase):
             else:
                 author = orm.relationship(Author)
             __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship("author")
+                policy.Policy.delegated_access("author")
             ]
 
         VersionBase.models = (Author, Book)
@@ -2001,7 +1772,7 @@ class AutogenerateFromEmptyDatabaseTests(unittest.TestCase):
             if with_tags:
                 tags = orm.relationship("Tag", secondary=book_tags)
                 __rls_policies__: typing.ClassVar[_Policies] = [
-                    policy.Policy.from_relationship("tags")
+                    policy.Policy.delegated_access("tags")
                 ]
             else:
                 __rls_policies__ = _owner_policies("owner_id")
@@ -2076,7 +1847,7 @@ class AutogenerateFromEmptyDatabaseTests(unittest.TestCase):
             id: sqlalchemy.Column[str] = sqlalchemy.Column(kind, primary_key=True)
             tags = orm.relationship(Tag, secondary=book_tags)
             __rls_policies__: typing.ClassVar[_Policies] = [
-                policy.Policy.from_relationship("tags", link_policies=True)
+                policy.Policy.delegated_access("tags", link_policies=True)
             ]
 
         EnumBase.models = [Tag, Book]

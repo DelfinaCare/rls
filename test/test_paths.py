@@ -83,7 +83,7 @@ def _library(
         __tablename__ = "users"
         id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
         __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-            policy.Policy.from_primary_key(_OWNER)
+            policy.Policy.from_column("id", condition_arg=_OWNER)
         ]
 
     class Author(Base):
@@ -94,7 +94,7 @@ def _library(
         )
         owner = orm.relationship(User)
         __rls_policies__: typing.ClassVar[list[typing.Any]] = (
-            [policy.Policy.from_path("owner", condition_arg=_OWNER)]
+            [policy.Policy.from_column("owner", "id", condition_arg=_OWNER)]
             if author_policies is None
             else author_policies
         )
@@ -112,7 +112,7 @@ def _library(
     return Base
 
 
-_BOOK_PATH = policy.Policy.from_path("author", "owner", condition_arg=_OWNER)
+_BOOK_PATH = policy.Policy.from_column("author", "owner", "id", condition_arg=_OWNER)
 
 
 _VIEW_SQL = (
@@ -173,7 +173,7 @@ class TestStrategy(unittest.TestCase):
             __tablename__ = "users"
             id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
             __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-                policy.Policy.from_primary_key(_OWNER)
+                policy.Policy.from_column("id", condition_arg=_OWNER)
             ]
 
         class Author(Base):
@@ -184,7 +184,7 @@ class TestStrategy(unittest.TestCase):
             )
             owner = orm.relationship(User)
             __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-                policy.Policy.from_path("owner", condition_arg=_OWNER)
+                policy.Policy.from_column("owner", "id", condition_arg=_OWNER)
             ]
 
         class Book(Base):
@@ -203,8 +203,8 @@ class TestStrategy(unittest.TestCase):
     def test_inline_reads_every_table(self) -> None:
         Base = _library(
             [
-                policy.Policy.from_path(
-                    "author", "owner", condition_arg=_OWNER, strategy="inline"
+                policy.Policy.from_column(
+                    "author", "owner", "id", condition_arg=_OWNER, strategy="inline"
                 )
             ]
         )
@@ -239,8 +239,12 @@ class TestStrategy(unittest.TestCase):
         Base = _library(
             [
                 _BOOK_PATH,
-                policy.Policy.from_path(
-                    "author", "owner", condition_arg=_OWNER, cmd=policy.Command.select
+                policy.Policy.from_column(
+                    "author",
+                    "owner",
+                    "id",
+                    condition_arg=_OWNER,
+                    cmd=policy.Command.select,
                 ),
             ]
         )
@@ -249,13 +253,9 @@ class TestStrategy(unittest.TestCase):
 
     def test_column(self) -> None:
         Base = _library(
-            [
-                policy.Policy.from_path(
-                    "author", condition_arg=_OWNER, column="owner_id"
-                )
-            ],
+            [policy.Policy.from_column("author", "owner_id", condition_arg=_OWNER)],
             author_policies=[
-                policy.Policy.from_path(condition_arg=_OWNER, column="owner_id")
+                policy.Policy.from_column("owner_id", condition_arg=_OWNER)
             ],
         )
         exprs, _ = _resolve(Base)
@@ -266,7 +266,7 @@ class TestStrategy(unittest.TestCase):
     def test_default_names(self) -> None:
         Base = _library([_BOOK_PATH])
         names = [p.name for p in policy.resolved_policies(Base.metadata)["books"]]
-        self.assertTrue(names[0].startswith("permissive_author_owner_owner_id_all_"))
+        self.assertTrue(names[0].startswith("permissive_author_owner_id_owner_id_all_"))
 
     def test_gaia_shape(self) -> None:
         """The provider's patients: one join of the two association tables,
@@ -325,7 +325,7 @@ def _keyed(
         __tablename__ = "account"
         key = sqlalchemy.Column(key_type, primary_key=True)
         __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-            policy.Policy.from_primary_key(key_arg)
+            policy.Policy.from_column("key", condition_arg=key_arg)
         ]
 
     class Note(Base):
@@ -336,7 +336,9 @@ def _keyed(
         )
         account = orm.relationship(Account)
         __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-            policy.Policy.from_path("account", condition_arg=key_arg, strategy=strategy)
+            policy.Policy.from_column(
+                "account", "key", condition_arg=key_arg, strategy=strategy
+            )
         ]
 
     Base.models = (Account, Note)
@@ -423,8 +425,8 @@ class TestPrivilegeChecks(unittest.TestCase):
     def test_inline_checks_nothing(self) -> None:
         Base = _library(
             [
-                policy.Policy.from_path(
-                    "author", "owner", condition_arg=_OWNER, strategy="inline"
+                policy.Policy.from_column(
+                    "author", "owner", "id", condition_arg=_OWNER, strategy="inline"
                 )
             ]
         )
@@ -498,25 +500,80 @@ class TestProof(unittest.TestCase):
         [warning] = [w for w in warned if " of Book " in w]
         self.assertIn(f"'authors' {reason}", warning)
 
+    def _assert_one_step(
+        self, author_policies: list[typing.Any], **kw: typing.Any
+    ) -> None:
+        """authors is not proven, but seeing an author means exactly that the
+        rest of the path holds: the policy reads authors alone."""
+        exprs, warned = _resolve(_library([_BOOK_PATH], author_policies, **kw))
+        self.assertEqual(
+            exprs["books"][0],
+            "(EXISTS (SELECT 1 FROM authors WHERE authors.id = books.author_id))",
+        )
+        self.assertEqual([w for w in warned if " of Book " in w], [])
+
     def test_restrictive_select_policy(self) -> None:
-        self._assert_unproven(
+        self._assert_one_step(
             [
-                policy.Policy.from_path("owner", condition_arg=_OWNER),
+                policy.Policy.from_column("owner", "id", condition_arg=_OWNER),
                 policy.Policy.from_sqla(
                     expr=lambda: sql.true(),
                     condition_args=[],
                     cmd=policy.Command.select,
                     policy_type=policy.PolicyType.restrictive,
                 ),
+            ]
+        )
+
+    def test_restrictive_select_policy_with_another_permissive_policy(
+        self,
+    ) -> None:
+        # Seeing an author no longer means the rest of the path holds.
+        self._assert_unproven(
+            [
+                policy.Policy.from_column("owner", "id", condition_arg=_OWNER),
+                policy.Policy.from_sqla(
+                    expr=lambda: sql.true(),
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                    policy_type=policy.PolicyType.restrictive,
+                ),
+                policy.Policy.from_sqla(
+                    expr=lambda: sql.column("id") == 1,
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                ),
             ],
             "has a restrictive SELECT policy",
         )
 
+    def test_one_step_needs_the_same_bypass_clause(self) -> None:
+        book = policy.Policy.from_column(
+            "author", "owner", "id", condition_arg=_OWNER, allow_bypass_rls=False
+        )
+        exprs, warned = _resolve(
+            _library(
+                [book],
+                [
+                    policy.Policy.from_column("owner", "id", condition_arg=_OWNER),
+                    policy.Policy.from_sqla(
+                        expr=lambda: sql.true(),
+                        condition_args=[],
+                        cmd=policy.Command.select,
+                        policy_type=policy.PolicyType.restrictive,
+                    ),
+                ],
+            )
+        )
+        self.assertIn("authors.owner_id", exprs["books"][0])
+        self.assertTrue([w for w in warned if " of Book " in w])
+
     def test_restrictive_path_policy(self) -> None:
         self._assert_unproven(
             [
-                policy.Policy.from_path(
+                policy.Policy.from_column(
                     "owner",
+                    "id",
                     condition_arg=_OWNER,
                     policy_type=policy.PolicyType.restrictive,
                 )
@@ -528,7 +585,7 @@ class TestProof(unittest.TestCase):
         Base = _library(
             [_BOOK_PATH],
             [
-                policy.Policy.from_path("owner", condition_arg=_OWNER),
+                policy.Policy.from_column("owner", "id", condition_arg=_OWNER),
                 policy.Policy.from_sqla(
                     expr=lambda: sql.false(),
                     condition_args=[],
@@ -544,7 +601,7 @@ class TestProof(unittest.TestCase):
     def test_external_policy(self) -> None:
         self._assert_unproven(
             [
-                policy.Policy.from_path("owner", condition_arg=_OWNER),
+                policy.Policy.from_column("owner", "id", condition_arg=_OWNER),
                 policy.ExternalPolicy(name="legacy"),
             ],
             "has an ExternalPolicy",
@@ -554,7 +611,7 @@ class TestProof(unittest.TestCase):
         Base = _library(
             [_BOOK_PATH],
             [
-                policy.Policy.from_path("owner", condition_arg=_OWNER),
+                policy.Policy.from_column("owner", "id", condition_arg=_OWNER),
                 policy.Policy.from_sqla(
                     expr=lambda: sql.true(),
                     condition_args=[],
@@ -574,19 +631,28 @@ class TestProof(unittest.TestCase):
                     cmd=policy.Command.all,
                 )
             ],
-            "has no permissive from_path",
+            "has no permissive from_column or delegated_access",
         )
 
     def test_role_scoped_path_policy(self) -> None:
-        self._assert_unproven(
-            [policy.Policy.from_path("owner", condition_arg=_OWNER, roles=["app"])],
-            "has no permissive from_path",
+        # Not proven, since other roles see no author; but those roles see
+        # no author through the inline subquery either.
+        self._assert_one_step(
+            [
+                policy.Policy.from_column(
+                    "owner", "id", condition_arg=_OWNER, roles=["app"]
+                )
+            ]
         )
 
     def test_public_role_path_policy(self) -> None:
         Base = _library(
             [_BOOK_PATH],
-            [policy.Policy.from_path("owner", condition_arg=_OWNER, roles=["public"])],
+            [
+                policy.Policy.from_column(
+                    "owner", "id", condition_arg=_OWNER, roles=["public"]
+                )
+            ],
         )
         _, warned = _resolve(Base)
         self.assertEqual(warned, [])
@@ -594,37 +660,38 @@ class TestProof(unittest.TestCase):
     def test_write_only_path_policy(self) -> None:
         self._assert_unproven(
             [
-                policy.Policy.from_path(
-                    "owner", condition_arg=_OWNER, cmd=policy.Command.update
+                policy.Policy.from_column(
+                    "owner", "id", condition_arg=_OWNER, cmd=policy.Command.update
                 )
             ],
-            "has no permissive from_path",
+            "has no permissive from_column or delegated_access",
         )
 
     def test_other_context_value(self) -> None:
         other = policy.ConditionArg(comparator_name="other_id", type=sqlalchemy.Integer)
         self._assert_unproven(
-            [policy.Policy.from_path("owner", condition_arg=other)],
-            "has no permissive from_path",
+            [policy.Policy.from_column("owner", "id", condition_arg=other)],
+            "has no permissive from_column or delegated_access",
         )
 
     def test_other_cast(self) -> None:
         text = policy.ConditionArg(comparator_name="owner_id", type=sqlalchemy.String)
         self._assert_unproven(
-            [policy.Policy.from_path("owner", condition_arg=text)],
-            "has no permissive from_path",
+            [policy.Policy.from_column("owner", "id", condition_arg=text)],
+            "has no permissive from_column or delegated_access",
         )
 
     def test_other_rest_of_the_path(self) -> None:
         self._assert_unproven(
-            [policy.Policy.from_primary_key(_OWNER)], "has no permissive from_path"
+            [policy.Policy.from_column("id", condition_arg=_OWNER)],
+            "has no permissive from_column or delegated_access",
         )
 
     def test_role_scoped_policies_may_rely_on_proofs(self) -> None:
         Base = _library(
             [
-                policy.Policy.from_path(
-                    "author", "owner", condition_arg=_OWNER, roles=["app"]
+                policy.Policy.from_column(
+                    "author", "owner", "id", condition_arg=_OWNER, roles=["app"]
                 )
             ]
         )
@@ -662,7 +729,7 @@ class TestProof(unittest.TestCase):
             __tablename__ = "users"
             id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
             __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-                policy.Policy.from_primary_key(_OWNER)
+                policy.Policy.from_column("id", condition_arg=_OWNER)
             ]
 
         class Doc(Base):
@@ -670,7 +737,7 @@ class TestProof(unittest.TestCase):
             id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
             users = orm.relationship(User, secondary=links)
             __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-                policy.Policy.from_path("users", condition_arg=_OWNER)
+                policy.Policy.from_column("users", "id", condition_arg=_OWNER)
             ]
 
         Base.models = (User, Doc)
@@ -685,7 +752,9 @@ class TestProof(unittest.TestCase):
                 )
             ],
         )
-        self.assertIn("'links' has no permissive from_path", warned[0])
+        self.assertIn(
+            "'links' has no permissive from_column or delegated_access", warned[0]
+        )
 
 
 class TestForeignKeys(unittest.TestCase):
@@ -722,7 +791,7 @@ class TestForeignKeys(unittest.TestCase):
             __tablename__ = "users"
             id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
             __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-                policy.Policy.from_primary_key(_OWNER)
+                policy.Policy.from_column("id", condition_arg=_OWNER)
             ]
 
         class Author(Base):
@@ -733,7 +802,7 @@ class TestForeignKeys(unittest.TestCase):
                 User, primaryjoin=owner_id == User.id, foreign_keys=[owner_id]
             )
             __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-                policy.Policy.from_path("owner", condition_arg=_OWNER)
+                policy.Policy.from_column("owner", "id", condition_arg=_OWNER)
             ]
 
         Base.models = (User, Author)
@@ -743,17 +812,17 @@ class TestForeignKeys(unittest.TestCase):
 
 class TestErrors(unittest.TestCase):
     def _assert_raises(self, regex: str, *path: str, **kw: typing.Any) -> None:
-        Base = _library([policy.Policy.from_path(*path, condition_arg=_OWNER, **kw)])
+        Base = _library([policy.Policy.from_column(*path, condition_arg=_OWNER, **kw)])
         with self.assertRaisesRegex(ValueError, regex):
             policy.resolved_policies(Base.metadata)
 
     def test_unknown_relationship(self) -> None:
         self._assert_raises(
-            "Author has no relationship 'publisher'", "author", "publisher"
+            "Author has no relationship 'publisher'", "author", "publisher", "id"
         )
 
     def test_unknown_column(self) -> None:
-        self._assert_raises("has no column 'name'", "author", column="name")
+        self._assert_raises("has no column 'name'", "author", "name")
 
     def test_own_table(self) -> None:
         class Base(orm.DeclarativeBase):
@@ -769,31 +838,11 @@ class TestErrors(unittest.TestCase):
             )
             parent = orm.relationship("Person", remote_side=[id])
             __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-                policy.Policy.from_path("parent", condition_arg=_OWNER)
+                policy.Policy.from_column("parent", "id", condition_arg=_OWNER)
             ]
 
         Base.models = (Person,)  # type: ignore[attr-defined]
         with self.assertRaisesRegex(ValueError, "own table"):
-            policy.resolved_policies(Base.metadata)
-
-    def test_composite_primary_key(self) -> None:
-        class Base(orm.DeclarativeBase):
-            pass
-
-        register.base_wrapper(Base)
-
-        class Pair(Base):
-            __tablename__ = "pairs"
-            a = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
-            b = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
-            __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-                policy.Policy.from_primary_key(_OWNER)
-            ]
-
-        Base.models = (Pair,)  # type: ignore[attr-defined]
-        with self.assertRaisesRegex(
-            ValueError, "single-column primary key; pass column="
-        ):
             policy.resolved_policies(Base.metadata)
 
     def test_unprotected_association_table(self) -> None:
@@ -812,7 +861,7 @@ class TestErrors(unittest.TestCase):
             __tablename__ = "users"
             id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
             __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-                policy.Policy.from_primary_key(_OWNER)
+                policy.Policy.from_column("id", condition_arg=_OWNER)
             ]
 
         class Doc(Base):
@@ -820,7 +869,7 @@ class TestErrors(unittest.TestCase):
             id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
             users = orm.relationship(User, secondary=links)
             __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-                policy.Policy.from_path("users", condition_arg=_OWNER)
+                policy.Policy.from_column("users", "id", condition_arg=_OWNER)
             ]
 
         Base.models = (User, Doc)
@@ -855,7 +904,7 @@ class TestErrors(unittest.TestCase):
             )
             admin = orm.relationship(Admin)
             __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-                policy.Policy.from_path("admin", condition_arg=_OWNER)
+                policy.Policy.from_column("admin", "id", condition_arg=_OWNER)
             ]
 
         Base.models = (User, Admin, Doc)
@@ -864,11 +913,13 @@ class TestErrors(unittest.TestCase):
 
     def test_roles_must_not_be_a_string(self) -> None:
         with self.assertRaises(TypeError):
-            policy.Policy.from_path("author", condition_arg=_OWNER, roles="app")  # type: ignore[arg-type]
+            policy.Policy.from_column("author", "id", condition_arg=_OWNER, roles="app")  # type: ignore[arg-type]
 
     def test_unknown_strategy(self) -> None:
         with self.assertRaises(ValueError):
-            policy.Policy.from_path("author", condition_arg=_OWNER, strategy="view")
+            policy.Policy.from_column(
+                "author", "id", condition_arg=_OWNER, strategy="view"
+            )
 
 
 class _Context(pydantic.BaseModel):
@@ -882,13 +933,13 @@ class TestContextValidation(unittest.TestCase):
 
         register.base_wrapper(Base, context_model=_Context)
         typo = policy.ConditionArg(comparator_name="ownr_id", type=sqlalchemy.Integer)
-        with self.assertRaisesRegex(ValueError, "for path \\[\\] .*'ownr_id'"):
+        with self.assertRaisesRegex(ValueError, "for column \\['id'\\] .*'ownr_id'"):
 
             class User(Base):
                 __tablename__ = "users"
                 id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
                 __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-                    policy.Policy.from_primary_key(typo)
+                    policy.Policy.from_column("id", condition_arg=typo)
                 ]
 
     def test_path_policies_on_unmapped_tables_raise(self) -> None:
@@ -904,9 +955,177 @@ class TestContextValidation(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "need a mapped class"):
             register.table_policies(
                 table,
-                [policy.Policy.from_primary_key(_OWNER)],  # type: ignore[list-item]
+                [policy.Policy.from_column("id", condition_arg=_OWNER)],  # type: ignore[list-item]
             )
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+_AUTHOR_OWNER = policy.Policy.from_column("owner", "id", condition_arg=_OWNER)
+_ANY_AUTHOR = policy.Policy.from_sqla(
+    expr=lambda: sql.true(), condition_args=[], cmd=policy.Command.select, name="any"
+)
+_ONE_EXISTS = "(EXISTS (SELECT 1 FROM authors WHERE authors.id = books.author_id))"
+
+
+class TestDelegation(unittest.TestCase):
+    def _book(self, book_policy: typing.Any, author_policies: list[typing.Any]) -> str:
+        exprs, warned = _resolve(_library([book_policy], author_policies))
+        self.assertEqual([w for w in warned if " of Book " in w], [])
+        return exprs["books"][0]
+
+    def test_paths_of_the_related_table_are_expanded(self) -> None:
+        """Every permissive policy of authors is a path: the delegation is
+        written as that path followed from books, through the view."""
+        delegated = self._book(
+            policy.Policy.delegated_access("author"), [_AUTHOR_OWNER]
+        )
+        self.assertEqual(delegated, self._book(_BOOK_PATH, [_AUTHOR_OWNER]))
+        self.assertIn("rls_path_authors_", delegated)
+
+    def test_another_permissive_policy_is_one_exists(self) -> None:
+        self.assertEqual(
+            self._book(
+                policy.Policy.delegated_access("author"), [_AUTHOR_OWNER, _ANY_AUTHOR]
+            ),
+            _ONE_EXISTS,
+        )
+
+    def test_bypass_clause_of_the_related_table_is_kept(self) -> None:
+        exprs, _ = _resolve(
+            _library(
+                [policy.Policy.delegated_access("author", allow_bypass_rls=False)],
+                [_AUTHOR_OWNER],
+            )
+        )
+        self.assertEqual(exprs["books"], [_ONE_EXISTS.removeprefix("(")[:-1]])
+
+    def test_inline_is_one_exists(self) -> None:
+        self.assertEqual(
+            self._book(
+                policy.Policy.delegated_access("author", strategy="inline"),
+                [_AUTHOR_OWNER],
+            ),
+            _ONE_EXISTS,
+        )
+
+    def test_via_follows_one_policy(self) -> None:
+        """Through the owner policy only: the path the policy would spell
+        out, even though authors has another permissive policy."""
+        self.assertEqual(
+            self._book(
+                policy.Policy.delegated_access("author", via=_AUTHOR_OWNER),
+                [_AUTHOR_OWNER, _ANY_AUTHOR],
+            ),
+            self._book(_BOOK_PATH, [_AUTHOR_OWNER, _ANY_AUTHOR]),
+        )
+
+    def test_via_of_a_delegation(self) -> None:
+        """Chapters reach the owner through the book's delegation to its
+        author, which joins the paths."""
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class User(Base):
+            __tablename__ = "users"
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                policy.Policy.from_column("id", condition_arg=_OWNER)
+            ]
+
+        class Book(Base):
+            __tablename__ = "books"
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            owner_id = sqlalchemy.Column(
+                sqlalchemy.Integer, sqlalchemy.ForeignKey("users.id")
+            )
+            owner = orm.relationship(User)
+            by_owner = policy.Policy.delegated_access("owner")
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                by_owner,
+                _ANY_AUTHOR,
+            ]
+
+        class Chapter(Base):
+            __tablename__ = "chapters"
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            book_id = sqlalchemy.Column(
+                sqlalchemy.Integer, sqlalchemy.ForeignKey("books.id")
+            )
+            book = orm.relationship(Book)
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                policy.Policy.delegated_access("book", via=Book.by_owner)
+            ]
+
+        Base.models = (User, Book, Chapter)  # type: ignore[attr-defined]
+        exprs, warned = _resolve(Base)
+        self.assertEqual(warned, [])
+        self.assertEqual(exprs["books"][0], f"books.owner_id = {_SETTING}")
+        self.assertIn("rls_path_books_", exprs["chapters"][0])
+
+    def _assert_via_raises(
+        self,
+        regex: str,
+        via: typing.Any,
+        author_policies: list[typing.Any],
+        **kw: typing.Any,
+    ) -> None:
+        Base = _library(
+            [policy.Policy.delegated_access("author", via=via, **kw)], author_policies
+        )
+        with self.assertRaisesRegex(ValueError, regex):
+            policy.resolved_policies(Base.metadata)
+
+    def test_via_must_be_declared_on_the_related_model(self) -> None:
+        other = policy.Policy.from_column("owner", "id", condition_arg=_OWNER)
+        self._assert_via_raises(
+            "via= must be one of the policies declared on Author",
+            other,
+            [_AUTHOR_OWNER],
+        )
+
+    def test_via_must_be_permissive_select(self) -> None:
+        for kw in (
+            {"policy_type": policy.PolicyType.restrictive},
+            {"cmd": policy.Command.update},
+        ):
+            with self.subTest(**kw):
+                via = policy.Policy.from_column(
+                    "owner", "id", condition_arg=_OWNER, **kw
+                )
+                self._assert_via_raises("permissive SELECT or ALL", via, [via])
+
+    def test_via_must_apply_to_the_policy_roles(self) -> None:
+        via = policy.Policy.from_column(
+            "owner", "id", condition_arg=_OWNER, roles=["app"]
+        )
+        self._assert_via_raises("fewer roles", via, [via])
+        Base = _library(
+            [policy.Policy.delegated_access("author", via=via, roles=["app"])], [via]
+        )
+        policy.resolved_policies(Base.metadata)
+
+    def test_declaration_errors(self) -> None:
+        with self.assertRaisesRegex(TypeError, "at least the name of a column"):
+            policy.Policy.from_column(condition_arg=_OWNER)
+        with self.assertRaisesRegex(TypeError, "at least one relationship"):
+            policy.Policy.delegated_access()
+        with self.assertRaisesRegex(TypeError, "via must be a policy declared"):
+            policy.Policy.delegated_access("author", via=_ANY_AUTHOR)  # type: ignore[arg-type]
+        with self.assertRaisesRegex(ValueError, "link_policies cannot be combined"):
+            policy.Policy.delegated_access(
+                "author", via=_AUTHOR_OWNER, link_policies=True
+            )
+
+    def test_comparator_names_of_via(self) -> None:
+        delegated = policy.Policy.delegated_access("author", via=_AUTHOR_OWNER)
+        self.assertEqual(delegated.comparator_names, ("owner_id",))
+        Base = _library([delegated], [_AUTHOR_OWNER])
+        [resolved] = policy.resolved_policies(Base.metadata)["books"]
+        assert isinstance(resolved, policy.Policy)
+        self.assertEqual(resolved.comparator_names, ("owner_id",))

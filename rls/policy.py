@@ -12,7 +12,6 @@ import sqlalchemy
 from sqlalchemy import orm
 from sqlalchemy import sql
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.orm import interfaces as orm_interfaces
 from sqlalchemy.sql import elements
 from sqlalchemy.sql import operators
 from sqlalchemy.sql import util as sql_util
@@ -49,6 +48,9 @@ _ROLE_KEYWORDS = frozenset({"PUBLIC", "CURRENT_ROLE", "CURRENT_USER", "SESSION_U
 _POLICIES_KEY = "rls_policies"
 RELATIONSHIP_MAPPERS_KEY = "rls_relationship_mappers"
 DECLARATIONS_KEY = "rls_declarations"
+# Memoizes the terms of path policies while ``resolved_policies`` resolves
+# them (see ``rls.paths``).
+TERMS_CACHE_KEY = "rls_path_terms"
 
 
 class Command(str, enum.Enum):
@@ -101,7 +103,7 @@ _ROW_VISIBLE_FUNCTION_PREFIX = "rls_visible_"
 @dataclasses.dataclass(frozen=True)
 class RowVisibleFunction:
     """A helper function used by the policies generated for association
-    tables (``Policy.from_relationship(..., link_policies=True)``): whether
+    tables (``Policy.delegated_access(..., link_policies=True)``): whether
     the session can see the row of ``table_name`` whose ``column_name``
     equals the argument.
 
@@ -483,73 +485,10 @@ class Policy(pydantic.BaseModel):
         )
 
     @classmethod
-    def from_relationship(
+    def from_column(
         cls,
-        relationship: str,
-        cmd: Command = Command.all,
-        condition_arg: ConditionArg | None = None,
-        name: str | None = None,
-        allow_bypass_rls: bool = True,
-        policy_type: PolicyType = PolicyType.permissive,
-        roles: abc.Sequence[str] | None = None,
-        link_policies: bool = False,
-    ) -> RelationshipPolicy:
-        """Declare a policy derived from one of the model's relationships.
-
-        ``relationship`` is the name of a ``sqlalchemy.orm.relationship``
-        attribute of the model the policy is declared on.
-
-        Without ``condition_arg``, a row is accessible when it is related to
-        at least one row the session can see: the policy checks that a
-        related row ``EXISTS``, and Postgres applies the related table's own
-        ``SELECT`` policies to that check.  A ``Book`` with an ``author``
-        relationship is then accessible exactly when its ``Author`` is.
-
-        With ``condition_arg``, a row is accessible when it is related to the
-        row whose primary key is that context value.  For a many-to-one
-        relationship this is a plain comparison of the foreign key column
-        (``author_id = <context value>``); for a many-to-many relationship it
-        looks the value up in the association table.
-
-        Only a many-to-one relationship is stored on the row itself.  For
-        the others, a new row has no links yet, so it never passes the
-        policy's ``INSERT`` check: such rows can only be inserted with
-        ``bypass_rls()``, or by sessions allowed by another ``INSERT``
-        policy on the table.
-
-        The links of a many-to-many relationship decide who can access a
-        row, so its association table must have policies of its own: pass
-        ``link_policies=True`` to generate them, or declare them with
-        ``rls.register.table_policies``.  The generated policies let a
-        session see a link when it can see the related row, and create,
-        change or delete a link when it can see both rows it connects.  They
-        follow the relationship's ``allow_bypass_rls`` and ``roles``.
-
-        The expression is built from the relationship's join condition once
-        the mappers are configured, so the returned ``RelationshipPolicy`` is
-        only usable inside ``__rls_policies__``.  The remaining arguments
-        behave as in ``from_sqla``; ``name`` defaults to
-        ``<policy_type>_<relationship>_<comparator name>_<cmd>``.
-        """
-        if isinstance(roles, str):
-            raise TypeError("roles must be a sequence of role names, not a string")
-        return RelationshipPolicy(
-            relationship=relationship,
-            cmd=cmd,
-            condition_arg=condition_arg,
-            base_name=name,
-            allow_bypass_rls=allow_bypass_rls,
-            policy_type=policy_type,
-            roles=tuple(roles) if roles is not None else None,
-            link_policies=link_policies,
-        )
-
-    @classmethod
-    def from_path(
-        cls,
-        *path: str,
+        *path_to_column: str,
         condition_arg: ConditionArg,
-        column: str | None = None,
         cmd: Command = Command.all,
         name: str | None = None,
         allow_bypass_rls: bool = True,
@@ -557,36 +496,36 @@ class Policy(pydantic.BaseModel):
         roles: abc.Sequence[str] | None = None,
         strategy: str = "auto",
     ) -> DeferredPolicy:
-        """Declare a policy that follows a path of relationships to the row
-        identified by a context value.
+        """Declare a policy that grants a row when a path of relationships
+        leads from it to a row whose column equals a context value.
 
-        ``path`` names relationships, starting from the model the policy is
-        declared on, each one of the model the previous one leads to.  A row
-        is accessible when the path leads from it to a row of the last model
-        whose primary key (or ``column``) equals the ``condition_arg``
-        context value, reading every table on the way under its own
-        policies, as the ``EXISTS`` subquery you would write by hand does.
-        Without a path, the policy compares the model's own primary key (or
-        ``column``) with the context value.
+        ``path_to_column`` names relationships, starting from the model the
+        policy is declared on, each one of the model the previous one leads
+        to, and ends with the name of a column of the last model:
+        ``from_column("patient", "practice", "providers", "id",
+        condition_arg=provider_id)``.  With only a column, the policy
+        compares a column of the row itself: ``from_column("id",
+        condition_arg=account_id)``.
 
-        With the default ``strategy="auto"``, the library leaves out tables
-        whose policies provably show the session every row on the way, and
-        reads the remaining tables through a view when their policies are
-        provably redundant too, under the assumptions in the README.
-        ``strategy="inline"`` always writes the plain subquery.  See
-        ``rls.paths``.
+        It grants what the ``EXISTS`` subquery you would write by hand
+        grants, reading every table on the way under its own policies.
+        With the default ``strategy="auto"``, the library writes the
+        cheapest equivalent it can prove from the declarations; see
+        ``rls.paths``.  ``strategy="inline"`` always writes the subquery.
 
         The remaining arguments behave as in ``from_sqla``; ``name``
-        defaults to ``<policy_type>_<path>_<comparator name>_<cmd>``.
+        defaults to ``<policy_type>_<path>_<column>_<comparator name>_<cmd>``.
         """
         from rls import paths
 
+        if not path_to_column:
+            raise TypeError("from_column needs at least the name of a column")
         if isinstance(roles, str):
             raise TypeError("roles must be a sequence of role names, not a string")
-        return paths.PathPolicy(
-            path=tuple(path),
+        return paths.ColumnPolicy(
+            path=tuple(path_to_column[:-1]),
+            column=path_to_column[-1],
             condition_arg=condition_arg,
-            column=column,
             cmd=cmd,
             base_name=name,
             allow_bypass_rls=allow_bypass_rls,
@@ -596,28 +535,70 @@ class Policy(pydantic.BaseModel):
         )
 
     @classmethod
-    def from_primary_key(
+    def delegated_access(
         cls,
-        condition_arg: ConditionArg,
+        *path_to_table: str,
+        via: DeferredPolicy | None = None,
         cmd: Command = Command.all,
         name: str | None = None,
         allow_bypass_rls: bool = True,
         policy_type: PolicyType = PolicyType.permissive,
         roles: abc.Sequence[str] | None = None,
+        link_policies: bool = False,
+        strategy: str = "auto",
     ) -> DeferredPolicy:
-        """Declare a policy that grants the row whose primary key equals the
-        ``condition_arg`` context value: ``Policy.from_path`` with no path.
+        """Declare a policy that grants a row when a path of relationships
+        leads from it to a row the session can see.
 
-        Declaring it this way, rather than with ``from_sqla``, lets the path
-        policies of other tables rely on it (see ``Policy.from_path``).
+        ``path_to_table`` names relationships, as in ``from_column``.
+        Without ``via``, a row is accessible when it is related to a row
+        that any of the related model's ``SELECT`` policies grants.
+
+        ``via`` delegates through one policy of the related model only:
+        pass the object returned by ``from_column`` or ``delegated_access``
+        that the related model lists in its ``__rls_policies__``.  The row is
+        then accessible when the related row is visible and that policy's
+        path, followed from it, holds: the two paths are joined into one.
+        It must be a permissive ``SELECT`` or ``ALL`` policy, and apply to
+        at least the roles this one applies to.
+
+        A new row of a many-to-many or one-to-many relationship has no links
+        yet, so it never passes the policy's ``INSERT`` check: such rows can
+        only be inserted with ``bypass_rls()``, or by sessions allowed by
+        another ``INSERT`` policy on the table.  The links of a many-to-many
+        relationship decide who can access a row, so its association table
+        must have policies of its own: for a single many-to-many
+        relationship, pass ``link_policies=True`` to generate them (a link
+        is visible when its related row is, and can be written when both
+        rows it connects are), or declare them with
+        ``rls.register.table_policies``.
+
+        The remaining arguments behave as in ``from_column``; ``name``
+        defaults to ``<policy_type>_<path>_<cmd>``.
         """
-        return cls.from_path(
-            condition_arg=condition_arg,
+        from rls import paths
+
+        if not path_to_table:
+            raise TypeError("delegated_access needs at least one relationship")
+        if isinstance(roles, str):
+            raise TypeError("roles must be a sequence of role names, not a string")
+        if via is not None and not isinstance(via, paths._PathPolicy):
+            raise TypeError(
+                "via must be a policy declared with Policy.from_column or "
+                "Policy.delegated_access"
+            )
+        if via is not None and link_policies:
+            raise ValueError("link_policies cannot be combined with via")
+        return paths.DelegatedPolicy(
+            path=tuple(path_to_table),
+            via=via,
             cmd=cmd,
-            name=name,
+            base_name=name,
             allow_bypass_rls=allow_bypass_rls,
             policy_type=policy_type,
-            roles=roles,
+            roles=tuple(roles) if roles is not None else None,
+            link_policies=link_policies,
+            strategy=paths.Strategy(strategy),
         )
 
     def render_policy(
@@ -744,8 +725,8 @@ class DeferredPolicy(pydantic.BaseModel):
     """A policy declaration that depends on the model's relationships, which
     are only known once SQLAlchemy has configured the mappers.  It is turned
     into a ``Policy`` by ``resolve`` (done for you by alembic autogenerate
-    and ``create_policies_no_commit``).  See ``Policy.from_relationship``
-    and ``Policy.from_path``.
+    and ``create_policies_no_commit``).  See ``Policy.from_column`` and
+    ``Policy.delegated_access``.
     """
 
     model_config = pydantic.ConfigDict(frozen=True, arbitrary_types_allowed=True)
@@ -792,11 +773,13 @@ class DeferredPolicy(pydantic.BaseModel):
         raise NotImplementedError
 
 
-class RelationshipPolicy(DeferredPolicy):
-    """A policy derived from a relationship, see ``Policy.from_relationship``."""
+class _RelationshipClause(DeferredPolicy):
+    """The ``EXISTS`` over the table one relationship leads to, joined on
+    the relationship's own join condition, which ``Policy.delegated_access``
+    writes for a single relationship it cannot expand, and the generated
+    policies of its association table (``link_policies=True``)."""
 
     relationship: str
-    link_policies: bool = False
 
     @property
     def label(self) -> str:
@@ -811,8 +794,7 @@ class RelationshipPolicy(DeferredPolicy):
     def _clause(
         self, mapper: orm.Mapper
     ) -> tuple[typing.Callable[..., elements.ColumnElement], frozenset[sql.FromClause]]:
-        """Return the policy expression (a function of the context value, if
-        ``condition_arg`` is set) and the tables its subquery reads."""
+        """Return the policy expression and the tables its subquery reads."""
         prop = mapper.attrs.get(self.relationship)
         if not isinstance(prop, orm.RelationshipProperty):
             raise self._error(
@@ -879,116 +861,21 @@ class RelationshipPolicy(DeferredPolicy):
                     "recursion. Use Policy.from_sqla instead.",
                 )
 
-        if self.condition_arg is None:
-            # Accessible when a related row is visible to the session.
-            from_: sql.FromClause = prop.target
-            tables = set(target_tables)
-            if secondary is not None:
-                from_ = secondary.join(prop.target, prop.secondaryjoin)
-                tables.add(secondary)
-            check_not_self_referential(tables)
-            return (lambda: exists(from_, primaryjoin)), frozenset(tables)
+        # Accessible when a related row is visible to the session.
+        from_: sql.FromClause = prop.target
+        tables = set(target_tables)
+        if secondary is not None:
+            from_ = secondary.join(prop.target, prop.secondaryjoin)
+            tables.add(secondary)
+        check_not_self_referential(tables)
+        return (lambda: exists(from_, primaryjoin)), frozenset(tables)
 
-        # Accessible when related to the row whose primary key is the
-        # context value.
-        if target_mapper.inherits is not None:
-            # The comparison only reads the foreign key, so it would not
-            # check that the related row is of the subclass, i.e. that it
-            # has a row in the subclass's table.
-            raise self._error(
-                mapper,
-                f"condition_arg is compared with the related row's primary "
-                f"key, but {target_mapper.class_.__name__} inherits from "
-                f"{target_mapper.inherits.class_.__name__}, and the "
-                "comparison cannot check that the related row is a "
-                f"{target_mapper.class_.__name__}. Omit condition_arg or use "
-                "Policy.from_sqla instead.",
-            )
-        primary_key = prop.mapper.primary_key
-        if len(primary_key) != 1:
-            raise self._error(
-                mapper,
-                "condition_arg is compared with the related row's primary "
-                f"key, but {prop.mapper.class_.__name__} has a composite "
-                "primary key. Use Policy.from_sqla instead.",
-            )
-        key_error = self._error(
-            mapper,
-            "condition_arg is compared with the related row's primary key, "
-            "but the relationship does not join on the primary key of "
-            f"{prop.mapper.class_.__name__} alone. Use Policy.from_sqla "
-            "instead.",
-        )
-        # The context value replaces the related row, so the join condition
-        # must be the key equality alone: any other criteria in it would be
-        # dropped, making the policy broader than the relationship.
-        not_simple_error = self._error(
-            mapper,
-            "condition_arg replaces the relationship's join condition with "
-            "a comparison of its key column, but the join condition has "
-            "other criteria that the policy would drop. Use Policy.from_sqla "
-            "instead.",
-        )
-        if prop.direction is orm_interfaces.MANYTOONE:
-            pairs = prop.local_remote_pairs
-            if (
-                len(pairs) != 1
-                or pairs[0][1] is not primary_key[0]
-                or pairs[0][0].table is not local_table
-            ):
-                raise key_error
-            if not _is_column_equality(prop.primaryjoin, pairs[0][0], primary_key[0]):
-                raise not_simple_error
-            foreign_key = _policy_table_column(
-                typing.cast(sqlalchemy.Column, pairs[0][0])
-            )
-            return (lambda value: foreign_key == value), frozenset()
-        if prop.direction is orm_interfaces.MANYTOMANY and secondary is not None:
-            secondary_pairs = prop.secondary_synchronize_pairs or ()
-            if len(secondary_pairs) != 1 or secondary_pairs[0][0] is not primary_key[0]:
-                raise key_error
-            association_key = secondary_pairs[0][1]
-            if prop.secondaryjoin is None or not _is_column_equality(
-                prop.secondaryjoin, primary_key[0], association_key
-            ):
-                raise not_simple_error
-            # Without the secondary join, columns of the related table in
-            # the primary join would not be correlated with the linked row.
-            for element in visitors.iterate(prop.primaryjoin):
-                if (
-                    isinstance(element, sqlalchemy.Column)
-                    and element.table is not local_table
-                    and element.table is not secondary
-                ):
-                    raise self._error(
-                        mapper,
-                        "condition_arg replaces the related row with a "
-                        "comparison of the association table's key column, "
-                        f"but the join condition uses column {element} of "
-                        "the related table. Use Policy.from_sqla instead.",
-                    )
-            check_not_self_referential({secondary})
-            return (
-                lambda value: exists(secondary, primaryjoin, association_key == value)
-            ), frozenset({secondary})
-        raise self._error(
-            mapper,
-            "condition_arg is only supported for many-to-one and many-to-many "
-            f"relationships, not {prop.direction.name}. Omit condition_arg "
-            "to make rows accessible when a related row is, or use "
-            "Policy.from_sqla.",
-        )
-
-    def resolve(self, mapper: orm.Mapper) -> Policy:
-        """Build the ``Policy`` for the model mapped by ``mapper``.
-
-        The mappers must be configured (``sqlalchemy.orm.configure_mappers``).
-        Raises ``ValueError`` if the relationship cannot be turned into a
+    def check(self, mapper: orm.Mapper) -> None:
+        """Raise ``ValueError`` if the relationship cannot be turned into a
         policy, or if the table that decides access (the association table
         of a many-to-many relationship, otherwise the related table) has no
-        RLS policies of its own.
-        """
-        expr, tables = self._clause(mapper)
+        RLS policies of its own."""
+        _, tables = self._clause(mapper)
         prop = mapper.relationships[self.relationship]
         metadata = typing.cast(sqlalchemy.Table, mapper.local_table).metadata
         declared = metadata.info.get(_POLICIES_KEY, {})
@@ -1002,36 +889,14 @@ class RelationshipPolicy(DeferredPolicy):
                     "to generate them, or declare them with "
                     "rls.register.table_policies.",
                 )
-        elif self.condition_arg is None and not any(
-            declared.get(_table_label(table)) for table in tables
-        ):
+        elif not any(declared.get(_table_label(table)) for table in tables):
             raise self._error(
                 mapper,
                 f"{sorted(_table_label(table) for table in tables)} "
                 "have no RLS policies, so every row with a related row "
                 "would be accessible. Declare __rls_policies__ on the "
-                "related model, or pass condition_arg to compare the "
-                "related row's primary key with a context value.",
+                "related model.",
             )
-        name = self.base_name
-        if name is None:
-            name = "_".join(
-                [
-                    self.policy_type.value,
-                    self.relationship,
-                    *self.comparator_names,
-                    self.cmd.value,
-                ]
-            )
-        return Policy.from_sqla(
-            expr=expr,
-            condition_args=[self.condition_arg] if self.condition_arg else [],
-            cmd=self.cmd,
-            name=name,
-            allow_bypass_rls=self.allow_bypass_rls,
-            policy_type=self.policy_type,
-            roles=self.roles,
-        )
 
     def link_table_policies(
         self, mapper: orm.Mapper
@@ -1052,13 +917,6 @@ class RelationshipPolicy(DeferredPolicy):
                 mapper,
                 "link_policies is only supported for many-to-many "
                 "relationships, which have an association (secondary) table.",
-            )
-        if self.condition_arg is not None:
-            raise self._error(
-                mapper,
-                "link_policies cannot be combined with condition_arg. "
-                "Declare the association table's policies with "
-                "rls.register.table_policies instead.",
             )
         pairs = prop.synchronize_pairs
         secondary_pairs = prop.secondary_synchronize_pairs or []
@@ -1209,125 +1067,135 @@ def resolved_policies(
 ) -> dict[str, list[Policy | ExternalPolicy]]:
     """Return the policies registered on ``metadata``, keyed by table name.
 
-    Policies declared with ``Policy.from_relationship`` or
-    ``Policy.from_path`` are resolved first,
-    which configures the mappers of their registry.  The result is stored, so they are only
+    Policies declared with ``Policy.from_column`` or
+    ``Policy.delegated_access`` are resolved first, which configures the
+    mappers of their registry.  The result is stored, so they are only
     resolved once.
     """
     policies = metadata.info[_POLICIES_KEY]
     pending: dict[str, orm.Mapper] = metadata.info.get(RELATIONSHIP_MAPPERS_KEY, {})
     if pending:
-        # Only configure the registries involved, so that unrelated models
-        # elsewhere in the process cannot make this fail.
-        for registry in {mapper.registry for mapper in pending.values()}:
-            registry.configure(cascade=True)
-        # Generate the policies of association tables first, so that the
-        # relationship policies find them.  They are kept apart from the
-        # declared policies, so that resolving again (e.g. after the base is
-        # registered again) replaces them instead of adding them twice.
-        generated_by: dict[str, dict[str, list[Policy]]] = metadata.info.setdefault(
-            _GENERATED_LINK_POLICIES_KEY, {}
-        )
-        new_generated: dict[str, dict[str, list[Policy]]] = {}
-        link_reads: dict[str, set[str]] = {}
-        new_functions: dict[str, dict[str, RowVisibleFunction]] = {}
-        for table_name, mapper in pending.items():
-            for p in policies[table_name]:
-                if isinstance(p, RelationshipPolicy) and p.link_policies:
-                    link_table, generated, reads, function = p.link_table_policies(
-                        mapper
-                    )
-                    new_generated.setdefault(table_name, {}).setdefault(
-                        link_table, []
-                    ).extend(generated)
-                    link_reads.setdefault(link_table, set()).update(reads)
-                    new_functions.setdefault(table_name, {})[
-                        function.qualified_name
-                    ] = function
-        # The association tables' policies without the ones previously
-        # generated for the tables being resolved, plus the new ones.
-        link_tables = {
-            link_table
-            for table_name in pending
-            for by_table in (
-                generated_by.get(table_name, {}),
-                new_generated.get(table_name, {}),
-            )
-            for link_table in by_table
-        }
-        link_table_policies: dict[str, list[Policy | ExternalPolicy]] = {}
-        for link_table in link_tables:
-            stale = {
-                id(p)
-                for table_name in pending
-                for p in generated_by.get(table_name, {}).get(link_table, [])
-            }
-            combined = [p for p in policies.get(link_table, []) if id(p) not in stale]
-            for by_table in new_generated.values():
-                combined.extend(by_table.get(link_table, []))
-            check_unique_policy_names(link_table, combined)
-            link_table_policies[link_table] = combined
-        # The relationship policies check that the association tables have
-        # policies, so the new ones are put in place while they resolve, and
-        # the previous ones restored if anything fails.
-        missing = object()
-        previous = {
-            link_table: policies.get(link_table, missing)
-            for link_table in link_table_policies
-        }
-        policies.update(link_table_policies)
+        # Proofs read the terms of every table on every path; they only
+        # hold while the declarations do, so the memo lasts one pass.
+        metadata.info[TERMS_CACHE_KEY] = {}
         try:
-            _check_no_recursion(
-                {
-                    table_name: [
-                        (p, mapper)
-                        for p in policies[table_name]
-                        if isinstance(p, DeferredPolicy)
-                    ]
-                    for table_name, mapper in pending.items()
-                },
-                link_reads,
+            # Only configure the registries involved, so that unrelated models
+            # elsewhere in the process cannot make this fail.
+            for registry in {mapper.registry for mapper in pending.values()}:
+                registry.configure(cascade=True)
+            # Generate the policies of association tables first, so that the
+            # relationship policies find them.  They are kept apart from the
+            # declared policies, so that resolving again (e.g. after the base is
+            # registered again) replaces them instead of adding them twice.
+            generated_by: dict[str, dict[str, list[Policy]]] = metadata.info.setdefault(
+                _GENERATED_LINK_POLICIES_KEY, {}
             )
-            resolved: dict[str, list[Policy | ExternalPolicy]] = {}
-            new_views: dict[str, dict[str, typing.Any]] = {}
+            new_generated: dict[str, dict[str, list[Policy]]] = {}
+            link_reads: dict[str, set[str]] = {}
+            new_functions: dict[str, dict[str, RowVisibleFunction]] = {}
             for table_name, mapper in pending.items():
-                table_policies: list[Policy | ExternalPolicy] = []
                 for p in policies[table_name]:
-                    if isinstance(p, DeferredPolicy):
-                        resolved_policy, views = p.resolve_with_views(mapper)
-                        for view in views:
-                            new_views.setdefault(table_name, {})[
-                                view.qualified_name
-                            ] = view
-                        table_policies.append(resolved_policy)
+                    if isinstance(p, DeferredPolicy) and getattr(
+                        p, "link_policies", False
+                    ):
+                        link_table, generated, reads, function = typing.cast(
+                            typing.Any, p
+                        ).link_table_policies(mapper)
+                        new_generated.setdefault(table_name, {}).setdefault(
+                            link_table, []
+                        ).extend(generated)
+                        link_reads.setdefault(link_table, set()).update(reads)
+                        new_functions.setdefault(table_name, {})[
+                            function.qualified_name
+                        ] = function
+            # The association tables' policies without the ones previously
+            # generated for the tables being resolved, plus the new ones.
+            link_tables = {
+                link_table
+                for table_name in pending
+                for by_table in (
+                    generated_by.get(table_name, {}),
+                    new_generated.get(table_name, {}),
+                )
+                for link_table in by_table
+            }
+            link_table_policies: dict[str, list[Policy | ExternalPolicy]] = {}
+            for link_table in link_tables:
+                stale = {
+                    id(p)
+                    for table_name in pending
+                    for p in generated_by.get(table_name, {}).get(link_table, [])
+                }
+                combined = [
+                    p for p in policies.get(link_table, []) if id(p) not in stale
+                ]
+                for by_table in new_generated.values():
+                    combined.extend(by_table.get(link_table, []))
+                check_unique_policy_names(link_table, combined)
+                link_table_policies[link_table] = combined
+            # The relationship policies check that the association tables have
+            # policies, so the new ones are put in place while they resolve, and
+            # the previous ones restored if anything fails.
+            missing = object()
+            previous = {
+                link_table: policies.get(link_table, missing)
+                for link_table in link_table_policies
+            }
+            policies.update(link_table_policies)
+            try:
+                _check_no_recursion(
+                    {
+                        table_name: [
+                            (p, mapper)
+                            for p in policies[table_name]
+                            if isinstance(p, DeferredPolicy)
+                        ]
+                        for table_name, mapper in pending.items()
+                    },
+                    link_reads,
+                )
+                resolved: dict[str, list[Policy | ExternalPolicy]] = {}
+                new_views: dict[str, dict[str, typing.Any]] = {}
+                for table_name, mapper in pending.items():
+                    table_policies: list[Policy | ExternalPolicy] = []
+                    for p in policies[table_name]:
+                        if isinstance(p, DeferredPolicy):
+                            resolved_policy, views = p.resolve_with_views(mapper)
+                            for view in views:
+                                new_views.setdefault(table_name, {})[
+                                    view.qualified_name
+                                ] = view
+                            table_policies.append(resolved_policy)
+                        else:
+                            table_policies.append(p)
+                    resolved[table_name] = table_policies
+                for table_name, table_policies in resolved.items():
+                    check_unique_policy_names(table_name, table_policies)
+            except Exception:
+                for link_table, old in previous.items():
+                    if old is missing:
+                        policies.pop(link_table, None)
                     else:
-                        table_policies.append(p)
-                resolved[table_name] = table_policies
-            for table_name, table_policies in resolved.items():
-                check_unique_policy_names(table_name, table_policies)
-        except Exception:
-            for link_table, old in previous.items():
-                if old is missing:
-                    policies.pop(link_table, None)
+                        policies[link_table] = old
+                raise
+            # Everything is valid: store the result.
+            modes = metadata.info.setdefault("rls_modes", {})
+            for link_table, combined in link_table_policies.items():
+                if combined:
+                    modes.setdefault(link_table, DEFAULT_RLS_MODE)
                 else:
-                    policies[link_table] = old
-            raise
-        # Everything is valid: store the result.
-        modes = metadata.info.setdefault("rls_modes", {})
-        for link_table, combined in link_table_policies.items():
-            if combined:
-                modes.setdefault(link_table, DEFAULT_RLS_MODE)
-            else:
-                policies.pop(link_table, None)
-        functions_by = metadata.info.setdefault(_ROW_VISIBLE_FUNCTIONS_KEY, {})
-        views_by = metadata.info.setdefault(PATH_VIEWS_KEY, {})
-        for table_name in pending:
-            generated_by.pop(table_name, None)
-            functions_by.pop(table_name, None)
-            views_by.pop(table_name, None)
-        generated_by.update(new_generated)
-        functions_by.update(new_functions)
-        views_by.update(new_views)
-        policies.update(resolved)
-        pending.clear()
+                    policies.pop(link_table, None)
+            functions_by = metadata.info.setdefault(_ROW_VISIBLE_FUNCTIONS_KEY, {})
+            views_by = metadata.info.setdefault(PATH_VIEWS_KEY, {})
+            for table_name in pending:
+                generated_by.pop(table_name, None)
+                functions_by.pop(table_name, None)
+                views_by.pop(table_name, None)
+            generated_by.update(new_generated)
+            functions_by.update(new_functions)
+            views_by.update(new_views)
+            policies.update(resolved)
+            pending.clear()
+        finally:
+            metadata.info.pop(TERMS_CACHE_KEY, None)
     return policies

@@ -13,18 +13,19 @@ with ``bypass_rls``, in three parts:
     see is checked against all N.
 ``chain``
     Tables ``level_0`` ... ``level_D``.  ``level_0`` has an owner policy and
-    every other table a ``Policy.from_relationship`` policy that follows its
-    parent, so reading ``level_D`` applies D + 1 policies on D + 1 tables.
-    The same chain is also declared with ``Policy.from_path`` (every table
+    every other table a ``Policy.delegated_access("parent")`` policy, so
+    reading ``level_D`` applies D + 1 policies on D + 1 tables.  The same
+    chain is also declared with ``Policy.from_column`` (every table
     following its parents to ``level_0.account_id``), written ``inline``
-    and with ``auto`` (through views).
+    and with ``auto`` (through views), and once more with a restrictive
+    policy on ``level_2``, which ``auto`` cannot prove.
 ``tables``
     T small tables with three policies each: what the library spends
     declaring and creating the policies and comparing them in an Alembic
     autogenerate run, and what a new connection spends on its first query
     of each table (Postgres loads a table's policies when it first opens
     it).  The policies are declared with ``Policy.from_sqla`` and again with
-    ``Policy.from_path`` (which the library resolves later, with the
+    ``Policy.from_column`` (which the library resolves later, with the
     mappers), which write the same SQL.
 
 The first two parts compare two ways of writing the same policies:
@@ -313,9 +314,12 @@ def run_policies(
 # --- Part 2: a chain of relationship policies ------------------------------
 
 
-def _chain_models(depth: int, strategy: str | None = None) -> type[orm.DeclarativeBase]:
-    """The chain with relationship policies, or with path policies of
-    ``strategy`` if one is given."""
+def _chain_models(
+    depth: int, strategy: str | None = None, restrict_level: int | None = None
+) -> type[orm.DeclarativeBase]:
+    """The chain with delegated_access policies, or with from_column
+    policies of ``strategy`` if one is given.  ``restrict_level`` gets a
+    restrictive SELECT policy that every row passes, so it is not proven."""
 
     class Base(orm.DeclarativeBase):
         pass
@@ -329,10 +333,10 @@ def _chain_models(depth: int, strategy: str | None = None) -> type[orm.Declarati
         }
         if strategy is not None:
             namespace["__rls_policies__"] = [
-                policy.Policy.from_path(
+                policy.Policy.from_column(
                     *["parent"] * level,
+                    "account_id",
                     condition_arg=ACCOUNT_ID,
-                    column="account_id",
                     strategy=strategy,
                 )
             ]
@@ -354,8 +358,19 @@ def _chain_models(depth: int, strategy: str | None = None) -> type[orm.Declarati
             )
             namespace["parent"] = orm.relationship(parent)
             namespace.setdefault(
-                "__rls_policies__", [policy.Policy.from_relationship("parent")]
+                "__rls_policies__", [policy.Policy.delegated_access("parent")]
             )
+        if level == restrict_level:
+            namespace["__rls_policies__"] = [
+                *namespace["__rls_policies__"],
+                policy.Policy.from_sqla(
+                    expr=lambda: sql.true(),
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                    name="restricted",
+                    policy_type=policy.PolicyType.restrictive,
+                ),
+            ]
         parent = type(f"Level{level}", (Base,), namespace)
     return Base
 
@@ -368,12 +383,14 @@ def _chain_policies(
 ]:
     """The policies of each style of the chain, and the views they read."""
     styles = {}
-    for style, strategy in (
-        ("generated", None),
-        ("path_inline", "inline"),
-        ("path_auto", "auto"),
+    for style, strategy, restrict_level in (
+        ("generated", None, None),
+        ("path_inline", "inline", None),
+        ("path_auto", "auto", None),
+        ("restricted_inline", "inline", 2),
+        ("restricted_auto", "auto", 2),
     ):
-        Base = _chain_models(depth, strategy)
+        Base = _chain_models(depth, strategy, restrict_level)
         resolved = typing.cast(
             dict[str, list[policy.Policy]], policy.resolved_policies(Base.metadata)
         )
@@ -428,7 +445,14 @@ def run_chain(admin: sqlalchemy.Engine, timer: Timer, args: argparse.Namespace) 
 
     results: dict[tuple[int, str], list[float]] = {}
     counts: dict[str, list[int]] = {}
-    for style in ("legacy", "generated", "path_inline", "path_auto"):
+    for style in (
+        "legacy",
+        "generated",
+        "path_inline",
+        "path_auto",
+        "restricted_inline",
+        "restricted_auto",
+    ):
         style_policies, views = styles[style]
         with admin.begin() as connection:
             # The views (and the function they call) are created by the
@@ -482,25 +506,32 @@ def run_chain(admin: sqlalchemy.Engine, timer: Timer, args: argparse.Namespace) 
 
     report(STYLES)
     print(
-        "\nThe same chain declared with `Policy.from_path`: `generated` (the "
-        "relationship policies, as above) / `path_inline` / `path_auto`.\n"
+        "\nThe same chain declared with `Policy.from_column`: `generated` (the "
+        "delegated_access policies, as above) / `path_inline` / `path_auto`.\n"
     )
     report(PATH_STYLES)
+    print(
+        "\nThe `from_column` chain with a restrictive policy on `level_2`, "
+        "which every row passes: `level_2` is not proven, but grants exactly "
+        "the rest of the path, so `auto` stops there (one-step `EXISTS`). "
+        "Before the one-step rule, `auto` wrote these paths inline.\n"
+    )
+    report(("restricted_inline", "restricted_auto"))
 
 
 # --- Part 3: many tables ----------------------------------------------------
 
 
-DECLARATIONS = ("from_sqla", "from_path")
+DECLARATIONS = ("from_sqla", "from_column")
 
 
 def _wide_models(
     tables: int, prefix: str, declaration: str = "from_sqla"
 ) -> type[orm.DeclarativeBase]:
     def owner(cmd: policy.Command) -> typing.Any:
-        if declaration == "from_path":
-            return policy.Policy.from_path(
-                condition_arg=ACCOUNT_ID, column="account_id", cmd=cmd
+        if declaration == "from_column":
+            return policy.Policy.from_column(
+                "account_id", condition_arg=ACCOUNT_ID, cmd=cmd
             )
         return policy.Policy.from_sqla(
             expr=lambda x: sql.column("account_id") == x,

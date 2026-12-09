@@ -1,5 +1,6 @@
-"""Load test for ``Policy.from_path``: ``Strategy.auto`` against
-``Strategy.inline`` on the care platform schema of ``test/path_models.py``.
+"""Load test for ``Policy.from_column`` and ``Policy.delegated_access``:
+``Strategy.auto`` against ``Strategy.inline`` on the care platform schema of
+``test/path_models.py``.
 
 Patients belong to one practice each, providers work at one
 practice each, one provider works at every practice, and every patient has
@@ -10,6 +11,13 @@ its own policies, while ``auto`` leaves out proven tables and reads the rest
 through views (see ``rls.paths``).  The tables are created by a superuser
 with ``RlsMode.enable``, so the views bypass the policies of the tables they
 read, as when migrations run as the tables' owner.
+
+Two more ``auto`` variants declare the notes' access through their patient
+instead of spelling out each path: ``auto_via`` with
+``delegated_access("patient", via=...)`` for each provider rule of patient,
+and ``auto_delegated`` with ``delegated_access("patient")``, whose patient
+has an admin policy written with ``from_sqla``, so it is one ``EXISTS``
+over patient.
 
 For each session and query, it reports the median planning and execution
 time from ``EXPLAIN (ANALYZE, TIMING OFF)`` (JIT off), and checks that both
@@ -36,7 +44,14 @@ from rls import policy
 from test import path_models
 
 ROLE = "loadtest_paths"
-VARIANTS = ("inline", "auto")
+VARIANTS = ("inline", "auto", "auto_via", "auto_delegated")
+# Options of path_models.build for each variant.
+_OPTIONS: dict[str, dict[str, typing.Any]] = {
+    "inline": {"strategy": "inline"},
+    "auto": {"strategy": "auto"},
+    "auto_via": {"strategy": "auto", "notes": "via"},
+    "auto_delegated": {"strategy": "auto", "notes": "delegated"},
+}
 RUNS = 7
 
 QUERIES = {
@@ -93,7 +108,7 @@ def setup(admin_url: sqlalchemy.URL, variant: str, patients: int) -> sqlalchemy.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", paths.PathPolicyWarning)
         Base = path_models.build(
-            path_models.Options(strategy=variant, mode=policy.RlsMode.enable)
+            path_models.Options(**_OPTIONS[variant], mode=policy.RlsMode.enable)
         )
         policy.resolved_policies(Base.metadata)
     practices = max(patients // 100, 1)
@@ -194,8 +209,8 @@ def main(argv: list[str]) -> None:
         for patients in args.patients:
             urls = {v: setup(admin_url, v, patients) for v in VARIANTS}
             print(f"\n## {patients} patients (planning + execution ms)\n")
-            print("| session | query | inline | auto |")
-            print("|---|---|---|---|")
+            print(f"| session | query | {' | '.join(VARIANTS)} |")
+            print("|---|---|" + "---|" * len(VARIANTS))
             for label, session in sessions(patients).items():
                 params = {"note": session["note"], "patient": session["patient"]}
                 for query_name, query in QUERIES.items():
@@ -209,7 +224,7 @@ def main(argv: list[str]) -> None:
                         results.append(rows)
                     if query_name != "count notes" and not results[0]:
                         raise AssertionError(f"{label} cannot {query_name}")
-                    if results[0] != results[1]:
+                    if any(result != results[0] for result in results):
                         raise AssertionError(
                             f"{label}, {query_name}: the variants return "
                             f"different rows: {results}"

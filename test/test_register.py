@@ -42,7 +42,7 @@ class TestRegister(unittest.TestCase):
             __tablename__ = "docs"
             id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
             __rls_policies__: typing.ClassVar[typing.Sequence[typing.Any]] = [
-                policy.Policy.from_primary_key(owner)
+                policy.Policy.from_column("id", condition_arg=owner)
             ]
 
         self.assertIsInstance(Doc.__rls_policies__, tuple)
