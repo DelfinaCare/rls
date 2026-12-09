@@ -736,9 +736,12 @@ patients.
 
 ## Compared with `delegated_access`
 
-The other load tests declare the same rules with `Policy.from_path` too, to
+The other load tests declare the same rules with `Policy.from_column` too, to
 check that `auto` never costs more than `inline`, and what either costs
-against the relationship policies (`generated`) they would replace.
+against the `delegated_access` policies (`generated`) that read each parent
+under its own policy. Postgres 18, JIT off, on a cloud container; every
+style counts the same rows (the scripts check it). The numbers of `main`
+before this change, on the same machine, are within the noise of these.
 
 ```bash
 python -m loadtest.policy_count --parts chain tables
@@ -748,116 +751,135 @@ python -m loadtest.relationship_policies --planning --variants generated path_in
 ### Chain of policies
 
 `policy_count.py`: `level_<depth>` follows `parent` up to `level_0.account_id`.
-With `generated`, each level's policy reads its parent under the parent's
-policy; with `path_inline`, every level's policy joins every level above it,
-each read under its own policy; with `path_auto`, it reads them through one
-view. 200,000 rows per table (20,000 in `level_0`), median ms, Postgres 18,
-JIT off. Every style counts the same rows (the script checks it).
+With `generated`, each level's policy is `delegated_access("parent")`, which
+reads its parent under the parent's policy; with `path_inline`, every
+level's policy is a `from_column` path that joins every level above it, each
+read under its own policy; with `path_auto`, it reads them through one view.
+200,000 rows per table (20,000 in `level_0`), median ms.
 
 | depth | count: generated | count: path_inline | count: path_auto | count, bypass_rls: generated | count, bypass_rls: path_inline | count, bypass_rls: path_auto | point: generated | point: path_inline | point: path_auto | point, planning: generated | point, planning: path_inline | point, planning: path_auto |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 0 | 0.65 | 0.72 | 0.66 | 1.08 | 1.08 | 1.04 | 0.02 | 0.03 | 0.02 | 0.05 | 0.05 | 0.04 |
-| 1 | 11.34 | 24.05 | 14.10 | 9.79 | 12.75 | 10.71 | 0.02 | 0.03 | 0.03 | 0.07 | 0.09 | 0.09 |
-| 2 | 26.66 | 16.73 | 15.13 | 11.85 | 10.49 | 11.43 | 0.04 | 0.06 | 0.04 | 0.14 | 0.38 | 0.28 |
-| 4 | 73.08 | 21.09 | 15.94 | 10.25 | 11.58 | 11.99 | 0.12 | 0.54 | 0.07 | 0.55 | 3.74 | 0.90 |
-| 6 | 125 | 34.39 | 17.07 | 12.44 | 16.03 | 12.00 | 0.42 | 5.96 | 0.06 | 1.95 | 45.29 | 1.27 |
-| 8 | 176 | 274 | 17.32 | 14.21 | 156 | 10.82 | 3.48 | 156 | 0.07 | 16.49 | 426 | 2.29 |
+| 0 | 0.52 | 0.55 | 0.54 | 0.84 | 0.84 | 0.85 | 0.01 | 0.01 | 0.01 | 0.02 | 0.02 | 0.02 |
+| 1 | 8.75 | 12.58 | 13.28 | 8.36 | 8.66 | 8.34 | 0.02 | 0.02 | 0.03 | 0.05 | 0.06 | 0.07 |
+| 2 | 22.50 | 12.06 | 12.74 | 8.42 | 8.42 | 8.46 | 0.04 | 0.05 | 0.04 | 0.10 | 0.31 | 0.23 |
+| 4 | 49.51 | 17.03 | 15.29 | 8.55 | 8.71 | 8.59 | 0.13 | 0.32 | 0.07 | 0.47 | 2.88 | 0.68 |
+| 6 | 84.34 | 41.15 | 17.90 | 9.01 | 15.20 | 8.71 | 0.41 | 6.84 | 0.10 | 2.14 | 30.80 | 3.96 |
+| 8 | 122 | 833 | 20.94 | 10.57 | 657 | 8.86 | 2.05 | 650 | 0.20 | 11.09 | 348 | 39.55 |
 
-A second run with 9 repeats gave, at depth 1, 12.17 / 14.48 / 14.08 ms for
-the count and 0.10 / 0.09 / 0.07 ms for planning a point read, and at
-depth 4, 0.59 / 3.76 / 0.58 ms for planning a point read.
+Planning a point read at depth 8 with `path_auto` varies by machine: 2.3 ms
+in an earlier run, 40 ms here for both `main` and this change.
+
+### Chain with a restrictive policy
+
+The same `from_column` chain with a restrictive `SELECT` policy on
+`level_2` that every row passes. `level_2` is then not proven, so `auto`
+cannot use a view past it, but it grants exactly the rest of the path, so
+`auto` stops there: a one-step `EXISTS` that reads `level_2` under its
+policies. Before the one-step rule, `auto` wrote these paths inline, as
+`restricted_inline` does.
+
+| depth | count: restricted_inline | count: restricted_auto | count, bypass_rls: restricted_inline | count, bypass_rls: restricted_auto | point: restricted_inline | point: restricted_auto | point, planning: restricted_inline | point, planning: restricted_auto |
+|---|---|---|---|---|---|---|---|---|
+| 0 | 0.53 | 0.55 | 0.84 | 0.84 | 0.01 | 0.01 | 0.02 | 0.03 |
+| 1 | 12.63 | 13.30 | 8.39 | 8.43 | 0.02 | 0.04 | 0.06 | 0.07 |
+| 2 | 11.99 | 12.85 | 8.44 | 8.53 | 0.05 | 0.04 | 0.29 | 0.20 |
+| 4 | 17.55 | 37.53 | 9.01 | 8.53 | 0.33 | 0.11 | 2.88 | 0.80 |
+| 6 | 41.87 | 69.86 | 15.53 | 9.25 | 6.79 | 0.40 | 30.10 | 3.38 |
+| 8 | 852 | 113 | 673 | 10.38 | 657 | 1.62 | 314 | 16.03 |
 
 ### Many tables
 
 `policy_count.py`: the same policies (`account_id = <context>`) declared with
-`Policy.from_sqla` and with `Policy.from_path(column="account_id")`, which
-the library resolves with the mappers. They write the same SQL. A second run
-gave 1,018 ms (`from_sqla`) and 969 ms (`from_path`) to declare and resolve
-500 tables.
+`Policy.from_sqla` and with `Policy.from_column("account_id", ...)`, which
+the library resolves with the mappers. They write the same SQL. Three
+policies per table; the first three times are totals in ms, the last three
+ms per table.
 
 | tables | declared with | policies | declare and resolve | create_policies_no_commit | autogenerate (no changes) | first query, no RLS | first query | second query |
 |---|---|---|---|---|---|---|---|---|
-| 10 | from_sqla | 30 | 25.24 | 22.52 | 119 | 0.289 | 0.476 | 0.165 |
-| 10 | from_path | 30 | 18.38 | 17.58 | 78.09 | 0.262 | 0.452 | 0.165 |
-| 100 | from_sqla | 300 | 195 | 241 | 517 | 0.304 | 0.459 | 0.203 |
-| 100 | from_path | 300 | 190 | 215 | 473 | 0.254 | 0.577 | 0.230 |
-| 500 | from_sqla | 1500 | 938 | 1096 | 2020 | 0.259 | 0.476 | 0.228 |
-| 500 | from_path | 1500 | 1249 | 934 | 1922 | 0.284 | 0.449 | 0.211 |
+| 10 | from_sqla | 30 | 29.58 | 16.82 | 96.55 | 0.208 | 0.361 | 0.146 |
+| 10 | from_column | 30 | 15.76 | 16.32 | 56.36 | 0.318 | 0.323 | 0.134 |
+| 100 | from_sqla | 300 | 182 | 239 | 328 | 0.183 | 0.260 | 0.137 |
+| 100 | from_column | 300 | 137 | 140 | 287 | 0.175 | 0.255 | 0.135 |
+| 500 | from_sqla | 1500 | 732 | 848 | 1360 | 0.210 | 0.300 | 0.156 |
+| 500 | from_column | 1500 | 839 | 701 | 1316 | 0.185 | 0.262 | 0.150 |
 
 ### Relationship policies
 
 `relationship_policies.py` at scale 1 (see [its variants](#variants)), with
 `path_inline` and `path_auto` declaring `books` (`author` →
 `authors.account_id`), `chapters` (`book`, `author`) and `articles` (`tags`
-→ `tags.account_id`) with `Policy.from_path`. `article_tags` keeps the
+→ `tags.account_id`) with `Policy.from_column`. `article_tags` keeps the
 generated link policies, and has no mapped class to declare path policies
-on, so `articles` is written inline in both. Median ms (p95).
+on, so `path_auto` stops at `tags` for `articles` (a one-step `EXISTS`,
+which also states `tags.account_id = <context>`). Median ms (p95), 3
+repeats.
 
 <details>
 <summary>Execution and planning times</summary>
 
 | query | generated | path_inline | path_auto |
 |---|---|---|---|
-| books.count | 11.52 (12.83) | 16.66 (23.02) | 16.70 (21.51) |
-| books.point | 0.02 (0.03) | 0.03 (0.04) | 0.03 (0.04) |
-| books.by_fk | 0.04 (0.05) | 0.04 (0.05) | 0.06 (0.07) |
-| books.page | 5.71 (6.47) | 7.33 (8.38) | 5.83 (7.60) |
-| books.insert_one | 0.10 (0.14) | 0.12 (0.17) | 0.10 (0.12) |
-| books.insert_batch | 4.28 (4.55) | 4.41 (7.79) | 4.29 (4.81) |
-| books.update_reparent | 0.14 (0.18) | 0.18 (0.22) | 0.15 (0.16) |
+| books.count | 8.92 (9.54) | 12.40 (21.14) | 13.08 (20.42) |
+| books.point | 0.01 (0.03) | 0.02 (0.04) | 0.03 (0.07) |
+| books.by_fk | 0.02 (0.03) | 0.03 (0.04) | 0.04 (0.04) |
+| books.page | 4.31 (5.71) | 4.96 (5.78) | 5.54 (6.00) |
+| books.insert_one | 0.10 (0.19) | 0.08 (0.11) | 0.09 (0.16) |
+| books.insert_batch | 3.35 (3.40) | 3.30 (4.03) | 3.38 (3.44) |
+| books.update_reparent | 0.12 (0.13) | 0.11 (0.12) | 0.13 (0.15) |
 | books.insert_denied | denied | denied | denied |
 | books.update_denied | denied | denied | denied |
-| books.update_one | 0.12 (0.16) | 0.13 (0.17) | 0.11 (0.19) |
-| books.update_all | 15.45 (26.14) | 19.29 (22.91) | 19.38 (21.53) |
+| books.update_one | 0.09 (0.12) | 0.09 (0.10) | 0.12 (0.15) |
+| books.update_all | 11.26 (11.65) | 14.16 (14.83) | 14.87 (15.50) |
 | books.update_hidden | no rows | no rows | no rows |
-| books.upsert_one | 0.16 (0.18) | 0.18 (0.23) | 0.15 (0.18) |
-| books.upsert_batch | 3.16 (4.54) | 3.17 (4.03) | 3.26 (3.98) |
-| chapters.count | 100.17 (109.41) | 93.49 (105.65) | 93.19 (109.47) |
-| chapters.count_bypass | 61.02 (66.31) | 60.73 (70.33) | 59.93 (66.64) |
-| chapters.point | 0.04 (0.06) | 0.06 (0.08) | 0.03 (0.04) |
-| chapters.by_fk | 0.05 (0.06) | 0.07 (0.10) | 0.05 (0.08) |
-| chapters.page | 26.45 (31.60) | 8.96 (10.07) | 8.70 (10.37) |
-| chapters.join_by_author | 0.30 (0.41) | 0.41 (0.55) | 0.31 (0.41) |
-| chapters.join_page | 25.49 (33.02) | 10.53 (12.80) | 9.10 (13.09) |
-| chapters.insert_one | 0.20 (0.27) | 0.20 (0.26) | 0.17 (0.20) |
-| chapters.insert_batch | 6.48 (7.60) | 6.80 (9.01) | 6.34 (13.66) |
-| chapters.update_reparent | 0.24 (0.28) | 0.28 (0.33) | 0.20 (0.31) |
+| books.upsert_one | 0.12 (0.25) | 0.13 (0.17) | 0.16 (0.18) |
+| books.upsert_batch | 2.33 (2.78) | 2.37 (4.81) | 2.57 (4.14) |
+| chapters.count | 90.75 (108.33) | 72.50 (84.41) | 89.64 (91.32) |
+| chapters.count_bypass | 53.75 (75.59) | 50.92 (57.21) | 52.13 (53.07) |
+| chapters.point | 0.04 (0.06) | 0.05 (0.10) | 0.04 (0.05) |
+| chapters.by_fk | 0.05 (0.05) | 0.06 (0.09) | 0.05 (0.10) |
+| chapters.page | 15.95 (19.98) | 7.31 (8.83) | 7.35 (8.69) |
+| chapters.join_by_author | 0.25 (0.36) | 0.36 (0.44) | 0.33 (0.43) |
+| chapters.join_page | 18.23 (19.12) | 7.87 (9.66) | 7.83 (9.18) |
+| chapters.insert_one | 0.15 (0.18) | 0.15 (0.23) | 0.16 (0.22) |
+| chapters.insert_batch | 4.49 (4.61) | 5.10 (5.91) | 4.72 (5.24) |
+| chapters.update_reparent | 0.16 (0.28) | 0.25 (0.30) | 0.18 (0.23) |
 | chapters.insert_denied | denied | denied | denied |
 | chapters.update_denied | denied | denied | denied |
-| chapters.update_one | 0.14 (0.17) | 0.17 (0.21) | 0.10 (0.14) |
-| chapters.update_all | 105.08 (118.03) | 108.84 (119.89) | 105.04 (118.76) |
+| chapters.update_one | 0.13 (0.17) | 0.12 (0.13) | 0.14 (0.18) |
+| chapters.update_all | 107.96 (123.55) | 79.67 (101.09) | 83.78 (92.65) |
 | chapters.update_hidden | no rows | no rows | no rows |
-| chapters.upsert_one | 0.20 (0.36) | 0.27 (0.29) | 0.15 (0.24) |
-| chapters.upsert_batch | 11.23 (14.69) | 12.31 (19.97) | 12.38 (23.80) |
-| chapters.delete_one | 0.08 (0.09) | 0.10 (0.13) | 0.07 (0.11) |
-| chapters.delete_batch | 3.25 (6.83) | 2.44 (2.88) | 2.21 (3.01) |
+| chapters.upsert_one | 0.23 (0.32) | 0.25 (2.07) | 0.22 (0.26) |
+| chapters.upsert_batch | 8.40 (9.45) | 9.36 (28.44) | 7.96 (9.72) |
+| chapters.delete_one | 0.08 (0.09) | 0.07 (0.09) | 0.07 (0.10) |
+| chapters.delete_batch | 2.61 (4.87) | 2.05 (2.10) | 1.80 (2.16) |
 | chapters.delete_hidden | no rows | no rows | no rows |
-| articles.count | 18.29 (24.74) | 18.65 (21.64) | 19.20 (24.30) |
-| articles.count_bypass | 10.60 (11.41) | 11.06 (11.41) | 11.00 (12.99) |
-| articles.point | 0.05 (0.06) | 0.05 (0.07) | 0.06 (0.07) |
-| articles.hub_point | 0.19 (0.94) | 0.19 (0.79) | 0.17 (0.84) |
-| articles.by_fk | 0.51 (1.24) | 0.57 (1.36) | 0.49 (1.10) |
-| articles.page | 4.57 (6.66) | 5.09 (5.49) | 3.86 (5.89) |
+| articles.count | 14.95 (15.86) | 12.56 (17.00) | 13.25 (17.76) |
+| articles.count_bypass | 8.45 (8.58) | 8.44 (9.08) | 14.80 (15.03) |
+| articles.point | 0.04 (0.04) | 0.04 (0.10) | 0.06 (0.07) |
+| articles.hub_point | 0.14 (0.68) | 0.14 (0.64) | 0.15 (0.68) |
+| articles.by_fk | 0.39 (0.99) | 0.34 (0.98) | 0.37 (0.95) |
+| articles.page | 3.45 (5.36) | 2.87 (4.35) | 2.96 (4.49) |
 | articles.insert_denied | denied | denied | denied |
-| articles.insert_batch_bypass | 0.84 (1.15) | 0.81 (0.88) | 0.85 (1.17) |
-| articles.update_one | 0.18 (0.22) | 0.20 (0.24) | 0.19 (0.27) |
-| articles.update_all | 37.72 (39.58) | 31.15 (37.19) | 26.79 (36.78) |
+| articles.insert_batch_bypass | 0.62 (0.72) | 0.60 (0.74) | 0.60 (0.65) |
+| articles.update_one | 0.11 (0.12) | 0.14 (0.21) | 0.15 (0.23) |
+| articles.update_all | 25.10 (27.70) | 18.42 (26.20) | 18.54 (27.25) |
 | articles.update_hidden | no rows | no rows | no rows |
-| articles.upsert_one | 0.21 (0.26) | 0.28 (0.31) | 0.25 (0.30) |
-| articles.upsert_batch | 9.71 (13.18) | 7.87 (10.65) | 7.79 (9.37) |
-| article_tags.count | 25.78 (36.92) | 23.21 (26.94) | 22.68 (25.97) |
-| article_tags.by_article | 0.04 (0.04) | 0.03 (0.05) | 0.04 (0.05) |
-| article_tags.selectin | 1.62 (1.95) | 1.38 (1.50) | 1.46 (1.57) |
-| article_tags.hub_by_article | 1.59 (3.12) | 1.61 (2.28) | 1.70 (2.60) |
-| article_tags.insert_one | 0.24 (0.70) | 0.84 (1.06) | 0.84 (0.96) |
-| article_tags.insert_batch | 5.05 (5.63) | 6.23 (9.05) | 6.03 (13.69) |
-| article_tags.insert_existing | 4.01 (5.86) | 4.72 (7.53) | 4.90 (7.04) |
-| article_tags.hub_insert_one | 0.37 (1.03) | 1.05 (1.57) | 1.05 (1.80) |
-| article_tags.hub_insert_batch | 2.02 (9.22) | 2.70 (9.13) | 2.75 (11.77) |
-| article_tags.insert_first_bypass | 1.23 (1.38) | 1.27 (1.36) | 1.37 (1.45) |
-| article_tags.update_retag | 0.26 (0.30) | 0.81 (0.90) | 0.87 (0.99) |
-| article_tags.delete_one | 0.15 (0.20) | 0.74 (0.82) | 0.80 (0.90) |
-| article_tags.delete_batch | 4.66 (6.79) | 4.89 (6.53) | 4.81 (5.02) |
+| articles.upsert_one | 0.17 (0.22) | 0.21 (0.26) | 0.27 (0.38) |
+| articles.upsert_batch | 6.89 (10.10) | 6.46 (7.84) | 7.05 (9.79) |
+| article_tags.count | 18.63 (19.03) | 19.04 (19.42) | 18.94 (19.36) |
+| article_tags.by_article | 0.03 (0.03) | 0.04 (0.16) | 0.03 (0.05) |
+| article_tags.selectin | 1.18 (1.42) | 1.22 (1.26) | 1.17 (1.31) |
+| article_tags.hub_by_article | 1.27 (1.92) | 1.27 (1.94) | 1.23 (2.11) |
+| article_tags.insert_one | 0.56 (0.65) | 0.64 (0.69) | 0.73 (0.78) |
+| article_tags.insert_batch | 4.27 (4.30) | 26.65 (27.20) | 28.17 (29.62) |
+| article_tags.insert_existing | 3.30 (3.56) | 25.37 (25.95) | 26.93 (27.25) |
+| article_tags.hub_insert_one | 0.73 (1.78) | 0.73 (1.42) | 0.78 (1.37) |
+| article_tags.hub_insert_batch | 1.92 (6.60) | 4.20 (9.57) | 4.37 (9.65) |
+| article_tags.insert_first_bypass | 0.97 (1.01) | 0.95 (1.31) | 0.95 (1.01) |
+| article_tags.update_retag | 0.58 (0.59) | 0.94 (1.20) | 0.98 (1.09) |
+| article_tags.delete_one | 0.50 (0.52) | 0.48 (0.52) | 0.56 (0.61) |
+| article_tags.delete_batch | 3.38 (3.44) | 25.86 (27.12) | 27.40 (28.56) |
 | article_tags.insert_denied_article | denied | denied | denied |
 | article_tags.insert_denied_tag | denied | denied | denied |
 | article_tags.insert_denied_first | denied | denied | denied |
@@ -865,101 +887,109 @@ on, so `articles` is written inline in both. Median ms (p95).
 | article_tags.update_denied_tag | denied | denied | denied |
 | article_tags.delete_hidden | no rows | no rows | no rows |
 
+Median planning time in ms.
+
 | query | generated | path_inline | path_auto |
 |---|---|---|---|
-| books.count | 0.10 | 0.13 | 0.12 |
-| books.point | 0.06 | 0.09 | 0.09 |
-| books.by_fk | 0.06 | 0.08 | 0.13 |
-| books.page | 0.09 | 0.12 | 0.12 |
-| books.insert_one | 0.09 | 0.12 | 0.10 |
-| books.insert_batch | 0.13 | 0.17 | 0.13 |
-| books.update_reparent | 0.17 | 0.25 | 0.20 |
-| books.update_one | 0.17 | 0.24 | 0.19 |
-| books.update_all | 0.18 | 0.23 | 0.21 |
-| books.upsert_one | 0.32 | 0.39 | 0.34 |
-| books.upsert_batch | 0.47 | 0.43 | 0.35 |
-| chapters.count | 0.21 | 0.55 | 0.37 |
-| chapters.count_bypass | 0.23 | 0.50 | 0.36 |
-| chapters.point | 0.13 | 0.35 | 0.23 |
-| chapters.by_fk | 0.12 | 0.36 | 0.25 |
-| chapters.page | 0.21 | 0.41 | 0.29 |
-| chapters.join_by_author | 0.31 | 0.56 | 0.43 |
-| chapters.join_page | 0.54 | 0.67 | 0.52 |
-| chapters.insert_one | 0.23 | 0.47 | 0.34 |
-| chapters.insert_batch | 0.32 | 0.54 | 0.42 |
-| chapters.update_reparent | 0.31 | 0.78 | 0.51 |
-| chapters.update_one | 0.32 | 0.80 | 0.51 |
-| chapters.update_all | 0.34 | 0.88 | 0.55 |
-| chapters.upsert_one | 0.71 | 1.46 | 1.00 |
-| chapters.upsert_batch | 0.79 | 1.55 | 1.13 |
-| chapters.delete_one | 0.22 | 0.47 | 0.36 |
-| chapters.delete_batch | 0.34 | 0.65 | 0.52 |
-| articles.count | 0.40 | 0.45 | 0.46 |
-| articles.count_bypass | 0.35 | 0.43 | 0.41 |
-| articles.point | 0.34 | 0.34 | 0.37 |
-| articles.hub_point | 0.42 | 0.37 | 0.34 |
-| articles.by_fk | 0.46 | 0.57 | 0.47 |
-| articles.page | 0.36 | 0.39 | 0.39 |
-| articles.insert_batch_bypass | 0.41 | 0.46 | 0.47 |
-| articles.update_one | 0.76 | 0.77 | 0.74 |
-| articles.update_all | 0.74 | 0.76 | 0.81 |
-| articles.upsert_one | 1.14 | 1.27 | 1.13 |
-| articles.upsert_batch | 1.22 | 1.21 | 1.19 |
-| article_tags.count | 0.13 | 0.11 | 0.11 |
-| article_tags.by_article | 0.20 | 0.16 | 0.18 |
-| article_tags.selectin | 0.24 | 0.21 | 0.22 |
-| article_tags.hub_by_article | 0.22 | 0.18 | 0.20 |
-| article_tags.insert_one | 0.19 | 0.18 | 0.18 |
-| article_tags.insert_batch | 0.17 | 0.16 | 0.16 |
-| article_tags.insert_existing | 0.17 | 0.17 | 0.16 |
-| article_tags.hub_insert_one | 0.17 | 0.16 | 0.16 |
-| article_tags.hub_insert_batch | 0.15 | 0.15 | 0.14 |
-| article_tags.insert_first_bypass | 0.12 | 0.12 | 0.13 |
-| article_tags.update_retag | 0.23 | 0.21 | 0.23 |
-| article_tags.delete_one | 0.17 | 0.16 | 0.16 |
-| article_tags.delete_batch | 0.32 | 0.27 | 0.29 |
+| books.count | 0.07 | 0.10 | 0.10 |
+| books.point | 0.04 | 0.06 | 0.07 |
+| books.by_fk | 0.05 | 0.06 | 0.07 |
+| books.page | 0.07 | 0.08 | 0.10 |
+| books.insert_one | 0.07 | 0.08 | 0.08 |
+| books.insert_batch | 0.10 | 0.10 | 0.10 |
+| books.update_reparent | 0.13 | 0.15 | 0.15 |
+| books.update_one | 0.12 | 0.14 | 0.19 |
+| books.update_all | 0.12 | 0.18 | 0.18 |
+| books.upsert_one | 0.22 | 0.26 | 0.25 |
+| books.upsert_batch | 0.21 | 0.29 | 0.27 |
+| chapters.count | 0.17 | 0.41 | 0.32 |
+| chapters.count_bypass | 0.17 | 0.41 | 0.32 |
+| chapters.point | 0.10 | 0.31 | 0.21 |
+| chapters.by_fk | 0.10 | 0.28 | 0.19 |
+| chapters.page | 0.13 | 0.31 | 0.23 |
+| chapters.join_by_author | 0.23 | 0.44 | 0.35 |
+| chapters.join_page | 0.34 | 0.51 | 0.42 |
+| chapters.insert_one | 0.13 | 0.33 | 0.28 |
+| chapters.insert_batch | 0.18 | 0.38 | 0.31 |
+| chapters.update_reparent | 0.22 | 0.56 | 0.40 |
+| chapters.update_one | 0.21 | 0.57 | 0.42 |
+| chapters.update_all | 0.25 | 0.66 | 0.51 |
+| chapters.upsert_one | 0.59 | 1.08 | 0.74 |
+| chapters.upsert_batch | 0.57 | 1.13 | 0.84 |
+| chapters.delete_one | 0.13 | 0.34 | 0.27 |
+| chapters.delete_batch | 0.22 | 0.48 | 0.37 |
+| articles.count | 0.33 | 0.32 | 0.32 |
+| articles.count_bypass | 0.28 | 0.29 | 0.30 |
+| articles.point | 0.23 | 0.24 | 0.28 |
+| articles.hub_point | 0.24 | 0.26 | 0.27 |
+| articles.by_fk | 0.34 | 0.37 | 0.39 |
+| articles.page | 0.26 | 0.30 | 0.29 |
+| articles.insert_batch_bypass | 0.26 | 0.34 | 0.31 |
+| articles.update_one | 0.49 | 0.54 | 0.55 |
+| articles.update_all | 0.51 | 0.61 | 0.61 |
+| articles.upsert_one | 0.73 | 0.88 | 0.93 |
+| articles.upsert_batch | 0.83 | 0.94 | 0.92 |
+| article_tags.count | 0.08 | 0.09 | 0.08 |
+| article_tags.by_article | 0.13 | 0.17 | 0.12 |
+| article_tags.selectin | 0.17 | 0.19 | 0.17 |
+| article_tags.hub_by_article | 0.14 | 0.16 | 0.14 |
+| article_tags.insert_one | 0.13 | 0.12 | 0.14 |
+| article_tags.insert_batch | 0.10 | 0.11 | 0.11 |
+| article_tags.insert_existing | 0.10 | 0.11 | 0.11 |
+| article_tags.hub_insert_one | 0.10 | 0.10 | 0.11 |
+| article_tags.hub_insert_batch | 0.09 | 0.09 | 0.09 |
+| article_tags.insert_first_bypass | 0.08 | 0.08 | 0.09 |
+| article_tags.update_retag | 0.15 | 0.18 | 0.18 |
+| article_tags.delete_one | 0.10 | 0.12 | 0.12 |
+| article_tags.delete_batch | 0.18 | 0.20 | 0.20 |
 
 </details>
 
 ### Findings
 
 - **`auto` costs no more than `inline`** beyond the noise between runs, and
-  much less for long paths: at depth 8, a point read plans in 2.3 ms against
-  426 ms, and counts in 17 ms against 274 ms.
-- **Against `from_relationship`, `auto` is as fast or faster** from two tables
-  on: a count at depth 4 takes 16 ms against 73 ms, a page of chapters 8.7 ms
-  against 26 ms, and planning a point read at depth 8 takes 2.3 ms against
-  16 ms. At depth 1 (one parent), a count is about 15% slower (14 ms against
-  12 ms in both runs, for `path_inline` too), and planning is within 0.1 ms.
-  That is not the policy doing more work: every style scans `level_1` and
-  probes a hashed subplan of the account's `level_0` ids. `generated` builds
-  it by scanning `level_0` under its `bypass_rls OR account_id = ...`
-  policy, which Postgres estimates at 10,010 rows, while the path styles
-  find the 16 rows with the `account_id` index and estimate 10 to 20. The hash
-  table is sized from the estimate, and the 200,000 probes, nearly all
-  misses, are faster in the larger one: the same two subqueries without RLS
-  show the same 3 ms gap.
-  `books.count` varied between runs (11.5 to 23 ms for `generated`), with the
-  same plan for all three.
-- **`inline` can cost more than `from_relationship`** for long chains: each
-  table's policy joins the whole rest of the path, each table read under a
-  policy that joins its own rest again, so at depth 8 a point read plans in
-  426 ms against 16 ms. A path that `auto` cannot prove (and warns about) is
-  written that way, so it is worth making the tables provable, or keeping
-  `from_relationship` for long chains that cannot be.
-- **Declaring with `from_path` costs the library nothing more**: declaring,
+  much less for long paths: at depth 8, a point read plans in 40 ms against
+  348 ms and executes in 0.2 ms against 650 ms, and a count takes 21 ms
+  against 833 ms.
+- **Against `delegated_access`, `auto` is as fast or faster** from two
+  tables on: a count at depth 4 takes 15 ms against 50 ms, and a page of
+  chapters 7.4 ms against 16 ms. At depth 1 (one parent), a count is about
+  40% slower (13 ms against 9 ms, for `path_inline` too), and planning is
+  within 0.02 ms. That is not the policy doing more work: every style scans
+  `level_1` and probes a hashed subplan of the account's `level_0` ids.
+  `generated` builds it by scanning `level_0` under its
+  `bypass_rls OR account_id = ...` policy, which Postgres estimates at
+  10,010 rows, while the path styles find the 16 rows with the
+  `account_id` index and estimate 10 to 20. The hash table is sized from the
+  estimate, and the 200,000 probes, nearly all misses, are faster in the
+  larger one: the same two subqueries without RLS show the same gap.
+  Planning a point read at depth 8 is slower with `auto` (40 ms against
+  11 ms) on this machine.
+- **The one-step `EXISTS` keeps planning linear** when a table on the path
+  cannot be proven: at depth 8 a point read plans in 16 ms instead of
+  314 ms and runs in 1.6 ms instead of 657 ms. Counting every row is
+  slower than inline at depths 4 and 6 (38 ms against 18 ms, 70 ms against
+  42 ms): `level_2`'s policy is an `OR` of its bypass clause and a view,
+  which Postgres estimates poorly, so it probes `level_2` once per row
+  rather than hashing the visible ids. Only the end of a path has a column
+  to state again (see below), so this is a cost of stopping in the middle.
+- **A one-step `EXISTS` that ends at the term's column states the
+  comparison again.** Without it, `articles.count` took 469 ms instead of
+  12 ms: Postgres estimated the visible tags from `tags`'
+  `bypass_rls OR account_id = ...` policy (10,010 rows), and the visible
+  links from that, too many to hash, so it ran the `EXISTS` for every
+  article. With `tags.account_id = <context>` stated, it estimates 20 tags
+  and hashes the 539 links once, as the inline subquery does.
+- **Declaring with `from_column` costs the library nothing more**: declaring,
   resolving, creating and comparing 500 tables take the same time as with
   `from_sqla`.
 - **Link writes through an association table without a mapped class** (the
-  `article_tags` writes) take about 0.8 ms against 0.2 ms with
-  `from_relationship`, with both path variants. The write policies call the
-  generated helper function, which reads the article under its policy. That
-  policy is inline in both path variants, and the SQL differs from the
-  generated policy only by `tags.account_id = <context>`, which the path
-  states and `tags`' own policy repeats. Given that condition, Postgres
-  plans the article's check from the account's tags (an index scan of
-  `tags.account_id` joined to the article's links) rather than from the
-  article's links, and it does so whenever it plans the function's query
-  afresh, as it does here after each write's `VACUUM`. Once the plan is
-  cached the call takes the same 0.13 ms in every variant. Reads are
-  unaffected.
+  `article_tags` writes) cost more with both path variants, as on `main`:
+  inserting a batch of links takes 27 ms against 4.3 ms with `generated`,
+  and a single link write 0.6–1.0 ms against 0.5–0.6 ms. The write policies
+  call the generated helper function, which reads the article under its
+  policy; that policy differs from the generated one only by
+  `tags.account_id = <context>`, and given that condition Postgres plans
+  the article's check from the account's tags rather than from the
+  article's links, afresh for each call after each write's `VACUUM`.
+  Reads are unaffected.
