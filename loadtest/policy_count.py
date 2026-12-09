@@ -447,6 +447,7 @@ def run_chain(admin: sqlalchemy.Engine, timer: Timer, args: argparse.Namespace) 
     counts: dict[str, list[int]] = {}
     # Styles can share a view (its name is a hash of its query).
     created: set[str] = set()
+    created_views: list[str] = []
     for style in (
         "legacy",
         "generated",
@@ -464,6 +465,8 @@ def run_chain(admin: sqlalchemy.Engine, timer: Timer, args: argparse.Namespace) 
                 if view.qualified_name in created:
                     continue
                 created.add(view.qualified_name)
+                if isinstance(view, paths.PathView):
+                    created_views.append(view.qualified_name)
                 for statement in view.create_sql:
                     _execute(connection, statement)
             for table, policies in style_policies.items():
@@ -487,6 +490,11 @@ def run_chain(admin: sqlalchemy.Engine, timer: Timer, args: argparse.Namespace) 
                 point_ms,
                 planning_ms,
             ]
+    # The last style leaves views of the others unused, which autogenerate
+    # (in the part on many tables) would rightly drop.
+    with admin.begin() as connection:
+        for name in created_views:
+            _execute(connection, f"DROP VIEW {name} CASCADE")
     print(
         f"### Chain of relationship policies\n\n{args.rows:,} rows per table "
         f"({args.rows // 10:,} in `level_0`), of which the account sees "

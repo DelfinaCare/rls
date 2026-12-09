@@ -525,6 +525,30 @@ class TestProof(unittest.TestCase):
             ]
         )
 
+    def test_one_step_to_the_column_compares_it(self) -> None:
+        # authors grants exactly owner_id = <setting>; stating it again
+        # changes no result but lets Postgres estimate from the column.
+        exprs, warned = _resolve(
+            _library(
+                [policy.Policy.from_column("author", "owner_id", condition_arg=_OWNER)],
+                [
+                    policy.Policy.from_column("owner_id", condition_arg=_OWNER),
+                    policy.Policy.from_sqla(
+                        expr=lambda: sql.true(),
+                        condition_args=[],
+                        cmd=policy.Command.select,
+                        policy_type=policy.PolicyType.restrictive,
+                    ),
+                ],
+            )
+        )
+        self.assertEqual(
+            exprs["books"][0],
+            "(EXISTS (SELECT 1 FROM authors WHERE authors.id = books.author_id "
+            f"AND authors.owner_id = {_SETTING}))",
+        )
+        self.assertEqual([w for w in warned if " of Book " in w], [])
+
     def test_restrictive_select_policy_with_another_permissive_policy(
         self,
     ) -> None:

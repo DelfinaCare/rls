@@ -753,6 +753,11 @@ class _Plan:
     # The steps the inline subquery reads that this plan does not read
     # itself, in the path's order.
     unread: tuple[_Step, ...] = ()
+    # A one-step EXISTS that ends at the term's column also compares it with
+    # the value. The end table's policies already grant only those rows, so
+    # this changes no result, but it lets Postgres estimate the rows from the
+    # column (and use its index) instead of from the policies' ``OR``.
+    compares_end: bool = False
 
     @property
     def read_under_policies(self) -> frozenset[str]:
@@ -940,7 +945,8 @@ def _exists_plan(
     reasons = {
         raw.steps[i].table.fullname: unproven[i] for i in read[:-1] if i in unproven
     }
-    delegated_end = term.delegated and end == len(raw.steps) - 1
+    at_end = end == len(raw.steps) - 1
+    delegated_end = term.delegated and at_end
     unread = tuple(
         step
         for i, step in enumerate(raw.steps)
@@ -952,6 +958,7 @@ def _exists_plan(
         _Chain(raw.start, tuple(raw.steps[i] for i in read)),
         unproven=reasons,
         unread=unread,
+        compares_end=at_end and not term.delegated,
     )
 
 
@@ -984,10 +991,17 @@ def _expression(
             .exists()
         )
     elif plan.kind is _Kind.exists:
+        conditions = [steps[0].in_col == start]
+        if plan.compares_end:
+            assert condition_arg is not None
+            conditions.append(
+                typing.cast(sqlalchemy.Column, steps[-1].out_col)
+                == _value(condition_arg)
+            )
         expression = (
             sqlalchemy.select(sql.literal_column("1"))
             .select_from(_join(plan.chain))
-            .where(steps[0].in_col == start)
+            .where(*conditions)
             .exists()
         )
     else:
