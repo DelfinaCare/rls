@@ -74,6 +74,7 @@ calls a function that raises the error the inline subquery would (see
 """
 
 import dataclasses
+import dis
 import enum
 import hashlib
 import json
@@ -482,6 +483,24 @@ def _wraps_binds(element: typing.Any) -> bool:
     return any(getattr(t, "_has_bind_expression", True) for t in (type_, adapted))
 
 
+# Opcodes that test a Python truth value: ``and``, ``or``, ``not``, chained
+# comparisons and conditional expressions.
+_BRANCH_OPCODES = frozenset({"TO_BOOL", "UNARY_NOT"})
+
+
+def _branches(where: typing.Any) -> bool:
+    """Whether the code of ``where`` (not of functions it calls) tests the
+    truth of a value: SQLAlchemy expressions are not bools, so such a
+    ``where`` silently keeps only some of its conditions."""
+    code = getattr(where, "__code__", None)
+    if code is None:
+        return False
+    return any(
+        i.opname in _BRANCH_OPCODES or "JUMP_IF" in i.opname
+        for i in dis.get_instructions(code)
+    )
+
+
 def _constant_values(
     expr: elements.ColumnElement, table: sqlalchemy.Table
 ) -> tuple[str, frozenset[typing.Any]] | None:
@@ -535,6 +554,13 @@ def _compile_where(
     table = typing.cast(sqlalchemy.Table, mapper.local_table)
     values = [_value(arg) for arg in step.where_args]
     args = {id(value): arg for value, arg in zip(values, step.where_args, strict=True)}
+    if _branches(step.where):
+        raise error(
+            "its where uses Python's and, or, not, a chained comparison or "
+            "'if' (which keep only one of the conditions, since a SQL "
+            "expression is not a bool); combine conditions with &, | and ~, "
+            "or sqlalchemy.and_ and or_"
+        )
     try:
         result = step.where(mapper.class_, *values)
     except Exception as exc:

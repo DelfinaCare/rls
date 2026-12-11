@@ -291,8 +291,10 @@ class Step:
     (``lower``, ``upper``, ``coalesce``, ...): no subqueries, no other
     tables and no other SQL functions, since the policy may evaluate it in
     a view that reads its table without row level security.  Combine conditions
-    with ``&`` or ``sqlalchemy.and_``, not Python's ``and``, which silently
-    keeps only one of them.  Every ``where_args`` value must be used.
+    with ``&``, ``|`` and ``~`` (or ``sqlalchemy.and_`` and ``or_``), not
+    Python's ``and``, ``or``, ``not`` or chained comparisons, which silently
+    keep only one of them and are rejected.  Every ``where_args`` value must
+    be used.
     """
 
     __slots__ = ("relationship", "where", "where_args")

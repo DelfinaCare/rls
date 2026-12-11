@@ -103,6 +103,10 @@ class TestDeclarations(unittest.TestCase):
                 __rls_policies__: typing.ClassVar[list[typing.Any]] = [_admin()]
 
 
+def _first(a: typing.Any, b: typing.Any) -> typing.Any:
+    return a and b
+
+
 class TestValidation(unittest.TestCase):
     """A ``where`` can only read its own row's columns, literals and its
     ``where_args``: it may be evaluated in a view that bypasses RLS."""
@@ -115,15 +119,32 @@ class TestValidation(unittest.TestCase):
             policy.resolved_policies(Base.metadata)
 
     def test_python_and_drops_a_condition(self) -> None:
-        # ``a and b`` is a when a is a comparison of two different
-        # expressions (its bool() is False): the second condition is
-        # silently lost, which is caught as an unused where_arg.
-        self._assert_raises(
-            r"does not use where_args \['role'\].*'and'",
-            lambda book, owner, role: (
-                (book.author_id == owner) and (book.published == role)
+        """``a and b`` is ``a`` when ``bool(a)`` is False, as for a
+        comparison of two different expressions: the second condition would
+        be silently lost, whichever holds the where_args."""
+        for where, args in (
+            (
+                lambda book, owner: (book.author_id == owner) and book.published,
+                [test_paths._OWNER],
             ),
-            [test_paths._OWNER, _ROLE],
+            (lambda book: (book.published == True) and (book.id == 3), []),
+            (lambda book: (book.id != 3) or (book.published == True), []),
+            (lambda book: 1 < book.id < 3, []),
+            (lambda book: not book.published, []),
+            (lambda book: book.id == (3 if book.published else 4), []),
+        ):
+            with self.subTest(where=where):
+                self._assert_raises("Python's and, or, not", where, args)
+
+    def test_unused_where_arg(self) -> None:
+        """A where_arg a where does not use is a mistake (e.g. in a helper
+        that uses Python's 'and', whose code is not inspected)."""
+
+        def both(book: typing.Any, owner: typing.Any, role: typing.Any) -> typing.Any:
+            return _first(book.author_id == owner, book.published == role)
+
+        self._assert_raises(
+            r"does not use where_args \['role'\]", both, [test_paths._OWNER, _ROLE]
         )
 
     def test_python_bool(self) -> None:
