@@ -159,6 +159,13 @@ class TestValidation(unittest.TestCase):
             lambda book: sql.func.app.abs(book.id) == 1,
         )
 
+    def test_custom_operator(self) -> None:
+        self._assert_raises(
+            "custom operator",
+            lambda book: book.id.bool_op("OPERATOR(app.===)")(1),
+        )
+        self._assert_raises("custom operator", lambda book: book.id.op("@@@")(1) == 1)
+
     def test_callable_bind(self) -> None:
         self._assert_raises(
             "callable value",
@@ -348,6 +355,19 @@ class TestConditions(unittest.TestCase):
         self.assertIn("authors.role = 'editor'", books_view)
 
 
+class _Upper(sqlalchemy.types.TypeDecorator):
+    impl = sqlalchemy.String
+    cache_ok = True
+
+    def process_bind_param(self, value: typing.Any, dialect: typing.Any) -> typing.Any:
+        return value.upper()
+
+    def process_literal_param(
+        self, value: typing.Any, dialect: typing.Any
+    ) -> typing.Any:
+        return value.upper()
+
+
 def _where_id_equals(value: typing.Any) -> typing.Any:
     return lambda row: row.id == value
 
@@ -405,6 +425,15 @@ class TestImplication(unittest.TestCase):
                     _where_id_equals(book_value), _where_id_in([author_value])
                 )
                 self.assertEqual(len(warned), 1)
+
+    def test_values_compared_as_rendered(self) -> None:
+        """The same Python value in binds of different types can be
+        different SQL literals."""
+        _, warned = self._book(
+            lambda a: a.role == sqlalchemy.literal("editor", _Upper()),
+            lambda a: a.role.in_(["editor"]),
+        )
+        self.assertEqual(len(warned), 1)
 
     def test_no_condition_is_not_proven(self) -> None:
         _, warned = test_paths._resolve(

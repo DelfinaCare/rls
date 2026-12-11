@@ -427,9 +427,9 @@ class _Conjunct:
     for a condition on the session only); ``key`` is its SQL, by which
     conditions are compared.  ``values`` is ``(column, values)`` for
     ``column IN (constants)`` and ``column = constant``, which imply
-    ``column IN`` any superset of the values; each value is kept as its type
-    and ``repr``, so that only values that are surely the same compare
-    equal.  ``identity`` is ``(column,
+    ``column IN`` any superset of the values; each value is kept as the SQL
+    literal its bind renders, so that only values that are surely the same
+    compare equal.  ``identity`` is ``(column,
     condition_arg)`` for ``column = <context value>``."""
 
     expr: elements.ColumnElement
@@ -471,9 +471,24 @@ def _constant_values(
         values = [right.value]
     else:
         return None
-    # Compared by type and repr, not Python equality, which equates values
-    # that are different SQL literals (1 and True, 10**18 + 128 and 1e18).
-    return left.name, frozenset((type(v), repr(v)) for v in values)
+    # Compared by the SQL literal the bind renders, with its own type (a
+    # TypeDecorator or Enum mapping may render a value differently), not by
+    # Python equality, which equates different literals (1 and True,
+    # 10**18 + 128 and 1e18).  A value that cannot be rendered proves nothing.
+    try:
+        process = right.type.literal_processor(policy._POSTGRES_DIALECT)
+        if process is None:
+            return None
+        literals = frozenset(str(process(v)) for v in values)
+    except (
+        TypeError,
+        ValueError,
+        LookupError,
+        NotImplementedError,
+        sqlalchemy.exc.SQLAlchemyError,
+    ):
+        return None
+    return left.name, literals
 
 
 def _compile_where(
@@ -521,6 +536,16 @@ def _compile_where(
                     f"its where calls {element}; a where may only call "
                     f"{sorted(_ALLOWED_FUNCTIONS)}, unqualified"
                 )
+        elif any(
+            isinstance(getattr(element, name, None), operators.custom_op)
+            for name in ("operator", "modifier")
+        ):
+            # .op() and .bool_op() may name any operator, whose function can
+            # read anything.
+            raise error(
+                f"its where uses the custom operator {element}; a where may "
+                "only use SQLAlchemy's own operators"
+            )
         elif isinstance(element, elements.BindParameter) and (
             element.callable is not None
         ):
