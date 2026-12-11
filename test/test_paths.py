@@ -92,6 +92,7 @@ def _library(
         owner_id = sqlalchemy.Column(
             sqlalchemy.Integer, sqlalchemy.ForeignKey("users.id", **(owner_fk or {}))
         )
+        role = sqlalchemy.Column(sqlalchemy.String)
         owner = orm.relationship(User)
         __rls_policies__: typing.ClassVar[list[typing.Any]] = (
             [policy.Policy.from_column("owner", "id", condition_arg=_OWNER)]
@@ -105,6 +106,7 @@ def _library(
         author_id = sqlalchemy.Column(
             sqlalchemy.Integer, sqlalchemy.ForeignKey("authors.id")
         )
+        published = sqlalchemy.Column(sqlalchemy.Boolean)
         author = orm.relationship(Author)
         __rls_policies__ = book_policies
 
@@ -758,7 +760,7 @@ class TestProof(unittest.TestCase):
                     cmd=policy.Command.all,
                 )
             ],
-            "has no permissive from_column or delegated_access",
+            "has no permissive from_column, from_row or delegated_access",
         )
 
     def test_role_scoped_path_policy(self) -> None:
@@ -791,27 +793,27 @@ class TestProof(unittest.TestCase):
                     "owner", "id", condition_arg=_OWNER, cmd=policy.Command.update
                 )
             ],
-            "has no permissive from_column or delegated_access",
+            "has no permissive from_column, from_row or delegated_access",
         )
 
     def test_other_context_value(self) -> None:
         other = policy.ConditionArg(comparator_name="other_id", type=sqlalchemy.Integer)
         self._assert_unproven(
             [policy.Policy.from_column("owner", "id", condition_arg=other)],
-            "has no permissive from_column or delegated_access",
+            "has no permissive from_column, from_row or delegated_access",
         )
 
     def test_other_cast(self) -> None:
         text = policy.ConditionArg(comparator_name="owner_id", type=sqlalchemy.String)
         self._assert_unproven(
             [policy.Policy.from_column("owner", "id", condition_arg=text)],
-            "has no permissive from_column or delegated_access",
+            "has no permissive from_column, from_row or delegated_access",
         )
 
     def test_other_rest_of_the_path(self) -> None:
         self._assert_unproven(
             [policy.Policy.from_column("id", condition_arg=_OWNER)],
-            "has no permissive from_column or delegated_access",
+            "has no permissive from_column, from_row or delegated_access",
         )
 
     def test_role_scoped_policies_may_rely_on_proofs(self) -> None:
@@ -880,7 +882,8 @@ class TestProof(unittest.TestCase):
             ],
         )
         self.assertIn(
-            "'links' has no permissive from_column or delegated_access", warned[0]
+            "'links' has no permissive from_column, from_row or delegated_access",
+            warned[0],
         )
 
 
@@ -1333,7 +1336,7 @@ class TestDelegation(unittest.TestCase):
         policy.resolved_policies(Base.metadata)
 
     def test_declaration_errors(self) -> None:
-        with self.assertRaisesRegex(TypeError, "at least the name of a column"):
+        with self.assertRaisesRegex(TypeError, "the name of a column last"):
             policy.Policy.from_column(condition_arg=_OWNER)
         with self.assertRaisesRegex(TypeError, "at least one relationship"):
             policy.Policy.delegated_access()

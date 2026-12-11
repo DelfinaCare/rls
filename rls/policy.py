@@ -272,6 +272,102 @@ class ConditionArg(pydantic.BaseModel):
         return value
 
 
+class Step:
+    """One position of the path of ``Policy.from_column``,
+    ``Policy.from_row`` or ``Policy.delegated_access``, with a condition on
+    the row it reaches.
+
+    ``Step("practice", where=lambda Practice: Practice.approved)`` follows
+    the relationship ``practice`` and requires the practice it leads to to
+    be approved.  ``where`` is called with the mapped class of that row's
+    model, followed by the values of ``where_args`` (as in
+    ``Policy.from_sqla``), and returns a SQLAlchemy boolean expression.
+    Without a relationship (``Step(where=...)``), only allowed first, the
+    condition is on the policy's own row.
+
+    The expression may only compare columns of that row's table, literals
+    and the ``where_args`` (``==``, ``!=``, ``<``, ..., ``is_``, ``in_``),
+    with ``lower``, ``upper``, ``length`` and ``coalesce``, combined with
+    ``&``, ``|`` and ``~``, since the policy may evaluate it in a view that
+    reads its table without row level security; see the README for the
+    full list.  Python's ``and``, ``or`` and ``not`` on SQL comparisons
+    raise.  Every ``where_args`` value must be used.
+    """
+
+    __slots__ = ("relationship", "where", "where_args")
+
+    def __init__(
+        self,
+        relationship: str | None = None,
+        *,
+        where: typing.Callable[..., elements.ColumnElement] | None = None,
+        where_args: abc.Sequence[ConditionArg] = (),
+    ) -> None:
+        if relationship is not None and not isinstance(relationship, str):
+            raise TypeError("the relationship of a Step must be a name")
+        if where is None:
+            if relationship is None:
+                raise TypeError("a Step without a relationship needs a where")
+            if where_args:
+                raise TypeError("where_args needs a where")
+        elif not callable(where):
+            raise TypeError("where must be a callable returning an expression")
+        args = tuple(where_args)
+        if not all(isinstance(arg, ConditionArg) for arg in args):
+            raise TypeError("where_args must be ConditionArg objects")
+        if where is not None:
+            _check_arity(where, 1 + len(args), "where (the row, then where_args)")
+        self.relationship = relationship
+        self.where = where
+        self.where_args = args
+
+    def __repr__(self) -> str:
+        return f"Step({self.relationship!r}, where={self.where!r})"
+
+
+def _check_arity(function: typing.Callable[..., typing.Any], count: int, what: str):
+    parameters = inspect.signature(function).parameters.values()
+    if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in parameters):
+        return
+    if len(parameters) != count:
+        raise TypeError(
+            f"{what} takes {count} argument{'s' if count != 1 else ''}, "
+            f"got a callable taking {len(parameters)}"
+        )
+
+
+def _split_path(
+    items: abc.Sequence[str | Step], what: str
+) -> tuple[tuple[str, ...], tuple[tuple[Step, ...], ...]]:
+    """Relationship names and, for each position of the path (the policy's
+    own row, then the row each relationship leads to), the ``Step``
+    conditions on it."""
+    names: list[str] = []
+    filters: list[list[Step]] = [[]]
+    for index, item in enumerate(items):
+        if isinstance(item, Step):
+            if item.relationship is None:
+                if index != 0:
+                    raise TypeError(
+                        f"{what}: a Step without a relationship (a condition on "
+                        "the policy's own row) is only allowed first"
+                    )
+                filters[0].append(item)
+                continue
+            names.append(item.relationship)
+            filters.append([item] if item.where is not None else [])
+        elif isinstance(item, str):
+            names.append(item)
+            filters.append([])
+        else:
+            raise TypeError(
+                f"{what}: the path holds relationship names and Steps, not {item!r}"
+            )
+    if not any(filters):
+        return tuple(names), ()
+    return tuple(names), tuple(tuple(f) for f in filters)
+
+
 def _wrap_rls_value_setting(
     value_name: str,
     value_type: type[sql.sqltypes.TypeEngine] | sql.sqltypes.TypeEngine,
@@ -487,7 +583,7 @@ class Policy(pydantic.BaseModel):
     @classmethod
     def from_column(
         cls,
-        *path_to_column: str,
+        *path_to_column: str | Step,
         condition_arg: ConditionArg,
         cmd: Command = Command.all,
         name: str | None = None,
@@ -507,6 +603,10 @@ class Policy(pydantic.BaseModel):
         compares a column of the row itself: ``from_column("id",
         condition_arg=account_id)``.
 
+        A relationship can be given as a ``Step`` with a ``where`` condition
+        on the row it leads to, and the path can start with a ``Step``
+        without a relationship, a condition on the policy's own row.
+
         It grants what the ``EXISTS`` subquery you would write by hand
         grants, reading every table on the way under its own policies.
         With the default ``strategy="auto"``, the library writes the
@@ -518,14 +618,80 @@ class Policy(pydantic.BaseModel):
         """
         from rls import paths
 
-        if not path_to_column:
-            raise TypeError("from_column needs at least the name of a column")
+        if not path_to_column or not isinstance(path_to_column[-1], str):
+            raise TypeError("from_column needs the name of a column last")
         if isinstance(roles, str):
             raise TypeError("roles must be a sequence of role names, not a string")
+        path, filters = _split_path(path_to_column[:-1], "from_column")
         return paths.ColumnPolicy(
-            path=tuple(path_to_column[:-1]),
+            path=path,
+            filters=filters,
             column=path_to_column[-1],
             condition_arg=condition_arg,
+            cmd=cmd,
+            base_name=name,
+            allow_bypass_rls=allow_bypass_rls,
+            policy_type=policy_type,
+            roles=tuple(roles) if roles is not None else None,
+            strategy=paths.Strategy(strategy),
+        )
+
+    @classmethod
+    def from_row(
+        cls,
+        *path: str | Step,
+        where: typing.Callable[..., elements.ColumnElement],
+        where_args: abc.Sequence[ConditionArg] = (),
+        cmd: Command = Command.all,
+        name: str | None = None,
+        allow_bypass_rls: bool = True,
+        policy_type: PolicyType = PolicyType.permissive,
+        roles: abc.Sequence[str] | None = None,
+        strategy: str = "auto",
+    ) -> DeferredPolicy:
+        """Declare a policy that grants a row when a path of relationships
+        leads from it to a row for which ``where`` holds.
+
+        ``path`` is a path as in ``from_column``, without the column.
+        ``where`` is called with the mapped class of the model the path
+        leads to (the policy's own model without a path) and the values of
+        ``where_args``, and returns a SQLAlchemy boolean expression, with
+        the restrictions of ``Step``'s ``where``::
+
+            # Admins can read every row.
+            Policy.from_row(
+                where=lambda _, provider_type: provider_type == "admin",
+                where_args=[provider_type],
+                cmd=Command.select,
+            )
+            # Practice admins can manage the practice.
+            Policy.from_row(
+                "provider_practices",
+                where=lambda ProviderPractice, provider_id: (
+                    (ProviderPractice.provider_id == provider_id)
+                    & (ProviderPractice.role == "practice_admin")
+                ),
+                where_args=[provider_id],
+            )
+
+        ``from_column(*path, "column", condition_arg=arg)`` is the same as
+        ``from_row(*path, where=lambda Model, arg: Model.column == arg,
+        where_args=[arg])``, and is written the same way.
+
+        The remaining arguments behave as in ``from_column``; ``name``
+        defaults to ``<policy_type>_<path>_where_<where_args>_<cmd>``.
+        """
+        from rls import paths
+
+        if isinstance(roles, str):
+            raise TypeError("roles must be a sequence of role names, not a string")
+        end = Step(where=where, where_args=where_args)
+        names, filters = _split_path(path, "from_row")
+        filters = filters or tuple(() for _ in range(len(names) + 1))
+        filters = (*filters[:-1], (*filters[-1], end))
+        return paths.RowPolicy(
+            path=names,
+            filters=filters,
             cmd=cmd,
             base_name=name,
             allow_bypass_rls=allow_bypass_rls,
@@ -571,7 +737,7 @@ class Policy(pydantic.BaseModel):
     @classmethod
     def delegated_access(
         cls,
-        *path_to_table: str,
+        *path_to_table: str | Step,
         via: DeferredPolicy | None = None,
         cmd: Command = Command.all,
         name: str | None = None,
@@ -584,7 +750,8 @@ class Policy(pydantic.BaseModel):
         """Declare a policy that grants a row when a path of relationships
         leads from it to a row the session can see.
 
-        ``path_to_table`` names relationships, as in ``from_column``.
+        ``path_to_table`` names relationships, or gives ``Step`` objects, as
+        in ``from_column``.
         Without ``via``, a row is accessible when it is related to a row
         that any of the related model's ``SELECT`` policies grants.
 
@@ -612,19 +779,23 @@ class Policy(pydantic.BaseModel):
         """
         from rls import paths
 
-        if not path_to_table:
+        path, filters = _split_path(path_to_table, "delegated_access")
+        if not path:
             raise TypeError("delegated_access needs at least one relationship")
         if isinstance(roles, str):
             raise TypeError("roles must be a sequence of role names, not a string")
         if via is not None and not isinstance(via, paths._PathPolicy):
             raise TypeError(
-                "via must be a policy declared with Policy.from_column or "
-                "Policy.delegated_access"
+                "via must be a policy declared with Policy.from_column, "
+                "Policy.from_row or Policy.delegated_access"
             )
         if via is not None and link_policies:
             raise ValueError("link_policies cannot be combined with via")
+        if filters and link_policies:
+            raise ValueError("link_policies cannot be combined with Step conditions")
         return paths.DelegatedPolicy(
-            path=tuple(path_to_table),
+            path=path,
+            filters=filters,
             via=via,
             cmd=cmd,
             base_name=name,

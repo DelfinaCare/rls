@@ -362,6 +362,69 @@ class RestrictedViaEquivalenceTests(_Equivalence):
     expected_views = 2
 
 
+class RowAdminOneStepEquivalenceTests(_Equivalence):
+    """As OneStepEquivalenceTests, with an admin policy on every table
+    written with from_row: it is the note's too, for every command, so it
+    no longer keeps practice from granting exactly the rest of the path."""
+
+    options = path_models.Options(admin_row=True, restrict_practices=True)
+    expected_views = 2
+
+    def test_hidden_practice_stays_hidden(self) -> None:
+        self.assertEqual(self.auto["provider 1"]["note read"], [(1,), (2,), (3,), (6,)])
+        self.assertEqual(len(self.auto["admin"]["note update"]), 9)
+
+
+class RowAdminDelegationEquivalenceTests(_Equivalence):
+    """With admin policies written with from_row, the delegation to patient
+    is expanded, the admin policy left out since notes have it too."""
+
+    options = path_models.Options(notes="delegated", admin_row=True)
+    expected_views = 3
+
+
+class ConditionsEquivalenceTests(_Equivalence):
+    """Paths with Step and from_row conditions: on the membership, on the
+    practice, on the session, on the note itself, and on the last row."""
+
+    options = path_models.Options(notes="conditions")
+    expected_views = 7
+
+    def test_expected_rows(self) -> None:
+        # Provider 1 leads practice 1 (patients 1, 2 and 5): notes 1, 2, 3
+        # and 6, and is at approved practice 2 (patient 3: note 4).  The
+        # notes shared with provider 1 by delegation: 2 and 6.
+        self.assertEqual(
+            self.auto["provider 1"]["note read"], [(1,), (2,), (3,), (4,), (6,)]
+        )
+        # Provider 3 leads practice 3, which is not approved: patient 4's
+        # note 5; and guides patients 1 and 2: their shared note 2.
+        self.assertEqual(self.auto["provider 3"]["note read"], [(2,), (5,)])
+        # Provider 2 is an assistant at practice 2: patient 3's note 4.
+        self.assertEqual(self.auto["provider 2"]["note read"], [(4,)])
+        # Patient 5 is archived, but owns note 6.
+        self.assertEqual(self.auto["patient 5"]["note read"], [(6,)])
+
+
+class ConditionsRestrictedEquivalenceTests(_Equivalence):
+    """The conditions with a restrictive policy on practice and from_row
+    admin policies: paths through practice stop there when the conditions
+    after it allow, and stay inline otherwise."""
+
+    options = path_models.Options(
+        notes="conditions", admin_row=True, restrict_practices=True
+    )
+    expected_views = 3
+
+
+class ConditionsRestrictedAccountsEquivalenceTests(_Equivalence):
+    """A restrictive policy on patient keeps it in the paths that read it,
+    conditions included."""
+
+    options = path_models.Options(notes="conditions", restrict_accounts=True)
+    expected_views = 2
+
+
 class PatientSideTests(unittest.TestCase):
     """Patients see their practices' providers: the policies read each
     other's tables in a cycle, which only views whose owner bypasses RLS
