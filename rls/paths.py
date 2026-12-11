@@ -567,6 +567,16 @@ def _compile_where(
                 f"its where uses the custom operator {element}; a where may "
                 "only use SQLAlchemy's own operators"
             )
+        elif isinstance(element, elements.BindParameter) and getattr(
+            element.type, "_has_bind_expression", True
+        ):
+            # Compiling the bind wraps it in its type's bind_expression,
+            # which this walk does not see and could read other tables.
+            raise error(
+                f"its where has a bind parameter ({element.key}) of type "
+                f"{element.type!r}, which wraps it in SQL (bind_expression); "
+                "use a type without one"
+            )
         elif isinstance(element, elements.BindParameter) and (
             element.callable is not None
         ):

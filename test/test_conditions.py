@@ -166,6 +166,19 @@ class TestValidation(unittest.TestCase):
         )
         self._assert_raises("custom operator", lambda book: book.id.op("@@@")(1) == 1)
 
+    def test_bind_expression(self) -> None:
+        """A type's bind_expression is only added when the bind is
+        compiled, so it is not checked like the rest: it could read another
+        table, from a view that bypasses its policies."""
+        self._assert_raises(
+            "bind_expression",
+            lambda book: book.id == sqlalchemy.literal(1, _OtherTableId()),
+        )
+        self._assert_raises(
+            "bind_expression",
+            lambda book: book.published == sqlalchemy.literal("x", _UpperInSql()),
+        )
+
     def test_callable_bind(self) -> None:
         self._assert_raises(
             "callable value",
@@ -376,6 +389,19 @@ class _UpperInSql(sqlalchemy.types.TypeDecorator):
         return sql.func.upper(bindvalue)
 
 
+class _OtherTableId(sqlalchemy.types.TypeDecorator):
+    impl = sqlalchemy.Integer
+    cache_ok = True
+
+    def bind_expression(self, bindvalue: typing.Any) -> typing.Any:
+        users = sql.table("users", sql.column("id"))
+        return (
+            sqlalchemy.select(users.c.id)
+            .where(users.c.id == bindvalue)
+            .scalar_subquery()
+        )
+
+
 def _where_id_equals(value: typing.Any) -> typing.Any:
     return lambda row: row.id == value
 
@@ -439,15 +465,6 @@ class TestImplication(unittest.TestCase):
         different SQL literals."""
         _, warned = self._book(
             lambda a: a.role == sqlalchemy.literal("editor", _Upper()),
-            lambda a: a.role.in_(["editor"]),
-        )
-        self.assertEqual(len(warned), 1)
-
-    def test_bind_expression_is_not_compared(self) -> None:
-        """A type that wraps its binds in SQL compares other values than
-        its literals show."""
-        _, warned = self._book(
-            lambda a: a.role == sqlalchemy.literal("editor", _UpperInSql()),
             lambda a: a.role.in_(["editor"]),
         )
         self.assertEqual(len(warned), 1)
