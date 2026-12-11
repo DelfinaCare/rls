@@ -474,7 +474,6 @@ def _constant_values(
     # Compared by type and repr, not Python equality, which equates values
     # that are different SQL literals (1 and True, 10**18 + 128 and 1e18).
     return left.name, frozenset((type(v), repr(v)) for v in values)
-    return None
 
 
 def _compile_where(
