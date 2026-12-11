@@ -427,7 +427,9 @@ class _Conjunct:
     for a condition on the session only); ``key`` is its SQL, by which
     conditions are compared.  ``values`` is ``(column, values)`` for
     ``column IN (constants)`` and ``column = constant``, which imply
-    ``column IN`` any superset of the values.  ``identity`` is ``(column,
+    ``column IN`` any superset of the values; each value is kept as its type
+    and ``repr``, so that only values that are surely the same compare
+    equal.  ``identity`` is ``(column,
     condition_arg)`` for ``column = <context value>``."""
 
     expr: elements.ColumnElement
@@ -461,13 +463,17 @@ def _constant_values(
         return None
     if not isinstance(right, elements.BindParameter):
         return None
-    try:
-        if expr.operator is operators.in_op and right.expanding:
-            return left.name, frozenset(right.value or ())
-        if expr.operator is operators.eq and not right.expanding:
-            return left.name, frozenset([right.value])
-    except TypeError:
+    if right.callable is not None:
         return None
+    if expr.operator is operators.in_op and right.expanding:
+        values = list(right.value or ())
+    elif expr.operator is operators.eq and not right.expanding:
+        values = [right.value]
+    else:
+        return None
+    # Compared by type and repr, not Python equality, which equates values
+    # that are different SQL literals (1 and True, 10**18 + 128 and 1e18).
+    return left.name, frozenset((type(v), repr(v)) for v in values)
     return None
 
 

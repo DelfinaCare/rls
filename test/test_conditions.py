@@ -348,6 +348,14 @@ class TestConditions(unittest.TestCase):
         self.assertIn("authors.role = 'editor'", books_view)
 
 
+def _where_id_equals(value: typing.Any) -> typing.Any:
+    return lambda row: row.id == value
+
+
+def _where_id_in(values: list[typing.Any]) -> typing.Any:
+    return lambda row: row.id.in_(values)
+
+
 class TestImplication(unittest.TestCase):
     """A table is proven by a policy whose conditions the path's imply."""
 
@@ -384,6 +392,19 @@ class TestImplication(unittest.TestCase):
         [warning] = warned
         self.assertIn("with conditions the path's imply", warning)
         self.assertIn("authors.role IN ('editor', 'writer')", exprs["books"][0])
+
+    def test_values_compared_by_type(self) -> None:
+        """Python equates 1e18 + 128 and its float, and 1 and True, which
+        are different SQL literals: neither proves the other."""
+        for book_value, author_value in (
+            (1.0000000000000001e18, 1000000000000000128),
+            (True, 1),
+        ):
+            with self.subTest(book_value=book_value):
+                _, warned = self._book(
+                    _where_id_equals(book_value), _where_id_in([author_value])
+                )
+                self.assertEqual(len(warned), 1)
 
     def test_no_condition_is_not_proven(self) -> None:
         _, warned = test_paths._resolve(
