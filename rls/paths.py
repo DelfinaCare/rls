@@ -527,7 +527,7 @@ def _policy_terms(
     table whose policies allow ``bypass_rls`` is then not expanded, since
     its rows are visible in ``bypass_rls`` sessions whatever its paths."""
     if isinstance(p, ColumnPolicy):
-        return [_Term(p.path, p.column, p.condition_arg)]
+        return [_Term(p.path, p._column(mapper), p.condition_arg)]
     if isinstance(p, DelegatedPolicy):
         memo = _memo(mapper) if memo is None else memo
         bypass = allow_bypass_rls and p.allow_bypass_rls
@@ -1094,7 +1094,7 @@ class _PathPolicy(policy.DeferredPolicy):
     ) -> list[_Term]:
         raise NotImplementedError
 
-    def _default_name(self) -> list[str]:
+    def _default_name(self, mapper: orm.Mapper) -> list[str]:
         raise NotImplementedError
 
     def _validate(self, mapper: orm.Mapper) -> None:
@@ -1138,7 +1138,7 @@ class _PathPolicy(policy.DeferredPolicy):
                 stacklevel=2,
             )
         name = self.base_name or "_".join(
-            [self.policy_type.value, *self._default_name(), self.cmd.value]
+            [self.policy_type.value, *self._default_name(mapper), self.cmd.value]
         )
         resolved = policy.Policy.from_sqla(
             expr=lambda: sqlalchemy.or_(
@@ -1187,22 +1187,39 @@ class _PathPolicy(policy.DeferredPolicy):
 
 
 class ColumnPolicy(_PathPolicy):
-    """A policy declared with ``Policy.from_column``."""
+    """A policy declared with ``Policy.from_column`` (or
+    ``Policy.from_primary_key``, whose ``column`` is None: the primary key
+    of the model, known once it is mapped)."""
 
-    column: str
+    column: str | None
     condition_arg: policy.ConditionArg
 
     @property
     def label(self) -> str:
+        if self.column is None:
+            return "for the primary key"
         return f"for column {[*self.path, self.column]!r}"
+
+    def _column(self, mapper: orm.Mapper) -> str:
+        if self.column is not None:
+            return self.column
+        table = typing.cast(sqlalchemy.Table, mapper.local_table)
+        keys = list(table.primary_key.columns)
+        if len(keys) != 1:
+            raise self._error(
+                mapper,
+                f"{table.fullname!r} has no single-column primary key; name "
+                "the column with from_column",
+            )
+        return keys[0].name
 
     def _terms(
         self, mapper: orm.Mapper, memo: _Memo, allow_bypass_rls: bool = True
     ) -> list[_Term]:
-        return [_Term(self.path, self.column, self.condition_arg)]
+        return [_Term(self.path, self._column(mapper), self.condition_arg)]
 
-    def _default_name(self) -> list[str]:
-        return [*self.path, self.column, self.condition_arg.comparator_name]
+    def _default_name(self, mapper: orm.Mapper) -> list[str]:
+        return [*self.path, self._column(mapper), self.condition_arg.comparator_name]
 
 
 class DelegatedPolicy(_PathPolicy):
@@ -1219,10 +1236,14 @@ class DelegatedPolicy(_PathPolicy):
     def comparator_names(self) -> tuple[str, ...]:
         return self.via.comparator_names if self.via is not None else ()
 
-    def _default_name(self) -> list[str]:
+    def _default_name(self, mapper: orm.Mapper) -> list[str]:
         if self.via is None:
             return [*self.path]
-        return [*self.path, "via", *self.via._default_name()]
+        return [
+            *self.path,
+            "via",
+            *self.via._default_name(self._end_mapper(mapper)),
+        ]
 
     def _plans(self, mapper: orm.Mapper) -> list[_Plan]:
         # Full delegation is expanded only when that pays: if a term would

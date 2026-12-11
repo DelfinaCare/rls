@@ -535,6 +535,40 @@ class Policy(pydantic.BaseModel):
         )
 
     @classmethod
+    def from_primary_key(
+        cls,
+        condition_arg: ConditionArg,
+        cmd: Command = Command.all,
+        name: str | None = None,
+        allow_bypass_rls: bool = True,
+        policy_type: PolicyType = PolicyType.permissive,
+        roles: abc.Sequence[str] | None = None,
+        strategy: str = "auto",
+    ) -> DeferredPolicy:
+        """Declare a policy that grants the row whose primary key equals the
+        ``condition_arg`` context value: ``from_column`` with the model's
+        primary key column, which must be a single column.
+
+        It writes the same SQL, under the same default name, as
+        ``from_column("<primary key>", condition_arg=condition_arg)``.
+        """
+        from rls import paths
+
+        if isinstance(roles, str):
+            raise TypeError("roles must be a sequence of role names, not a string")
+        return paths.ColumnPolicy(
+            path=(),
+            column=None,
+            condition_arg=condition_arg,
+            cmd=cmd,
+            base_name=name,
+            allow_bypass_rls=allow_bypass_rls,
+            policy_type=policy_type,
+            roles=tuple(roles) if roles is not None else None,
+            strategy=paths.Strategy(strategy),
+        )
+
+    @classmethod
     def delegated_access(
         cls,
         *path_to_table: str,

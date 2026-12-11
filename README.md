@@ -204,7 +204,7 @@ The relationships are only known once SQLAlchemy has configured the mappers, so 
 
 A policy means what the `EXISTS` subquery you would write by hand means: every table on the path is read under its own policies. `strategy="inline"` writes exactly that.
 
-- **`from_column`**: the path leads to a row whose column equals the context value, and every table on the way is visible to the session. `from_column("patient", "practice", "providers", "id", ...)` only reaches patients, practices and providers the session can see.
+- **`from_column`**: the path leads to a row whose column equals the context value, and every table on the way is visible to the session. `from_column("patient", "practice", "providers", "id", ...)` only reaches patients, practices and providers the session can see. `from_primary_key(arg)` is a shorthand for `from_column("<primary key>", condition_arg=arg)` on a model with a single-column primary key: it writes the same SQL under the same default name.
 - **`delegated_access` without `via`**: the path leads to a row that one of the related table's `SELECT` policies grants, whatever kind of policy it is, including `from_sqla` and `ExternalPolicy`. A book with `delegated_access("author")` is accessible exactly when its author is. The related model must declare `__rls_policies__`, or every related row would grant access, which raises a `ValueError`.
 - **`delegated_access` with `via`**: `via` is one of the related model's own `from_column` or `delegated_access` policies, passed as the object it lists in `__rls_policies__`. The paths are joined: `delegated_access("patient", via=Patient.by_practice)` means `from_column("patient", "practice", "providers", "id", ...)`, so it also requires the patient to be visible (under all of its policies, restrictive ones included). Only that policy's path counts: the related table's other policies (an admin policy, the patient's own access) grant nothing here. `via` must be a permissive `SELECT` or `ALL` policy declared on the related model, for at least the roles of the policy using it. Its own bypass clause is not delegated; the policy has its own. A `via` can itself be a `delegated_access`, so rules compose across several levels.
 
@@ -333,11 +333,11 @@ Two things depend on a view's owner:
 - association tables without a mapped class, whose policies can only be declared with `register.table_policies`;
 - a SQL function instead of a view for paths that reach at most one row per session, which plans faster still.
 
-##### Migrating from from_relationship, from_path and from_primary_key
+##### Migrating from from_relationship and from_path
 
 | Before | Now |
 |---|---|
-| `from_primary_key(arg)` | `from_column("id", condition_arg=arg)` (name the key column) |
+| `from_primary_key(arg)` | unchanged: `from_primary_key(arg)`, now the same as `from_column("<primary key>", condition_arg=arg)` |
 | `from_path(condition_arg=arg, column="owner_id")` | `from_column("owner_id", condition_arg=arg)` |
 | `from_path("a", "b", condition_arg=arg)` | `from_column("a", "b", "id", condition_arg=arg)` |
 | `from_path("a", "b", condition_arg=arg, column="c")` | `from_column("a", "b", "c", condition_arg=arg)` |
