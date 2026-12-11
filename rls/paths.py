@@ -1211,7 +1211,7 @@ class ColumnPolicy(_PathPolicy):
                 f"{table.fullname!r} has no single-column primary key; name "
                 "the column with from_column",
             )
-        return keys[0].name
+        return keys[0].key
 
     def _terms(
         self, mapper: orm.Mapper, memo: _Memo, allow_bypass_rls: bool = True

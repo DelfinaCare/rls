@@ -175,6 +175,30 @@ class TestStrategy(unittest.TestCase):
         self.assertEqual(notes, [f"notes.owner_id = {_SETTING}"])
         self.assertTrue(names[0].startswith("permissive_id_owner_id_all_"), names)
 
+    def test_from_primary_key_with_a_column_named_apart_from_its_key(
+        self,
+    ) -> None:
+        """from_column names a column by its key in the table's columns,
+        which key= sets apart from its name in SQL."""
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base)
+
+        class User(Base):
+            __tablename__ = "users"
+            id = sqlalchemy.Column(
+                "user_pk", sqlalchemy.Integer, primary_key=True, key="pk"
+            )
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                policy.Policy.from_primary_key(_OWNER)
+            ]
+
+        Base.models = (User,)  # type: ignore[attr-defined]
+        exprs, _ = _resolve(Base)
+        self.assertEqual(exprs["users"], [f"users.user_pk = {_SETTING}"])
+
     def test_from_primary_key_needs_a_single_column_key(self) -> None:
         Base = self._users(policy.Policy.from_primary_key(_OWNER), composite=True)
         with self.assertRaisesRegex(ValueError, "no single-column primary key"):
