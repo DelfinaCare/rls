@@ -131,9 +131,15 @@ class TestValidation(unittest.TestCase):
             (lambda book: (book.id != 3) or (book.published == True), []),
             (lambda book: 1 < book.id < 3, []),
             (lambda book: not book.published, []),
+            (lambda book: (book.id == 3) if book.published else sql.false(), []),
+            (lambda book: sql.true() if book.published else (book.id == 3), []),
         ):
             with self.subTest(where=where):
-                self._assert_raises("Python's and, or, not|Python bool", where, args)
+                self._assert_raises(
+                    "Python's and, or, not|Python bool|is not defined in a where",
+                    where,
+                    args,
+                )
 
     def test_python_and_in_a_helper(self) -> None:
         def both(book: typing.Any, owner: typing.Any, role: typing.Any) -> typing.Any:

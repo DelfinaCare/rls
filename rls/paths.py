@@ -494,8 +494,9 @@ def _wraps_binds(element: typing.Any) -> bool:
 
 
 # While a ``where`` runs, testing the truth of an ``==`` or ``!=`` SQL
-# expression raises (other SQL expressions always do): ``a and b``, ``not
-# a`` or ``a == b == c`` would otherwise silently keep only one condition.
+# expression or of a mapped attribute raises (other SQL expressions always
+# do): ``a and b``, ``not a``, ``a == b == c`` or ``x if row.flag else y``
+# would otherwise silently keep only one condition.
 _TESTING_WHERE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "rls_testing_where", default=False
 )
@@ -513,6 +514,21 @@ def _guarded_bool(self: elements.BinaryExpression) -> bool:
 
 
 elements.BinaryExpression.__bool__ = _guarded_bool  # type: ignore[method-assign]
+
+
+def _guarded_attribute_bool(self: typing.Any) -> bool:
+    # A mapped attribute (row.flag in a where, which gets the mapped class)
+    # is otherwise always true, so "x if row.flag else y" keeps only x.
+    if _TESTING_WHERE.get():
+        raise TypeError(
+            f"the truth of {self} is not defined in a where: it is a column, "
+            "not a row's value (write the condition in SQL, e.g. "
+            "(row.flag & x) | (~row.flag & y))"
+        )
+    return True
+
+
+orm.attributes.QueryableAttribute.__bool__ = _guarded_attribute_bool  # type: ignore[attr-defined]
 
 
 def _constant_values(
