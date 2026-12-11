@@ -277,7 +277,7 @@ class Step:
     ``Policy.from_row`` or ``Policy.delegated_access``, with a condition on
     the row it reaches.
 
-    ``Step("practice", where=lambda practice: practice.approved)`` follows
+    ``Step("practice", where=lambda Practice: Practice.approved)`` follows
     the relationship ``practice`` and requires the practice it leads to to
     be approved.  ``where`` is called with the mapped class of that row's
     model, followed by the values of ``where_args`` (as in
@@ -660,20 +660,22 @@ class Policy(pydantic.BaseModel):
 
             # Admins can read every row.
             Policy.from_row(
-                where=lambda _row, provider_type: provider_type == "admin",
+                where=lambda _, provider_type: provider_type == "admin",
                 where_args=[provider_type],
                 cmd=Command.select,
             )
             # Practice admins can manage the practice.
             Policy.from_row(
                 "provider_practices",
-                where=lambda pp, provider_id: (pp.provider_id == provider_id)
-                & (pp.role == "practice_admin"),
+                where=lambda ProviderPractice, provider_id: (
+                    (ProviderPractice.provider_id == provider_id)
+                    & (ProviderPractice.role == "practice_admin")
+                ),
                 where_args=[provider_id],
             )
 
         ``from_column(*path, "column", condition_arg=arg)`` is the same as
-        ``from_row(*path, where=lambda row, arg: row.column == arg,
+        ``from_row(*path, where=lambda Model, arg: Model.column == arg,
         where_args=[arg])``, and is written the same way.
 
         The remaining arguments behave as in ``from_column``; ``name``

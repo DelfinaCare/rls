@@ -216,7 +216,7 @@ class Note(Base):
     __rls_policies__ = [
         # Admins see every note: depends only on the session.
         Policy.from_row(
-            where=lambda _note, provider_type: provider_type == "admin",
+            where=lambda _, provider_type: provider_type == "admin",
             where_args=[provider_type],
             cmd=Command.select,
         ),
@@ -226,8 +226,9 @@ class Note(Base):
             "patient",
             "practice",
             "memberships",
-            where=lambda pp, provider_id: (
-                (pp.provider_id == provider_id) & (pp.role == "lead")
+            where=lambda ProviderPractice, provider_id: (
+                (ProviderPractice.provider_id == provider_id)
+                & (ProviderPractice.role == "lead")
             ),
             where_args=[provider_id],
         ),
@@ -236,11 +237,11 @@ class Note(Base):
         # the practice.
         Policy.from_column(
             Step(
-                where=lambda _note, provider_type: provider_type == "provider",
+                where=lambda _, provider_type: provider_type == "provider",
                 where_args=[provider_type],
             ),
             "patient",
-            Step("practice", where=lambda practice: practice.approved),
+            Step("practice", where=lambda Practice: Practice.approved),
             "providers",
             "id",
             condition_arg=provider_id,
@@ -249,7 +250,7 @@ class Note(Base):
         # Guides see the shared notes of their patients: a condition on the
         # note itself.
         Policy.delegated_access(
-            Step(where=lambda note: note.kind == "shared"),
+            Step(where=lambda Note: Note.kind == "shared"),
             "patient",
             via=Patient.by_guide,
         ),
@@ -258,10 +259,10 @@ class Note(Base):
 
 - **`where`** is called with the mapped class of the row it applies to (the model the relationship before it leads to; the policy's own model for a leading `Step(where=...)` or a `from_row` without relationships), then the values of `where_args`, and returns a SQLAlchemy boolean expression. It is kept to SQL whose meaning is known and that reads only that row and the session, since it may be evaluated in a view that reads the table without row level security:
   - **conditions**: `&`, `|` and `~` (or `sqlalchemy.and_`, `or_`, `not_`) of conditions; a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) of two operands; `operand.is_(None)` / `.is_not(None)`; `operand.in_([...])` / `.not_in([...])` with literals; a boolean column; `sqlalchemy.true()` / `false()`; a boolean `coalesce(...)`;
-  - **operands**: a column of that row's table, a `where_arg`, a literal (`str`, `int`, `float`, `Decimal`, `date`, `datetime`, `time`, `timedelta`, `UUID`, an `Enum` member or `None`) whose type does not wrap binds in SQL (`bind_expression`), and `lower`, `upper`, `length` and `coalesce` of operands, so `func.lower(row.email) == email` works.
+  - **operands**: a column of that row's table, a `where_arg`, a literal (`str`, `int`, `float`, `Decimal`, `date`, `datetime`, `time`, `timedelta`, `UUID`, an `Enum` member or `None`) whose type does not wrap binds in SQL (`bind_expression`), and `lower`, `upper`, `length` and `coalesce` of operands, so `func.lower(Model.email) == email` works.
 
-  Anything else (subqueries, other tables, other functions, casts, `CASE`, arithmetic, `LIKE`, JSON or custom operators, SQL text) raises a `ValueError`: write such a policy with `from_sqla`. Every `where_args` value must be used. While a `where` runs, testing the truth of a SQL comparison raises too, and so does testing the truth of a column (`x if row.flag else y`: a `where` gets the mapped class, whose attributes would always be true), so Python's `and`, `or`, `not`, chained comparisons and `if` on columns, which would silently keep only one of the conditions, are caught, including in helper functions; plain Python on other values (a factory that picks a `where`, a flag in a closure) is fine.
-- **`from_column(*path, "column", condition_arg=arg)`** is the same as `from_row(*path, where=lambda row, arg: row.column == arg, where_args=[arg])`, and is written the same way, so either form proves the other.
+  Anything else (subqueries, other tables, other functions, casts, `CASE`, arithmetic, `LIKE`, JSON or custom operators, SQL text) raises a `ValueError`: write such a policy with `from_sqla`. Every `where_args` value must be used. While a `where` runs, testing the truth of a SQL comparison raises too, and so does testing the truth of a column (`x if Model.flag else y`: a `where` gets the mapped class, whose attributes would always be true), so Python's `and`, `or`, `not`, chained comparisons and `if` on columns, which would silently keep only one of the conditions, are caught, including in helper functions; plain Python on other values (a factory that picks a `where`, a flag in a closure) is fine.
+- **`from_column(*path, "column", condition_arg=arg)`** is the same as `from_row(*path, where=lambda Model, arg: Model.column == arg, where_args=[arg])`, and is written the same way, so either form proves the other.
 - **Meaning.** A condition is part of the path, read under the same policies: the `EXISTS` written by hand would have it in its `WHERE` clause. `delegated_access` passes the conditions of its own path on to the terms of `via` and of expansion. `link_policies=True` cannot be combined with conditions.
 - A `Step` without a relationship is only allowed first. An inheriting class at a position with a condition raises a `ValueError` (use `from_sqla`).
 

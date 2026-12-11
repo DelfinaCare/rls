@@ -26,7 +26,7 @@ _AUTHOR_OWNER = policy.Policy.from_column(
 
 def _admin(cmd: policy.Command = policy.Command.all) -> typing.Any:
     return policy.Policy.from_row(
-        where=lambda _row, role: role == "admin",
+        where=lambda _, role: role == "admin",
         where_args=[_ROLE],
         cmd=cmd,
         name="admin",
@@ -47,19 +47,19 @@ class TestDeclarations(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "where_args needs a where"):
             Step("author", where_args=[test_paths._OWNER])
 
-    def test_where_takes_the_row_and_the_where_args(self) -> None:
+    def test_where_takes_the_model_and_the_where_args(self) -> None:
         with self.assertRaisesRegex(TypeError, "takes 2 arguments"):
-            Step(where=lambda row: row.id == 1, where_args=[test_paths._OWNER])
+            Step(where=lambda Model: Model.id == 1, where_args=[test_paths._OWNER])
 
     def test_where_args_are_condition_args(self) -> None:
         with self.assertRaisesRegex(TypeError, "ConditionArg"):
-            Step(where=lambda row, x: row.id == x, where_args=["owner_id"])  # type: ignore[list-item]
+            Step(where=lambda Model, x: Model.id == x, where_args=["owner_id"])  # type: ignore[list-item]
 
     def test_step_without_relationship_only_first(self) -> None:
         with self.assertRaisesRegex(TypeError, "only allowed first"):
             policy.Policy.from_column(
                 "author",
-                Step(where=lambda a: a.role == "x"),
+                Step(where=lambda Author: Author.role == "x"),
                 "id",
                 condition_arg=test_paths._OWNER,
             )
@@ -70,17 +70,21 @@ class TestDeclarations(unittest.TestCase):
 
     def test_delegated_access_needs_a_relationship(self) -> None:
         with self.assertRaisesRegex(TypeError, "at least one relationship"):
-            policy.Policy.delegated_access(Step(where=lambda b: b.published))
+            policy.Policy.delegated_access(Step(where=lambda Book: Book.published))
 
     def test_link_policies_without_conditions(self) -> None:
         with self.assertRaisesRegex(ValueError, "link_policies"):
             policy.Policy.delegated_access(
-                Step("tags", where=lambda t: t.id > 0), link_policies=True
+                Step("tags", where=lambda Tag: Tag.id > 0), link_policies=True
             )
 
     def test_comparator_names(self) -> None:
         p = policy.Policy.from_column(
-            Step("author", where=lambda a, role: a.role == role, where_args=[_ROLE]),
+            Step(
+                "author",
+                where=lambda Author, role: Author.role == role,
+                where_args=[_ROLE],
+            ),
             "owner_id",
             condition_arg=test_paths._OWNER,
         )
@@ -124,15 +128,15 @@ class TestValidation(unittest.TestCase):
         be silently lost, whichever holds the where_args."""
         for where, args in (
             (
-                lambda book, owner: (book.author_id == owner) and book.published,
+                lambda Book, owner: (Book.author_id == owner) and Book.published,
                 [test_paths._OWNER],
             ),
-            (lambda book: (book.published == True) and (book.id == 3), []),
-            (lambda book: (book.id != 3) or (book.published == True), []),
-            (lambda book: 1 < book.id < 3, []),
-            (lambda book: not book.published, []),
-            (lambda book: (book.id == 3) if book.published else sql.false(), []),
-            (lambda book: sql.true() if book.published else (book.id == 3), []),
+            (lambda Book: (Book.published == True) and (Book.id == 3), []),
+            (lambda Book: (Book.id != 3) or (Book.published == True), []),
+            (lambda Book: 1 < Book.id < 3, []),
+            (lambda Book: not Book.published, []),
+            (lambda Book: (Book.id == 3) if Book.published else sql.false(), []),
+            (lambda Book: sql.true() if Book.published else (Book.id == 3), []),
         ):
             with self.subTest(where=where):
                 self._assert_raises(
@@ -153,14 +157,14 @@ class TestValidation(unittest.TestCase):
 
         def where_for(published: bool) -> typing.Any:
             if published:
-                return lambda book: book.published
-            return lambda book: sql.true()
+                return lambda Book: Book.published
+            return lambda Book: sql.true()
 
         flag = True
         for where in (
             where_for(True),
             where_for(False),
-            lambda book: book.id == 3 if flag else book.id == 4,
+            lambda Book: Book.id == 3 if flag else Book.id == 4,
         ):
             with self.subTest(where=where):
                 policy.resolved_policies(
@@ -170,18 +174,18 @@ class TestValidation(unittest.TestCase):
     def test_unused_where_arg(self) -> None:
         self._assert_raises(
             r"does not use where_args \['role'\]",
-            lambda book, owner, role: book.author_id == owner,
+            lambda Book, owner, role: Book.author_id == owner,
             [test_paths._OWNER, _ROLE],
         )
 
     def test_python_bool(self) -> None:
-        self._assert_raises("Python bool", lambda book: True)
+        self._assert_raises("Python bool", lambda Book: True)
 
     def test_other_table(self) -> None:
         Base = test_paths._library([])
         User = Base.models[0]
         Base = test_paths._library(
-            [policy.Policy.from_row(where=lambda book: User.id == 1)]
+            [policy.Policy.from_row(where=lambda Book: User.id == 1)]
         )
         with self.assertRaisesRegex(ValueError, "may only read columns of 'books'"):
             policy.resolved_policies(Base.metadata)
@@ -190,13 +194,13 @@ class TestValidation(unittest.TestCase):
         users = sql.table("users", sql.column("id"))
         self._assert_raises(
             "ScalarSelect|Select|Exists",
-            lambda book: book.author_id.in_(sqlalchemy.select(users.c.id)),
+            lambda Book: Book.author_id.in_(sqlalchemy.select(users.c.id)),
         )
 
     def test_sql_text(self) -> None:
         self._assert_raises(
             "ColumnClause|TextClause",
-            lambda book: sql.literal_column("true", sqlalchemy.Boolean),
+            lambda Book: sql.literal_column("true", sqlalchemy.Boolean),
         )
 
     def test_qualified_function(self) -> None:
@@ -204,15 +208,15 @@ class TestValidation(unittest.TestCase):
         builtin."""
         self._assert_raises(
             r"call to abs\(\) \(app.abs",
-            lambda book: sql.func.app.abs(book.id) == 1,
+            lambda Book: sql.func.app.abs(Book.id) == 1,
         )
 
     def test_custom_operator(self) -> None:
         self._assert_raises(
             "custom_op",
-            lambda book: book.id.bool_op("OPERATOR(app.===)")(1),
+            lambda Book: Book.id.bool_op("OPERATOR(app.===)")(1),
         )
-        self._assert_raises("custom_op|@@@", lambda book: book.id.op("@@@")(1) == 1)
+        self._assert_raises("custom_op|@@@", lambda Book: Book.id.op("@@@")(1) == 1)
 
     def test_bind_expression(self) -> None:
         """A type's bind_expression is only added when the bind is
@@ -220,23 +224,23 @@ class TestValidation(unittest.TestCase):
         table, from a view that bypasses its policies."""
         self._assert_raises(
             "wraps it in SQL|TypeCoerce",
-            lambda book: book.id == sqlalchemy.literal(1, _OtherTableId()),
+            lambda Book: Book.id == sqlalchemy.literal(1, _OtherTableId()),
         )
         self._assert_raises(
             "wraps it in SQL|TypeCoerce",
-            lambda book: book.published == sqlalchemy.literal("x", _UpperInSql()),
+            lambda Book: Book.published == sqlalchemy.literal("x", _UpperInSql()),
         )
         self._assert_raises(
             "wraps it in SQL|TypeCoerce",
-            lambda book: (
-                book.id
+            lambda Book: (
+                Book.id
                 == sqlalchemy.type_coerce(sqlalchemy.literal(1), _OtherTableId())
             ),
         )
         self._assert_raises(
             "wraps it in SQL|TypeCoerce",
-            lambda book: (
-                book.id
+            lambda Book: (
+                Book.id
                 == sqlalchemy.literal(
                     1, sqlalchemy.Integer().with_variant(_OtherTableId(), "postgresql")
                 )
@@ -246,20 +250,20 @@ class TestValidation(unittest.TestCase):
     def test_callable_bind(self) -> None:
         self._assert_raises(
             "callable value",
-            lambda book: book.id.in_(
+            lambda Book: Book.id.in_(
                 sqlalchemy.bindparam("ids", callable_=lambda: [1], expanding=True)
             ),
         )
 
     def test_functions(self) -> None:
         self._assert_raises(
-            r"call to random\(\)", lambda book: sql.func.random() > book.id
+            r"call to random\(\)", lambda Book: sql.func.random() > Book.id
         )
         exprs, _ = test_paths._resolve(
             test_paths._library(
                 [
                     policy.Policy.from_row(
-                        where=lambda book: sql.func.coalesce(book.published, False)
+                        where=lambda Book: sql.func.coalesce(Book.published, False)
                     )
                 ]
             )
@@ -267,10 +271,10 @@ class TestValidation(unittest.TestCase):
         self.assertEqual(exprs["books"], ["coalesce(books.published, false)"])
 
     def test_where_errors(self) -> None:
-        self._assert_raises("its where raised AttributeError", lambda book: book.title)
+        self._assert_raises("its where raised AttributeError", lambda Book: Book.title)
 
     def test_not_boolean(self) -> None:
-        self._assert_raises("boolean expression", lambda book: book.id)
+        self._assert_raises("boolean expression", lambda Book: Book.id)
 
 
 class TestFromRow(unittest.TestCase):
@@ -280,7 +284,7 @@ class TestFromRow(unittest.TestCase):
         row = policy.Policy.from_row(
             "author",
             "owner",
-            where=lambda user, owner_id: user.id == owner_id,
+            where=lambda User, owner_id: User.id == owner_id,
             where_args=[test_paths._OWNER],
         )
         exprs, warned = test_paths._resolve(
@@ -292,7 +296,7 @@ class TestFromRow(unittest.TestCase):
     def test_proves_like_from_column(self) -> None:
         author_row = policy.Policy.from_row(
             "owner",
-            where=lambda user, owner_id: owner_id == user.id,
+            where=lambda User, owner_id: owner_id == User.id,
             where_args=[test_paths._OWNER],
         )
         exprs, warned = test_paths._resolve(
@@ -304,7 +308,7 @@ class TestFromRow(unittest.TestCase):
     def test_own_row(self) -> None:
         exprs, _ = test_paths._resolve(
             test_paths._library(
-                [policy.Policy.from_row(where=lambda book: ~book.published)]
+                [policy.Policy.from_row(where=lambda Book: ~Book.published)]
             )
         )
         self.assertEqual(exprs["books"], ["NOT books.published"])
@@ -316,8 +320,8 @@ class TestFromRow(unittest.TestCase):
     def test_path_with_conditions_on_the_last_row(self) -> None:
         row = policy.Policy.from_row(
             "author",
-            where=lambda author, owner_id: (
-                (author.owner_id == owner_id) & (author.role == "editor")
+            where=lambda Author, owner_id: (
+                (Author.owner_id == owner_id) & (Author.role == "editor")
             ),
             where_args=[test_paths._OWNER],
         )
@@ -341,7 +345,7 @@ class TestFromRow(unittest.TestCase):
                 _admin(policy.Command.select),
                 policy.Policy.from_row(
                     "author",
-                    where=lambda a, o: a.owner_id == o,
+                    where=lambda Author, o: Author.owner_id == o,
                     where_args=[test_paths._OWNER],
                 ),
             ]
@@ -356,7 +360,7 @@ class TestFromRow(unittest.TestCase):
 class TestConditions(unittest.TestCase):
     def test_step_condition_is_in_the_view(self) -> None:
         p = policy.Policy.from_column(
-            Step("author", where=lambda author: author.role == "editor"),
+            Step("author", where=lambda Author: Author.role == "editor"),
             "owner",
             "id",
             condition_arg=test_paths._OWNER,
@@ -374,7 +378,7 @@ class TestConditions(unittest.TestCase):
 
     def test_own_row_condition(self) -> None:
         p = policy.Policy.from_column(
-            Step(where=lambda book: book.published),
+            Step(where=lambda Book: Book.published),
             "author",
             "owner",
             "id",
@@ -385,7 +389,7 @@ class TestConditions(unittest.TestCase):
 
     def test_session_condition_keeps_the_view(self) -> None:
         typed = policy.Policy.from_column(
-            Step("author", where=lambda _a, role: role == "editor", where_args=[_ROLE]),
+            Step("author", where=lambda _, role: role == "editor", where_args=[_ROLE]),
             "owner",
             "id",
             condition_arg=test_paths._OWNER,
@@ -399,8 +403,8 @@ class TestConditions(unittest.TestCase):
 
     def test_inline(self) -> None:
         p = policy.Policy.from_column(
-            Step(where=lambda book: book.published),
-            Step("author", where=lambda author: author.role == "editor"),
+            Step(where=lambda Book: Book.published),
+            Step("author", where=lambda Author: Author.role == "editor"),
             "owner",
             "id",
             condition_arg=test_paths._OWNER,
@@ -416,7 +420,7 @@ class TestConditions(unittest.TestCase):
 
     def test_conditions_carry_through_via(self) -> None:
         editor = policy.Policy.from_column(
-            Step(where=lambda author: author.role == "editor"),
+            Step(where=lambda Author: Author.role == "editor"),
             "owner",
             "id",
             condition_arg=test_paths._OWNER,
@@ -467,11 +471,11 @@ class _OtherTableId(sqlalchemy.types.TypeDecorator):
 
 
 def _where_id_equals(value: typing.Any) -> typing.Any:
-    return lambda row: row.id == value
+    return lambda Author: Author.id == value
 
 
 def _where_id_in(values: list[typing.Any]) -> typing.Any:
-    return lambda row: row.id.in_(values)
+    return lambda Author: Author.id.in_(values)
 
 
 class TestImplication(unittest.TestCase):
@@ -491,21 +495,23 @@ class TestImplication(unittest.TestCase):
 
     def test_value_in_a_larger_set(self) -> None:
         exprs, warned = self._book(
-            lambda a: a.role == "editor", lambda a: a.role.in_(["editor", "writer"])
+            lambda Author: Author.role == "editor",
+            lambda Author: Author.role.in_(["editor", "writer"]),
         )
         self.assertEqual(warned, [])
         self.assertIn("rls_path_authors", exprs["books"][0])
 
     def test_set_in_a_larger_set(self) -> None:
         _, warned = self._book(
-            lambda a: a.role.in_(["writer", "editor"]),
-            lambda a: a.role.in_(["editor", "reviewer", "writer"]),
+            lambda Author: Author.role.in_(["writer", "editor"]),
+            lambda Author: Author.role.in_(["editor", "reviewer", "writer"]),
         )
         self.assertEqual(warned, [])
 
     def test_larger_set_is_not_proven(self) -> None:
         exprs, warned = self._book(
-            lambda a: a.role.in_(["editor", "writer"]), lambda a: a.role == "editor"
+            lambda Author: Author.role.in_(["editor", "writer"]),
+            lambda Author: Author.role == "editor",
         )
         [warning] = warned
         self.assertIn("with conditions the path's imply", warning)
@@ -528,16 +534,16 @@ class TestImplication(unittest.TestCase):
         """The same Python value in binds of different types can be
         different SQL literals."""
         _, warned = self._book(
-            lambda a: a.role == sqlalchemy.literal("editor", _Upper()),
-            lambda a: a.role.in_(["editor"]),
+            lambda Author: Author.role == sqlalchemy.literal("editor", _Upper()),
+            lambda Author: Author.role.in_(["editor"]),
         )
         self.assertEqual(len(warned), 1)
 
     def test_null_in_a_set(self) -> None:
         """NULL in an IN list resolves, and proves nothing."""
         _, warned = self._book(
-            lambda a: a.role.in_(["editor", None]),
-            lambda a: a.role.in_(["editor", None, "writer"]),
+            lambda Author: Author.role.in_(["editor", None]),
+            lambda Author: Author.role.in_(["editor", None, "writer"]),
         )
         self.assertEqual(len(warned), 1)
 
@@ -547,7 +553,7 @@ class TestImplication(unittest.TestCase):
                 [test_paths._BOOK_PATH],
                 [
                     policy.Policy.from_column(
-                        Step(where=lambda a: a.role == "editor"),
+                        Step(where=lambda Author: Author.role == "editor"),
                         "owner",
                         "id",
                         condition_arg=test_paths._OWNER,
@@ -561,7 +567,7 @@ class TestImplication(unittest.TestCase):
         """A policy with a condition on the session proves the table for
         paths with the same condition only."""
         author = policy.Policy.from_column(
-            Step(where=lambda _a, role: role == "editor", where_args=[_ROLE]),
+            Step(where=lambda _, role: role == "editor", where_args=[_ROLE]),
             "owner",
             "id",
             condition_arg=test_paths._OWNER,
@@ -571,7 +577,7 @@ class TestImplication(unittest.TestCase):
         )
         self.assertEqual(len(warned), 1)
         typed = policy.Policy.from_column(
-            Step("author", where=lambda _a, role: role == "editor", where_args=[_ROLE]),
+            Step("author", where=lambda _, role: role == "editor", where_args=[_ROLE]),
             "owner",
             "id",
             condition_arg=test_paths._OWNER,
@@ -640,7 +646,7 @@ class TestSharedSessionPolicies(unittest.TestCase):
             [],
             [
                 policy.Policy.from_row(
-                    where=lambda _row, role: role == "superuser",
+                    where=lambda _, role: role == "superuser",
                     where_args=[_ROLE],
                     name="admin",
                 )
@@ -666,7 +672,7 @@ class TestSharedSessionPolicies(unittest.TestCase):
     def test_bypass(self) -> None:
         """Authors' admin policy allows bypass_rls; books' must too."""
         no_bypass = policy.Policy.from_row(
-            where=lambda _row, role: role == "admin",
+            where=lambda _, role: role == "admin",
             where_args=[_ROLE],
             name="admin",
             allow_bypass_rls=False,

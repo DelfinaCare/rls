@@ -83,7 +83,7 @@ def _admin(
     a path either."""
     if row:
         return policy.Policy.from_row(
-            where=lambda _row, provider_type: provider_type == "admin",
+            where=lambda _, provider_type: provider_type == "admin",
             where_args=[PROVIDER_TYPE],
             cmd=policy.Command.all,
             name="admin",
@@ -252,7 +252,9 @@ def build(options: Options = Options()) -> typing.Any:
                 # proves the paths that end at provider_practice.
                 [
                     policy.Policy.from_row(
-                        where=lambda pp, provider_id: pp.provider_id == provider_id,
+                        where=lambda ProviderPractice, provider_id: (
+                            ProviderPractice.provider_id == provider_id
+                        ),
                         where_args=[PROVIDER],
                         cmd=policy.Command.select,
                         strategy=options.strategy,
@@ -296,9 +298,12 @@ def build(options: Options = Options()) -> typing.Any:
                 row(
                     "patient",
                     "practice",
-                    policy.Step("memberships", where=lambda pp: pp.role == "lead"),
+                    policy.Step(
+                        "memberships",
+                        where=lambda ProviderPractice: ProviderPractice.role == "lead",
+                    ),
                     "provider",
-                    where=lambda provider, provider_id: provider.id == provider_id,
+                    where=lambda Provider, provider_id: Provider.id == provider_id,
                     where_args=[PROVIDER],
                     name="lead",
                 ),
@@ -308,10 +313,12 @@ def build(options: Options = Options()) -> typing.Any:
                     "practice",
                     policy.Step(
                         "memberships",
-                        where=lambda pp: pp.role.in_(["lead", "assistant"]),
+                        where=lambda ProviderPractice: ProviderPractice.role.in_(
+                            ["lead", "assistant"]
+                        ),
                     ),
                     "provider",
-                    where=lambda provider, provider_id: provider.id == provider_id,
+                    where=lambda Provider, provider_id: Provider.id == provider_id,
                     where_args=[PROVIDER],
                     name="member",
                 ),
@@ -319,8 +326,8 @@ def build(options: Options = Options()) -> typing.Any:
                 # and a condition on the same row.
                 row(
                     "patient",
-                    where=lambda patient, patient_id: (
-                        (patient.id == patient_id) & ~patient.archived
+                    where=lambda Patient, patient_id: (
+                        (Patient.id == patient_id) & ~Patient.archived
                     ),
                     where_args=[PATIENT],
                     name="active",
@@ -331,9 +338,7 @@ def build(options: Options = Options()) -> typing.Any:
                     "patient",
                     policy.Step(
                         "practice",
-                        where=lambda _practice, provider_type: (
-                            provider_type == "provider"
-                        ),
+                        where=lambda _, provider_type: provider_type == "provider",
                         where_args=[PROVIDER_TYPE],
                     ),
                     "providers",
@@ -344,7 +349,7 @@ def build(options: Options = Options()) -> typing.Any:
                 # Providers of approved practices.
                 path(
                     "patient",
-                    policy.Step("practice", where=lambda practice: practice.approved),
+                    policy.Step("practice", where=lambda Practice: Practice.approved),
                     "providers",
                     "id",
                     condition_arg=PROVIDER,
@@ -352,7 +357,7 @@ def build(options: Options = Options()) -> typing.Any:
                 ),
                 # The guide sees shared notes: a condition on the row itself.
                 path(
-                    policy.Step(where=lambda note: note.kind == "shared"),
+                    policy.Step(where=lambda Note: Note.kind == "shared"),
                     "patient",
                     "guide",
                     "id",
@@ -361,7 +366,7 @@ def build(options: Options = Options()) -> typing.Any:
                 ),
                 # And so do the patient's providers, through delegation.
                 delegate(
-                    policy.Step(where=lambda note: note.kind == "shared"),
+                    policy.Step(where=lambda Note: Note.kind == "shared"),
                     "patient",
                     via=Patient.by_practice,
                     name="shared",
