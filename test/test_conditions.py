@@ -368,6 +368,14 @@ class _Upper(sqlalchemy.types.TypeDecorator):
         return value.upper()
 
 
+class _UpperInSql(sqlalchemy.types.TypeDecorator):
+    impl = sqlalchemy.String
+    cache_ok = True
+
+    def bind_expression(self, bindvalue: typing.Any) -> typing.Any:
+        return sql.func.upper(bindvalue)
+
+
 def _where_id_equals(value: typing.Any) -> typing.Any:
     return lambda row: row.id == value
 
@@ -432,6 +440,23 @@ class TestImplication(unittest.TestCase):
         _, warned = self._book(
             lambda a: a.role == sqlalchemy.literal("editor", _Upper()),
             lambda a: a.role.in_(["editor"]),
+        )
+        self.assertEqual(len(warned), 1)
+
+    def test_bind_expression_is_not_compared(self) -> None:
+        """A type that wraps its binds in SQL compares other values than
+        its literals show."""
+        _, warned = self._book(
+            lambda a: a.role == sqlalchemy.literal("editor", _UpperInSql()),
+            lambda a: a.role.in_(["editor"]),
+        )
+        self.assertEqual(len(warned), 1)
+
+    def test_null_in_a_set(self) -> None:
+        """NULL in an IN list resolves, and proves nothing."""
+        _, warned = self._book(
+            lambda a: a.role.in_(["editor", None]),
+            lambda a: a.role.in_(["editor", None, "writer"]),
         )
         self.assertEqual(len(warned), 1)
 

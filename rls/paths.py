@@ -453,6 +453,22 @@ def _flatten_and(expr: elements.ColumnElement) -> list[elements.ColumnElement]:
     return [expr]
 
 
+# Bind types whose values ``_constant_values`` compares (exactly these
+# classes, not subclasses).
+_PLAIN_TYPES = frozenset(
+    {
+        sqltypes.BigInteger,
+        sqltypes.Boolean,
+        sqltypes.Integer,
+        sqltypes.SmallInteger,
+        sqltypes.String,
+        sqltypes.Text,
+        sqltypes.Unicode,
+        sqltypes.UnicodeText,
+    }
+)
+
+
 def _constant_values(
     expr: elements.ColumnElement, table: sqlalchemy.Table
 ) -> tuple[str, frozenset[typing.Any]] | None:
@@ -471,12 +487,17 @@ def _constant_values(
         values = [right.value]
     else:
         return None
-    # Compared by the SQL literal the bind renders, with its own type (a
-    # TypeDecorator or Enum mapping may render a value differently), not by
-    # Python equality, which equates different literals (1 and True,
-    # 10**18 + 128 and 1e18).  A value that cannot be rendered proves nothing.
+    # Only plain values of built-in types are compared, by the SQL literal
+    # they render: Python equality equates different literals (1 and True,
+    # 10**18 + 128 and 1e18), and a TypeDecorator, Enum or custom type may
+    # render a value differently or wrap the bind in SQL (bind_expression).
+    # Anything else proves nothing.
+    if type(right.type) not in _PLAIN_TYPES or any(v is None for v in values):
+        return None
     try:
-        process = right.type.literal_processor(policy._POSTGRES_DIALECT)
+        process = right.type.dialect_impl(policy._POSTGRES_DIALECT).literal_processor(
+            policy._POSTGRES_DIALECT
+        )
         if process is None:
             return None
         literals = frozenset(str(process(v)) for v in values)
