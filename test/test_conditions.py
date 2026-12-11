@@ -1,0 +1,530 @@
+"""Conditions on the rows of a path (``Step``) and ``Policy.from_row``: how
+they are declared, validated, written and used in proofs."""
+
+import typing
+import unittest
+
+import pydantic
+import sqlalchemy
+from sqlalchemy import orm
+from sqlalchemy import sql
+
+from rls import paths
+from rls import policy
+from rls import register
+from test import test_paths
+
+Step = policy.Step
+_ROLE = policy.ConditionArg(comparator_name="role", type=sqlalchemy.String)
+_ROLE_SETTING = (
+    "(SELECT CAST(nullif(current_setting('rls.role', true), '') AS VARCHAR))"
+)
+_AUTHOR_OWNER = policy.Policy.from_column(
+    "owner", "id", condition_arg=test_paths._OWNER
+)
+
+
+def _admin(cmd: policy.Command = policy.Command.all) -> typing.Any:
+    return policy.Policy.from_row(
+        where=lambda _row, role: role == "admin",
+        where_args=[_ROLE],
+        cmd=cmd,
+        name="admin",
+    )
+
+
+def _views(Base: typing.Any) -> dict[str, str]:
+    return {
+        view.name: " ".join(view.definition.split())
+        for view in paths.path_views(Base.metadata)
+    }
+
+
+class TestDeclarations(unittest.TestCase):
+    def test_step_needs_a_relationship_or_a_where(self) -> None:
+        with self.assertRaisesRegex(TypeError, "needs a where"):
+            Step()
+        with self.assertRaisesRegex(TypeError, "where_args needs a where"):
+            Step("author", where_args=[test_paths._OWNER])
+
+    def test_where_takes_the_row_and_the_where_args(self) -> None:
+        with self.assertRaisesRegex(TypeError, "takes 2 arguments"):
+            Step(where=lambda row: row.id == 1, where_args=[test_paths._OWNER])
+
+    def test_where_args_are_condition_args(self) -> None:
+        with self.assertRaisesRegex(TypeError, "ConditionArg"):
+            Step(where=lambda row, x: row.id == x, where_args=["owner_id"])  # type: ignore[list-item]
+
+    def test_step_without_relationship_only_first(self) -> None:
+        with self.assertRaisesRegex(TypeError, "only allowed first"):
+            policy.Policy.from_column(
+                "author",
+                Step(where=lambda a: a.role == "x"),
+                "id",
+                condition_arg=test_paths._OWNER,
+            )
+
+    def test_from_column_ends_with_a_column(self) -> None:
+        with self.assertRaisesRegex(TypeError, "name of a column last"):
+            policy.Policy.from_column(Step("author"), condition_arg=test_paths._OWNER)  # type: ignore[arg-type]
+
+    def test_delegated_access_needs_a_relationship(self) -> None:
+        with self.assertRaisesRegex(TypeError, "at least one relationship"):
+            policy.Policy.delegated_access(Step(where=lambda b: b.published))
+
+    def test_link_policies_without_conditions(self) -> None:
+        with self.assertRaisesRegex(ValueError, "link_policies"):
+            policy.Policy.delegated_access(
+                Step("tags", where=lambda t: t.id > 0), link_policies=True
+            )
+
+    def test_comparator_names(self) -> None:
+        p = policy.Policy.from_column(
+            Step("author", where=lambda a, role: a.role == role, where_args=[_ROLE]),
+            "owner_id",
+            condition_arg=test_paths._OWNER,
+        )
+        self.assertEqual(p.comparator_names, ("owner_id", "role"))
+        self.assertEqual(_admin().comparator_names, ("role",))
+
+    def test_context_validation_reads_where_args(self) -> None:
+        class Context(pydantic.BaseModel):
+            owner_id: int
+
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base, context_model=Context)
+        with self.assertRaisesRegex(ValueError, "'role'"):
+
+            class User(Base):
+                __tablename__ = "users"
+                id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+                __rls_policies__: typing.ClassVar[list[typing.Any]] = [_admin()]
+
+
+class TestValidation(unittest.TestCase):
+    """A ``where`` can only read its own row's columns, literals and its
+    ``where_args``: it may be evaluated in a view that bypasses RLS."""
+
+    def _assert_raises(self, regex: str, where: typing.Any, args=()) -> None:
+        Base = test_paths._library(
+            [policy.Policy.from_row(where=where, where_args=args)]
+        )
+        with self.assertRaisesRegex(ValueError, regex):
+            policy.resolved_policies(Base.metadata)
+
+    def test_python_and_drops_a_condition(self) -> None:
+        # ``a and b`` is a when a is a comparison of two different
+        # expressions (its bool() is False): the second condition is
+        # silently lost, which is caught as an unused where_arg.
+        self._assert_raises(
+            r"does not use where_args \['role'\].*'and'",
+            lambda book, owner, role: (
+                (book.author_id == owner) and (book.published == role)
+            ),
+            [test_paths._OWNER, _ROLE],
+        )
+
+    def test_python_bool(self) -> None:
+        self._assert_raises("Python bool", lambda book: True)
+
+    def test_other_table(self) -> None:
+        Base = test_paths._library([])
+        User = Base.models[0]
+        Base = test_paths._library(
+            [policy.Policy.from_row(where=lambda book: User.id == 1)]
+        )
+        with self.assertRaisesRegex(ValueError, "may only read columns of 'books'"):
+            policy.resolved_policies(Base.metadata)
+
+    def test_subquery(self) -> None:
+        users = sql.table("users", sql.column("id"))
+        self._assert_raises(
+            "no subqueries",
+            lambda book: book.author_id.in_(sqlalchemy.select(users.c.id)),
+        )
+
+    def test_sql_text(self) -> None:
+        self._assert_raises(
+            "no subqueries or SQL text",
+            lambda book: sql.literal_column("true", sqlalchemy.Boolean),
+        )
+
+    def test_functions(self) -> None:
+        self._assert_raises(
+            r"calls random\(\)", lambda book: sql.func.random() > book.id
+        )
+        exprs, _ = test_paths._resolve(
+            test_paths._library(
+                [
+                    policy.Policy.from_row(
+                        where=lambda book: sql.func.coalesce(book.published, False)
+                    )
+                ]
+            )
+        )
+        self.assertEqual(exprs["books"], ["coalesce(books.published, false)"])
+
+    def test_where_errors(self) -> None:
+        self._assert_raises("its where raised AttributeError", lambda book: book.title)
+
+    def test_not_boolean(self) -> None:
+        self._assert_raises("boolean expression", lambda book: book.id)
+
+
+class TestFromRow(unittest.TestCase):
+    def test_comparison_is_from_column(self) -> None:
+        """``from_row`` comparing the last row's column with a where_arg is
+        written like ``from_column``."""
+        row = policy.Policy.from_row(
+            "author",
+            "owner",
+            where=lambda user, owner_id: user.id == owner_id,
+            where_args=[test_paths._OWNER],
+        )
+        exprs, warned = test_paths._resolve(
+            test_paths._library([row, test_paths._BOOK_PATH])
+        )
+        self.assertEqual(warned, [])
+        self.assertEqual(exprs["books"][0], exprs["books"][1])
+
+    def test_proves_like_from_column(self) -> None:
+        author_row = policy.Policy.from_row(
+            "owner",
+            where=lambda user, owner_id: owner_id == user.id,
+            where_args=[test_paths._OWNER],
+        )
+        exprs, warned = test_paths._resolve(
+            test_paths._library([test_paths._BOOK_PATH], [author_row])
+        )
+        self.assertEqual(warned, [])
+        self.assertIn("rls_path_authors", exprs["books"][0])
+
+    def test_own_row(self) -> None:
+        exprs, _ = test_paths._resolve(
+            test_paths._library(
+                [policy.Policy.from_row(where=lambda book: ~book.published)]
+            )
+        )
+        self.assertEqual(exprs["books"], ["NOT books.published"])
+
+    def test_session_only(self) -> None:
+        exprs, _ = test_paths._resolve(test_paths._library([_admin()]))
+        self.assertEqual(exprs["books"], [f"{_ROLE_SETTING} = 'admin'"])
+
+    def test_path_with_conditions_on_the_last_row(self) -> None:
+        row = policy.Policy.from_row(
+            "author",
+            where=lambda author, owner_id: (
+                (author.owner_id == owner_id) & (author.role == "editor")
+            ),
+            where_args=[test_paths._OWNER],
+        )
+        # Proven by a comparison of the same column: a path to users.id
+        # would be another path.
+        authors = [
+            policy.Policy.from_column("owner_id", condition_arg=test_paths._OWNER)
+        ]
+        exprs, warned = test_paths._resolve(test_paths._library([row], authors))
+        self.assertEqual(warned, [])
+        [(name, view)] = _views(test_paths._library([row], authors)).items()
+        self.assertIn(name, exprs["books"][0])
+        self.assertIn(
+            f"WHERE authors.owner_id = {test_paths._SETTING} AND authors.role = 'editor'",
+            view,
+        )
+
+    def test_default_names(self) -> None:
+        Base = test_paths._library(
+            [
+                _admin(policy.Command.select),
+                policy.Policy.from_row(
+                    "author",
+                    where=lambda a, o: a.owner_id == o,
+                    where_args=[test_paths._OWNER],
+                ),
+            ]
+        )
+        names = [p.name for p in policy.resolved_policies(Base.metadata)["books"]]
+        self.assertTrue(names[0].startswith("admin_"), names)
+        self.assertTrue(
+            names[1].startswith("permissive_author_where_owner_id_all_"), names
+        )
+
+
+class TestConditions(unittest.TestCase):
+    def test_step_condition_is_in_the_view(self) -> None:
+        p = policy.Policy.from_column(
+            Step("author", where=lambda author: author.role == "editor"),
+            "owner",
+            "id",
+            condition_arg=test_paths._OWNER,
+        )
+        Base = test_paths._library([p])
+        _, warned = test_paths._resolve(Base)
+        self.assertEqual(warned, [])
+        [view] = _views(Base).values()
+        self.assertIn(
+            f"WHERE authors.owner_id = {test_paths._SETTING} AND authors.role = 'editor'",
+            view,
+        )
+        # The condition's column is checked for privileges too.
+        self.assertIn("ARRAY['id', 'owner_id', 'role']", view)
+
+    def test_own_row_condition(self) -> None:
+        p = policy.Policy.from_column(
+            Step(where=lambda book: book.published),
+            "author",
+            "owner",
+            "id",
+            condition_arg=test_paths._OWNER,
+        )
+        exprs, _ = test_paths._resolve(test_paths._library([p, test_paths._BOOK_PATH]))
+        self.assertEqual(exprs["books"][0], f"books.published AND {exprs['books'][1]}")
+
+    def test_session_condition_keeps_the_view(self) -> None:
+        typed = policy.Policy.from_column(
+            Step("author", where=lambda _a, role: role == "editor", where_args=[_ROLE]),
+            "owner",
+            "id",
+            condition_arg=test_paths._OWNER,
+        )
+        Base = test_paths._library([typed, test_paths._BOOK_PATH])
+        exprs, _ = test_paths._resolve(Base)
+        self.assertEqual(
+            exprs["books"][0], f"{_ROLE_SETTING} = 'editor' AND {exprs['books'][1]}"
+        )
+        self.assertEqual(len(_views(Base)), 1)
+
+    def test_inline(self) -> None:
+        p = policy.Policy.from_column(
+            Step(where=lambda book: book.published),
+            Step("author", where=lambda author: author.role == "editor"),
+            "owner",
+            "id",
+            condition_arg=test_paths._OWNER,
+            strategy="inline",
+        )
+        exprs, _ = test_paths._resolve(test_paths._library([p]))
+        self.assertEqual(
+            exprs["books"][0],
+            "books.published AND (EXISTS (SELECT 1 FROM authors JOIN users ON "
+            "authors.owner_id = users.id WHERE authors.id = books.author_id AND "
+            f"authors.role = 'editor' AND users.id = {test_paths._SETTING}))",
+        )
+
+    def test_conditions_carry_through_via(self) -> None:
+        editor = policy.Policy.from_column(
+            Step(where=lambda author: author.role == "editor"),
+            "owner",
+            "id",
+            condition_arg=test_paths._OWNER,
+        )
+        Base = test_paths._library(
+            [policy.Policy.delegated_access("author", via=editor)],
+            [_AUTHOR_OWNER, editor],
+        )
+        _, warned = test_paths._resolve(Base)
+        self.assertEqual(warned, [])
+        view = _views(Base)
+        [books_view] = [v for v in view.values() if "authors.role" in v]
+        self.assertIn("authors.role = 'editor'", books_view)
+
+
+class TestImplication(unittest.TestCase):
+    """A table is proven by a policy whose conditions the path's imply."""
+
+    def _book(self, book_role: typing.Any, author_role: typing.Any):
+        book = policy.Policy.from_column(
+            Step("author", where=book_role),
+            "owner",
+            "id",
+            condition_arg=test_paths._OWNER,
+        )
+        author = policy.Policy.from_column(
+            Step(where=author_role), "owner", "id", condition_arg=test_paths._OWNER
+        )
+        return test_paths._resolve(test_paths._library([book], [author]))
+
+    def test_value_in_a_larger_set(self) -> None:
+        exprs, warned = self._book(
+            lambda a: a.role == "editor", lambda a: a.role.in_(["editor", "writer"])
+        )
+        self.assertEqual(warned, [])
+        self.assertIn("rls_path_authors", exprs["books"][0])
+
+    def test_set_in_a_larger_set(self) -> None:
+        _, warned = self._book(
+            lambda a: a.role.in_(["writer", "editor"]),
+            lambda a: a.role.in_(["editor", "reviewer", "writer"]),
+        )
+        self.assertEqual(warned, [])
+
+    def test_larger_set_is_not_proven(self) -> None:
+        exprs, warned = self._book(
+            lambda a: a.role.in_(["editor", "writer"]), lambda a: a.role == "editor"
+        )
+        [warning] = warned
+        self.assertIn("with conditions the path's imply", warning)
+        self.assertIn("authors.role IN ('editor', 'writer')", exprs["books"][0])
+
+    def test_no_condition_is_not_proven(self) -> None:
+        _, warned = test_paths._resolve(
+            test_paths._library(
+                [test_paths._BOOK_PATH],
+                [
+                    policy.Policy.from_column(
+                        Step(where=lambda a: a.role == "editor"),
+                        "owner",
+                        "id",
+                        condition_arg=test_paths._OWNER,
+                    )
+                ],
+            )
+        )
+        self.assertEqual(len(warned), 1)
+
+    def test_session_conditions(self) -> None:
+        """A policy with a condition on the session proves the table for
+        paths with the same condition only."""
+        author = policy.Policy.from_column(
+            Step(where=lambda _a, role: role == "editor", where_args=[_ROLE]),
+            "owner",
+            "id",
+            condition_arg=test_paths._OWNER,
+        )
+        _, warned = test_paths._resolve(
+            test_paths._library([test_paths._BOOK_PATH], [author])
+        )
+        self.assertEqual(len(warned), 1)
+        typed = policy.Policy.from_column(
+            Step("author", where=lambda _a, role: role == "editor", where_args=[_ROLE]),
+            "owner",
+            "id",
+            condition_arg=test_paths._OWNER,
+        )
+        _, warned = test_paths._resolve(test_paths._library([typed], [author]))
+        self.assertEqual(warned, [])
+
+
+_HIDE = policy.Policy.from_sqla(
+    expr=lambda: sql.true(),
+    condition_args=[],
+    cmd=policy.Command.select,
+    policy_type=policy.PolicyType.restrictive,
+    name="hide",
+)
+_ONE_STEP = "(EXISTS (SELECT 1 FROM authors WHERE authors.id = books.author_id))"
+
+
+class TestSharedSessionPolicies(unittest.TestCase):
+    """A session-only from_row policy that the policy's own table has too,
+    for its command, grants nothing more when a table the path reads has it:
+    it does not keep that table from granting exactly the rest of the path,
+    nor a delegation from being expanded."""
+
+    def test_one_step(self) -> None:
+        exprs, warned = test_paths._resolve(
+            test_paths._library(
+                [test_paths._BOOK_PATH, _admin()], [_AUTHOR_OWNER, _admin(), _HIDE]
+            )
+        )
+        self.assertEqual(warned, [])
+        self.assertEqual(exprs["books"][0], _ONE_STEP)
+
+    def test_not_for_other_commands(self) -> None:
+        """Books' admin policy only applies to SELECT, while the path
+        policy also applies to UPDATE: an admin could update every book
+        with an author."""
+        exprs, warned = test_paths._resolve(
+            test_paths._library(
+                [test_paths._BOOK_PATH, _admin(policy.Command.select)],
+                [_AUTHOR_OWNER, _admin(), _HIDE],
+            )
+        )
+        self.assertEqual(len(warned), 1)
+        self.assertNotEqual(exprs["books"][0], _ONE_STEP)
+
+    def test_select_policy_for_select(self) -> None:
+        path = policy.Policy.from_column(
+            "author",
+            "owner",
+            "id",
+            condition_arg=test_paths._OWNER,
+            cmd=policy.Command.select,
+        )
+        exprs, warned = test_paths._resolve(
+            test_paths._library(
+                [path, _admin(policy.Command.select)],
+                [_AUTHOR_OWNER, _admin(policy.Command.select), _HIDE],
+            )
+        )
+        self.assertEqual(warned, [])
+        self.assertEqual(exprs["books"][0], _ONE_STEP)
+
+    def test_not_without_the_same_policy(self) -> None:
+        for book_admin in (
+            [],
+            [
+                policy.Policy.from_row(
+                    where=lambda _row, role: role == "superuser",
+                    where_args=[_ROLE],
+                    name="admin",
+                )
+            ],
+            [
+                policy.Policy.from_sqla(
+                    expr=lambda role: role == "admin",
+                    condition_args=[_ROLE],
+                    cmd=policy.Command.all,
+                    name="admin",
+                )
+            ],
+        ):
+            with self.subTest(book_admin=book_admin):
+                _, warned = test_paths._resolve(
+                    test_paths._library(
+                        [test_paths._BOOK_PATH, *book_admin],
+                        [_AUTHOR_OWNER, _admin(), _HIDE],
+                    )
+                )
+                self.assertEqual(len(warned), 1)
+
+    def test_bypass(self) -> None:
+        """Authors' admin policy allows bypass_rls; books' must too."""
+        no_bypass = policy.Policy.from_row(
+            where=lambda _row, role: role == "admin",
+            where_args=[_ROLE],
+            name="admin",
+            allow_bypass_rls=False,
+        )
+        _, warned = test_paths._resolve(
+            test_paths._library(
+                [test_paths._BOOK_PATH, no_bypass], [_AUTHOR_OWNER, _admin(), _HIDE]
+            )
+        )
+        self.assertEqual(len(warned), 1)
+
+    def test_delegation_is_expanded(self) -> None:
+        delegate = policy.Policy.delegated_access("author")
+        exprs, warned = test_paths._resolve(
+            test_paths._library([delegate, _admin()], [_AUTHOR_OWNER, _admin()])
+        )
+        self.assertEqual(warned, [])
+        self.assertIn("rls_path_authors", exprs["books"][0])
+        self.assertNotIn("admin", exprs["books"][0])
+
+    def test_delegation_expands_the_session_policy(self) -> None:
+        """Without the same policy on books, the related table's session
+        policy is expanded into a term of its own."""
+        delegate = policy.Policy.delegated_access("author")
+        exprs, warned = test_paths._resolve(
+            test_paths._library([delegate], [_AUTHOR_OWNER, _admin()])
+        )
+        self.assertEqual(warned, [])
+        self.assertIn(f"{_ROLE_SETTING} = 'admin' AND (EXISTS", exprs["books"][0])
+
+
+if __name__ == "__main__":
+    unittest.main()

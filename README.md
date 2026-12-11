@@ -12,7 +12,7 @@ It is **not** a defense against hostile SQL (for example SQL injection or untrus
 
 ### Assumptions
 
-[`Policy.from_column` and `Policy.delegated_access`](#policyfrom_column-and-policydelegated_access) write a policy from the declarations of the other tables its path reads: they leave a table out, read it through a view, or stop at a table that grants exactly the rest of the path, when those declarations prove that this changes no row a session can access. That proof holds under these assumptions, which the package does not check against the database:
+[`Policy.from_column`, `Policy.from_row` and `Policy.delegated_access`](#policyfrom_column-policyfrom_row-and-policydelegated_access) write a policy from the declarations of the other tables its path reads: they leave a table out, read it through a view, or stop at a table that grants exactly the rest of the path, when those declarations prove that this changes no row a session can access. That proof holds under these assumptions, which the package does not check against the database:
 
 1. **Only this package changes row level security on the tables of the metadata.** Policies are created and dropped by its Alembic integration (or `create_policies_no_commit`); a policy managed elsewhere is declared as an `ExternalPolicy`, and a path never relies on a table that has one.
 2. **The data satisfies its declared constraints.** Foreign keys are valid, immediate and enforced for every row: never `NOT VALID` unless declared so, never bypassed (`session_replication_role = replica`, as `pg_restore --disable-triggers` and logical replication use, or triggers disabled and enabled again). No table that a path reads, nor a table with a path policy, has `INHERITS` children: reading a table returns its children's rows, which its foreign keys do not check, in either direction. Declarative partitions are fine, since they inherit the foreign keys.
@@ -143,11 +143,12 @@ Policy.from_sqla(
 
 The final policy name always ends with a short hash of the policy definition (type, command, expressions and roles), so changing a policy changes its name (see the [alembic docs](./alembic.md)). Two identical policies with the same name on one table would get the same name, so registering a table whose policies share a name raises `ValueError`; give one of them a different `name` or remove the duplicate.
 
-#### Policy.from_column and Policy.delegated_access
+#### Policy.from_column, Policy.from_row and Policy.delegated_access
 
-Most policies that read other tables follow relationships. Two functions declare them by what they mean, and one engine decides how to write them:
+Most policies that read other tables follow relationships. Three functions declare them by what they mean, and one engine decides how to write them:
 
 - **`Policy.from_column(*relationships, column, condition_arg=...)`**: a row is accessible when the relationships lead from it to a row whose `column` equals a context value. With only a column, it compares a column of the row itself.
+- **`Policy.from_row(*relationships, where=..., where_args=[...])`**: a row is accessible when the relationships lead from it to a row for which `where` holds: a condition on that row and any number of context values, such as a role (see [Conditions](#conditions-step-and-from_row)). With no relationships, `where` applies to the row itself, or only to the session (an admin policy).
 - **`Policy.delegated_access(*relationships, via=None)`**: a row is accessible when the relationships lead from it to a row the session can see. With `via`, only through that one policy of the related model.
 
 ```python
@@ -196,9 +197,69 @@ class Note(Base):
     ]
 ```
 
-Each name before the column is a relationship of the model the previous one leads to: many-to-one, one-to-many, or many-to-many through an association table. `cmd`, `name`, `policy_type`, `allow_bypass_rls` and `roles` behave as in [`Policy.from_sqla`](#policyfrom_sqla); `name` defaults to `<policy_type>_<path>_<column>_<comparator name>_<cmd>` for `from_column` and `<policy_type>_<path>_<cmd>` for `delegated_access`. Both can be mixed with other policies in `__rls_policies__`.
+Each name before the column is a relationship of the model the previous one leads to: many-to-one, one-to-many, or many-to-many through an association table. `cmd`, `name`, `policy_type`, `allow_bypass_rls` and `roles` behave as in [`Policy.from_sqla`](#policyfrom_sqla); `name` defaults to `<policy_type>_<path>_<column>_<comparator name>_<cmd>` for `from_column`, `<policy_type>_<path>_where_<where_args>_<cmd>` for `from_row` and `<policy_type>_<path>_<cmd>` for `delegated_access`. They can be mixed with other policies in `__rls_policies__`.
 
-The relationships are only known once SQLAlchemy has configured the mappers, so both return a `DeferredPolicy` declaration rather than a `Policy`. Alembic autogenerate and `create_policies_no_commit` resolve it for you (which configures the mappers, so related models can be defined later in the file or in another module), and that is when errors are raised. Call `rls.policy.resolved_policies(Base.metadata)` to resolve and inspect the policies yourself, for example in a test.
+The relationships are only known once SQLAlchemy has configured the mappers, so all three return a `DeferredPolicy` declaration rather than a `Policy`. Alembic autogenerate and `create_policies_no_commit` resolve it for you (which configures the mappers, so related models can be defined later in the file or in another module), and that is when errors are raised. Call `rls.policy.resolved_policies(Base.metadata)` to resolve and inspect the policies yourself, for example in a test.
+
+##### Conditions: Step and from_row
+
+Role-based rules need more than one column compared with one context value: the role may come from the row a path reaches (a membership row with a `role` column) or from the session (a `provider_type` context value). `Policy.from_row` ends a path with a condition on the whole row, and `rls.policy.Step` puts a condition on any position of a path, in `from_column`, `from_row` and `delegated_access` alike:
+
+```python
+provider_id = ConditionArg(comparator_name="provider_id", type=Integer)
+provider_type = ConditionArg(comparator_name="provider_type", type=String)
+
+
+class Note(Base):
+    __tablename__ = "note"
+    ...
+    __rls_policies__ = [
+        # Admins see every note: depends only on the session.
+        Policy.from_row(
+            where=lambda _note, provider_type: provider_type == "admin",
+            where_args=[provider_type],
+            cmd=Command.select,
+        ),
+        # Leads of the patient's practices manage its notes: the role comes
+        # from the membership row.
+        Policy.from_row(
+            "patient",
+            "practice",
+            "memberships",
+            where=lambda pp, provider_id: (
+                (pp.provider_id == provider_id) & (pp.role == "lead")
+            ),
+            where_args=[provider_id],
+        ),
+        # Providers of type "provider" see the notes of patients at
+        # approved practices: a session condition, then a row condition on
+        # the practice.
+        Policy.from_column(
+            Step(
+                where=lambda _note, provider_type: provider_type == "provider",
+                where_args=[provider_type],
+            ),
+            "patient",
+            Step("practice", where=lambda practice: practice.approved),
+            "providers",
+            "id",
+            condition_arg=provider_id,
+            cmd=Command.select,
+        ),
+        # Guides see the shared notes of their patients: a condition on the
+        # note itself.
+        Policy.delegated_access(
+            Step(where=lambda note: note.kind == "shared"),
+            "patient",
+            via=Patient.by_guide,
+        ),
+    ]
+```
+
+- **`where`** is called with the mapped class of the row it applies to (the model the relationship before it leads to; the policy's own model for a leading `Step(where=...)` or a `from_row` without relationships), then the values of `where_args`, and returns a SQLAlchemy boolean expression. It may read the columns of that row's table, literals, the `where_args`, SQLAlchemy's column operators (`==`, `in_`, `&`, `|`, `~`, `is_`, ...) and a few pure functions (`lower`, `upper`, `coalesce`, `nullif`, `greatest`, `least`, `abs`, `length`). Subqueries, other tables, other functions and SQL text raise a `ValueError`, since the condition may be evaluated in a view that reads the table without row level security. Combine conditions with `&` or `sqlalchemy.and_`: Python's `and` silently keeps only one of them, so every `where_args` value must be used, which catches it.
+- **`from_column(*path, "column", condition_arg=arg)`** is the same as `from_row(*path, where=lambda row, arg: row.column == arg, where_args=[arg])`, and is written the same way, so either form proves the other.
+- **Meaning.** A condition is part of the path, read under the same policies: the `EXISTS` written by hand would have it in its `WHERE` clause. `delegated_access` passes the conditions of its own path on to the terms of `via` and of expansion. `link_policies=True` cannot be combined with conditions.
+- A `Step` without a relationship is only allowed first. An inheriting class at a position with a condition raises a `ValueError` (use `from_sqla`).
 
 ##### What they mean
 
@@ -301,10 +362,10 @@ The new row stays inaccessible to its creator until it is linked, and Postgres a
 
 Subqueries are what makes policies slow: Postgres applies the policies of every table a subquery reads, recursively, and plans the whole tree for every statement on the table, including `bypass_rls()` sessions. Written inline, the tree grows exponentially with the length of the path: in the [load tests](loadtest/README.md#compared-with-delegated_access), planning a point query through a chain of 2, 4, 6 and 8 tables takes 0.3, 2.9, 31 and 348 ms. With JIT on, Postgres also compiles that whole tree whenever the estimated cost exceeds `jit_above_cost`, which [`statement_timeout`](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-STATEMENT-TIMEOUT) cannot interrupt: on Postgres 16, an `UPDATE` of every note in [`test/path_models.py`](test/path_models.py), with the default estimates of unanalyzed tables, compiles 16,915 functions in 117 s written inline, against 159 functions in 0.06 s with `auto`.
 
-With the default `strategy="auto"`, both functions are reduced to **terms**: paths from the model to a column compared with a context value, or to a row that must be visible. `via` joins its policy's paths onto the declared one. Full delegation is expanded into one term per permissive `SELECT` policy of the related table, when the related table forces row level security (its owner would otherwise see every row), gets no policies from `link_policies=True`, its permissive policies are all `from_column` or `delegated_access` policies (for any roles), none of them has a bypass clause the delegating policy lacks (through `via` and nested delegation too: a policy without one never expands a delegation to a table whose policies allow `bypass_rls`), and no expanded term would have to be written inline; otherwise it stays one `EXISTS` over the related table. Each term is then written by the first of these that applies, judged only from the declarations of the tables on its path. Two facts about a table on the path decide:
+With the default `strategy="auto"`, both functions are reduced to **terms**: paths from the model to a column compared with a context value, or to a row that must be visible. `via` joins its policy's paths onto the declared one. Full delegation is expanded into one term per permissive `SELECT` policy of the related table, when the related table forces row level security (its owner would otherwise see every row), gets no policies from `link_policies=True`, its permissive policies are all `from_column`, `from_row` or `delegated_access` policies (for any roles) or [shared session-only policies](#conditions-in-proofs), none of them has a bypass clause the delegating policy lacks (through `via` and nested delegation too: a policy without one never expands a delegation to a table whose policies allow `bypass_rls`), and no expanded term would have to be written inline; otherwise it stays one `EXISTS` over the related table. Each term is then written by the first of these that applies, judged only from the declarations of the tables on its path. Two facts about a table on the path decide:
 
-- A table is **proven** when one of its permissive `SELECT` or `ALL` policies for every role (no `roles`, or `PUBLIC`) has the rest of the path as one of its terms (the same columns, to the same context value: the same setting, cast to the same type), and it has no restrictive `SELECT` or `ALL` policy and no `ExternalPolicy`. Its other permissive policies don't matter. A proven table shows every session every row on the way from a row to the context value, so reading it under its policies or not makes no difference.
-- A table **grants exactly the rest of the path** when it forces row level security (`RlsMode.enable_and_force`, the default; without it, its owner sees every row), every permissive `SELECT` or `ALL` policy of it, for whichever roles, has the rest of the path as its only term, none of them has a bypass clause the policy being written lacks, it gets no policies from `link_policies=True`, and it has no `ExternalPolicy`. Restrictive policies are allowed. Seeing one of its rows then means exactly that the rest of the path holds and its restrictive policies allow the row, which is what the inline subquery checks.
+- A table is **proven** when one of its permissive `SELECT` or `ALL` policies for every role (no `roles`, or `PUBLIC`) has the rest of the path as one of its terms (the same columns, to the same context value: the same setting, cast to the same type), with conditions that the path's conditions imply (see [below](#conditions-in-proofs)), and it has no restrictive `SELECT` or `ALL` policy and no `ExternalPolicy`. Its other permissive policies don't matter. A proven table shows every session every row on the way from a row to the context value, so reading it under its policies or not makes no difference.
+- A table **grants exactly the rest of the path** when it forces row level security (`RlsMode.enable_and_force`, the default; without it, its owner sees every row), every permissive `SELECT` or `ALL` policy of it, for whichever roles, has the rest of the path as its only term (with the same conditions), or is a [shared session-only policy](#conditions-in-proofs), none of them has a bypass clause the policy being written lacks, it gets no policies from `link_policies=True`, and it has no `ExternalPolicy`. Restrictive policies are allowed. Seeing one of its rows then means exactly that the rest of the path holds and its restrictive policies allow the row, which is what the inline subquery checks.
 
 1. **Comparison.** A proven table that the path enters and leaves by its primary key, where an immediate, valid, single-column foreign key from the neighbouring column guarantees the row exists, is **left out**: `note → patient` compares `note.patient_id` directly, and `practice` is left out between the two association tables. The neighbouring columns (and, after the last table, the `ConditionArg`) must have the key's type and collation, ignoring length and precision, so that comparing them directly matches the same values as the foreign key: a `citext` key compared with a `String` context value is read instead. If no table is left, the term is a comparison on the row (`note.patient_id = <patient_id>`).
 2. **View.** If every table left of a `from_column` term is proven, they are read through a **view**: `EXISTS (SELECT 1 FROM rls_path_<table>_<hash> WHERE path_key = note.patient_id)`, where the view is `SELECT patient_practice.patient_id AS path_key FROM patient_practice JOIN provider_practice ON ... WHERE provider_practice.provider_id = <provider_id>`. Postgres inlines the view, so the policy stays an index probe whose cost does not depend on how many rows the session can reach, and its plan holds none of the tables' own policies.
@@ -326,7 +387,9 @@ Two things depend on a view's owner:
 
 **Not optimized (yet).** These cases are written with a one-step `EXISTS` or inline, which is correct but keeps more of the planning cost. They could be supported with more work:
 
-- permissive policies that depend only on the session, such as an admin policy written with `from_sqla`: they keep a table from granting exactly the rest of a path, so the one-step `EXISTS` does not apply there, and they keep full delegation from being expanded (see the [roadmap](#roadmap-policies-that-depend-on-the-session));
+- permissive policies that depend only on the session but are written with `from_sqla`, or that the table being written does not also have: they keep a table from granting exactly the rest of a path, so the one-step `EXISTS` does not apply there, and they keep full delegation from being expanded; declare them with `from_row` on every table (see [Conditions in proofs](#conditions-in-proofs));
+- conditions on a table in the middle of a path whose own policies have them: the table is proven only by a policy with conditions that the path's imply, and a view does not yet fold a table's own conditions in;
+- paths that read a table twice (peer paths, such as other providers of the same practice), and conditions on the row being written that differ from those on the row read (`WITH CHECK`); both need `from_sqla` for now;
 - tables whose proving policy is limited to some `roles`, or which have an `ExternalPolicy`;
 - tables without policies (row level security disabled), which are visible to every session but are not taken as proven;
 - a proven part of a path after an unproven one, which could be read through a view while the rest is read inline;
@@ -348,16 +411,25 @@ Two things depend on a view's owner:
 
 Policy names are derived from the declaration, so autogenerate replaces the policies once.
 
-##### Roadmap: policies that depend on the session
+##### Conditions in proofs
 
-Some rules depend on the session as well as the path, such as "providers *of type provider* see their practices' rows" (`rls.provider_type = 'provider'`), and many schemas give every table an admin or bypass policy that depends only on the session. Today these are written with `from_sqla`, so the engine knows nothing about them: a path policy with such a condition must be written by hand, and an admin policy keeps its table from granting exactly the rest of a path. The design leaves room for them without changing what a policy means:
+Conditions are split at their top-level `AND` into conjuncts, and each conjunct is placed by what it reads:
 
-- **`when=`**, an argument of both functions: an expression of context values only (e.g. `when=lambda provider_type: provider_type == "provider"`), and a separate declaration of a policy that has only a `when` (e.g. an admin policy). It is the same for every row of a statement, so a term becomes "`when` and the path", written as `<when> AND <path as above>`: comparisons, views and one-step `EXISTS` are unchanged, and views stay shared, since they don't include it.
-- **Proofs.** A term's identity is its path plus its `when`. A table is proven for a term when one of its policies has the same path and a `when` that the term's `when` implies (for now: the same expression, or none). It grants exactly the rest of the path when its other permissive policies are `when`-only policies that the table being written also has for the same commands, which an admin policy shared by every table is: when its condition holds, both tables grant every row anyway.
-- **`via` and expansion** carry the `when` of the policy they follow, joined with `AND` to the policy's own, so `delegated_access("account", via=Account.provider_access)` keeps the related policy's provider type check.
-- **Row filters** (e.g. "only unapproved practices can be deleted") are a different kind of condition, since they depend on the row: a `where=` that applies to the policy's own table only. A permissive policy with one never proves its table, and a restrictive one doesn't stop it from granting exactly the rest of a path.
+- **Session-only conjuncts** (no column, e.g. `provider_type == "provider"`) are the same for every row of a statement, so they are written once, outside the path: `<session conjuncts> AND <path as above>`. Views stay shared, since they don't include them.
+- **Conjuncts on the policy's own row** are written on the row, like a comparison.
+- **Conjuncts on a row the path reads** go into the `WHERE` clause of the view or `EXISTS` that reads its table, and keep that table from being left out.
 
-The internal plan is already per term, with the session-only bypass clause handled separately from the path, so `when` fits in as another part of a term rather than a new strategy.
+A path's conditions are part of its identity: a table is proven for the rest of a path when one of its policies has the same path, with conditions that the path's conditions imply. For now, a condition implies another when every conjunct of the second is one of the first, or when both compare the same column with `IN` (or `=`) literal values, the first with a subset of the second's (`role = 'lead'` implies `role IN ('lead', 'assistant')`). A table whose own proving policy has no conditions is proven whatever the path's conditions.
+
+A permissive `from_row` policy without relationships whose `where` depends only on the session, for every role, such as an admin policy, grants every row of its table when its condition holds. When the table being written has the same policy (the same conjuncts), for `ALL` or for the command being written, the same policy on a table the path reads grants nothing the table being written does not already grant. So it is **shared**: it does not keep that table from granting exactly the rest of a path, and full delegation is expanded without it. When the shared policy of the read table allows `bypass_rls`, the writer's must too. A `SELECT`-only admin policy is not shared with a table whose path policy is `ALL`, since the policy written would then grant admins `UPDATE` and `DELETE` that the table being written does not.
+
+`test/test_paths_db.py` checks every plan with conditions against `inline` on a database, including shared admin policies, restrictive policies and delegation.
+
+##### Roadmap
+
+- **Peer paths**: a path that reads a table twice, such as the providers of the practices the session's provider belongs to.
+- **`check=`**: a different condition for `WITH CHECK`, such as "only unapproved practices can be deleted".
+- **Folding**: a view that also applies the conditions of a table's own proving policy, so that a middle table with conditions does not need the path to repeat them.
 
 #### ExternalPolicy
 
@@ -441,7 +513,7 @@ OR owner_id = (SELECT CAST(nullif(current_setting('rls.account_id', true), '') A
 Two details of this keep policies cheap as their number grows (see the [load test](loadtest/README.md#number-of-policies)):
 
 - Each setting is read in a scalar subquery, which Postgres evaluates once per statement. A bare `current_setting(...)` is evaluated again for every row the policy is checked on.
-- The `bypass_rls` check comes first. Postgres stops at the first true argument of an `OR`, so a `bypass_rls()` session does not evaluate the rest of the policy, including any subquery in it (such as the `EXISTS` of a [path policy](#policyfrom_column-and-policydelegated_access)).
+- The `bypass_rls` check comes first. Postgres stops at the first true argument of an `OR`, so a `bypass_rls()` session does not evaluate the rest of the policy, including any subquery in it (such as the `EXISTS` of a [path policy](#policyfrom_column-policyfrom_row-and-policydelegated_access)).
 
 Array settings are additionally cast (`CAST((SELECT ...) AS INTEGER[])`), so that `column == any_(x)` compares with the array's elements.
 
