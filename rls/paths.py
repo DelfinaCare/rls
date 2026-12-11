@@ -73,13 +73,16 @@ calls a function that raises the error the inline subquery would (see
 ``PrivilegeCheck``).
 """
 
+import contextvars
 import dataclasses
-import dis
+import datetime
+import decimal
 import enum
 import hashlib
 import json
 import re
 import typing
+import uuid
 import warnings
 
 import sqlalchemy
@@ -399,24 +402,31 @@ def _value(condition_arg: policy.ConditionArg) -> elements.ColumnElement:
 
 # SQL functions a condition may call: built in, immutable, and reading only
 # their arguments.
-_ALLOWED_FUNCTIONS = frozenset(
-    {"abs", "coalesce", "greatest", "least", "length", "lower", "nullif", "upper"}
+# What a ``where`` may contain (see ``_Where``): anything else raises, and
+# the policy can be written with ``from_sqla``.
+_FUNCTIONS = frozenset({"coalesce", "length", "lower", "upper"})
+_COMPARISONS = frozenset(
+    {
+        operators.eq,
+        operators.ne,
+        operators.lt,
+        operators.le,
+        operators.gt,
+        operators.ge,
+    }
 )
-_ALLOWED_ELEMENTS = (
-    elements.BinaryExpression,
-    elements.BooleanClauseList,
-    elements.ClauseList,
-    elements.Grouping,
-    elements.UnaryExpression,
-    elements.AsBoolean,
-    elements.Cast,
-    elements.TypeCoerce,
-    elements.Tuple,
-    elements.Case,
-    elements.BindParameter,
-    elements.Null,
-    elements.True_,
-    elements.False_,
+_NULL_TESTS = frozenset({operators.is_, operators.is_not})
+_SET_TESTS = frozenset({operators.in_op, operators.not_in_op})
+_LITERAL_TYPES = (
+    str,
+    int,
+    float,
+    decimal.Decimal,
+    datetime.date,
+    datetime.time,
+    datetime.timedelta,
+    uuid.UUID,
+    enum.Enum,
 )
 
 
@@ -483,22 +493,26 @@ def _wraps_binds(element: typing.Any) -> bool:
     return any(getattr(t, "_has_bind_expression", True) for t in (type_, adapted))
 
 
-# Opcodes that test a Python truth value: ``and``, ``or``, ``not``, chained
-# comparisons and conditional expressions.
-_BRANCH_OPCODES = frozenset({"TO_BOOL", "UNARY_NOT"})
+# While a ``where`` runs, testing the truth of an ``==`` or ``!=`` SQL
+# expression raises (other SQL expressions always do): ``a and b``, ``not
+# a`` or ``a == b == c`` would otherwise silently keep only one condition.
+_TESTING_WHERE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "rls_testing_where", default=False
+)
+_binary_bool = elements.BinaryExpression.__bool__
 
 
-def _branches(where: typing.Any) -> bool:
-    """Whether the code of ``where`` (not of functions it calls) tests the
-    truth of a value: SQLAlchemy expressions are not bools, so such a
-    ``where`` silently keeps only some of its conditions."""
-    code = getattr(where, "__code__", None)
-    if code is None:
-        return False
-    return any(
-        i.opname in _BRANCH_OPCODES or "JUMP_IF" in i.opname
-        for i in dis.get_instructions(code)
-    )
+def _guarded_bool(self: elements.BinaryExpression) -> bool:
+    if _TESTING_WHERE.get():
+        raise TypeError(
+            "the truth of a SQL expression is not defined in a where: combine "
+            "conditions with &, | and ~ (or sqlalchemy.and_, or_ and not_), "
+            "not Python's and, or, not or chained comparisons"
+        )
+    return _binary_bool(self)
+
+
+elements.BinaryExpression.__bool__ = _guarded_bool  # type: ignore[method-assign]
 
 
 def _constant_values(
@@ -544,6 +558,137 @@ def _constant_values(
     return left.name, literals
 
 
+@dataclasses.dataclass
+class _Where:
+    """Checks a ``where`` against what it may contain:
+
+    - conditions: ``&``, ``|`` and ``~`` of conditions, a comparison
+      (``==``, ``!=``, ``<``, ``<=``, ``>``, ``>=``) of two operands, an
+      operand ``IS [NOT] NULL`` (``TRUE``, ``FALSE``), an operand ``[NOT]
+      IN`` literals, a boolean column of the table, ``true()`` and
+      ``false()``, and a boolean function call (``coalesce(flag, false)``);
+    - operands: a column of the table, a ``where_arg``, a literal of a
+      plain Python type (``str``, ``int``, ``Decimal``, ``date``, an
+      ``Enum`` member, ...) whose type does not wrap binds in SQL, ``NULL``,
+      and ``lower``, ``upper``, ``length`` and ``coalesce`` of operands.
+
+    Every piece of it is SQL whose meaning is known, which reads only the
+    row and the session (a view may evaluate it without row level
+    security)."""
+
+    table: sqlalchemy.Table
+    args: dict[int, policy.ConditionArg]
+    used: set[int]
+    error: typing.Callable[[str], ValueError]
+
+    def reject(self, element: typing.Any, what: str) -> typing.NoReturn:
+        raise self.error(
+            f"its where contains {what} ({element}); a where may only compare "
+            f"columns of {self.table.fullname!r}, where_args and literals (with "
+            f"==, !=, <, <=, >, >=, is_, in_ and {sorted(_FUNCTIONS)}), "
+            "combined with &, | and ~; write other policies with from_sqla"
+        )
+
+    def condition(self, element: typing.Any) -> None:
+        if isinstance(element, elements.Grouping):
+            self.condition(element.element)
+        elif isinstance(element, elements.BooleanClauseList):
+            if element.operator not in (operators.and_, operators.or_):
+                self.reject(element, "an operator other than AND and OR")
+            for clause in element.clauses:
+                self.condition(clause)
+        elif isinstance(element, elements.AsBoolean):
+            # A boolean column, or NOT one.
+            if element.operator not in (operators.is_true, operators.is_false):
+                self.reject(element, "a unary operator other than NOT")
+            self.condition(element.element)
+        elif isinstance(element, elements.UnaryExpression):
+            if element.operator is not operators.inv or element.modifier is not None:
+                self.reject(element, "a unary operator other than NOT")
+            self.condition(element.element)
+        elif isinstance(element, (elements.True_, elements.False_)):
+            pass
+        elif isinstance(element, sql.functions.FunctionElement) and isinstance(
+            element.type, sqltypes.Boolean
+        ):
+            # coalesce(flag, false)
+            self.operand(element)
+        elif isinstance(element, sqlalchemy.Column):
+            self.column(element)
+            if not isinstance(element.type, sqltypes.Boolean):
+                self.reject(element, "a column that is not boolean as a condition")
+        elif isinstance(element, elements.BinaryExpression):
+            if element.operator in _COMPARISONS:
+                self.operand(element.left)
+                self.operand(element.right)
+            elif element.operator in _NULL_TESTS:
+                self.operand(element.left)
+                if not isinstance(
+                    element.right, (elements.Null, elements.True_, elements.False_)
+                ):
+                    self.reject(element, "IS with something other than NULL")
+            elif element.operator in _SET_TESTS:
+                self.operand(element.left)
+                self.literals(element.right)
+            else:
+                self.reject(
+                    element,
+                    f"the operator {getattr(element.operator, '__name__', element.operator)}",
+                )
+        else:
+            self.reject(element, type(element).__name__)
+
+    def operand(self, element: typing.Any) -> None:
+        if id(element) in self.args:
+            self.used.add(id(element))
+        elif isinstance(element, elements.Grouping):
+            self.operand(element.element)
+        elif isinstance(element, sqlalchemy.Column):
+            self.column(element)
+        elif isinstance(element, elements.BindParameter):
+            self.literals(element)
+        elif isinstance(element, (elements.Null, elements.True_, elements.False_)):
+            pass
+        elif isinstance(element, sql.functions.FunctionElement):
+            # A schema-qualified name (func.app.lower) may be any function.
+            if (
+                type(element) not in (sql.functions.Function, sql.functions.coalesce)
+                or getattr(element, "packagenames", None)
+                or element.name.lower() not in _FUNCTIONS
+            ):
+                self.reject(element, f"a call to {element.name}()")
+            for argument in element.clauses.clauses:
+                self.operand(argument)
+        else:
+            self.reject(element, type(element).__name__)
+
+    def column(self, element: sqlalchemy.Column) -> None:
+        if element.table is not self.table:
+            raise self.error(
+                f"its where reads {element.table}.{element.name}; a where may "
+                f"only read columns of {self.table.fullname!r}"
+            )
+
+    def literals(self, element: typing.Any) -> None:
+        """A literal, or the literals of ``IN``."""
+        if not isinstance(element, elements.BindParameter):
+            self.reject(element, f"{type(element).__name__} where literals go")
+        if element.callable is not None:
+            # Its value is only known when the statement is compiled.
+            self.reject(element, "a bind parameter with a callable value")
+        if _wraps_binds(element):
+            # Compiling the bind (directly or through a Postgres variant)
+            # wraps it in its type's bind_expression, which this check does
+            # not see and could read other tables.
+            self.reject(
+                element, f"a literal of {element.type!r}, which wraps it in SQL"
+            )
+        values = list(element.value or ()) if element.expanding else [element.value]
+        for value in values:
+            if value is not None and not isinstance(value, _LITERAL_TYPES):
+                self.reject(element, f"a literal of Python type {type(value)}")
+
+
 def _compile_where(
     step: policy.Step,
     mapper: orm.Mapper,
@@ -554,17 +699,13 @@ def _compile_where(
     table = typing.cast(sqlalchemy.Table, mapper.local_table)
     values = [_value(arg) for arg in step.where_args]
     args = {id(value): arg for value, arg in zip(values, step.where_args, strict=True)}
-    if _branches(step.where):
-        raise error(
-            "its where uses Python's and, or, not, a chained comparison or "
-            "'if' (which keep only one of the conditions, since a SQL "
-            "expression is not a bool); combine conditions with &, | and ~, "
-            "or sqlalchemy.and_ and or_"
-        )
+    token = _TESTING_WHERE.set(True)
     try:
         result = step.where(mapper.class_, *values)
     except Exception as exc:
         raise error(f"its where raised {exc!r}") from exc
+    finally:
+        _TESTING_WHERE.reset(token)
     if isinstance(result, bool):
         raise error(
             "its where returned a Python bool, not an expression (combine "
@@ -577,65 +718,10 @@ def _compile_where(
     ):
         raise error("its where must return a SQLAlchemy boolean expression")
     used: set[int] = set()
-    for element in sql.visitors.iterate(result):
-        if id(element) in args:
-            used.add(id(element))
-        elif isinstance(element, sqlalchemy.Column):
-            if element.table is not table:
-                raise error(
-                    f"its where reads {element.table}.{element.name}; a where "
-                    f"may only read columns of {table.fullname!r}"
-                )
-        elif isinstance(element, sql.functions.FunctionElement):
-            # A schema-qualified name (func.app.lower) may be any function.
-            if (
-                getattr(element, "packagenames", ())
-                or element.name.lower() not in _ALLOWED_FUNCTIONS
-            ):
-                raise error(
-                    f"its where calls {element}; a where may only call "
-                    f"{sorted(_ALLOWED_FUNCTIONS)}, unqualified"
-                )
-        elif any(
-            isinstance(getattr(element, name, None), operators.custom_op)
-            for name in ("operator", "modifier")
-        ):
-            # .op() and .bool_op() may name any operator, whose function can
-            # read anything.
-            raise error(
-                f"its where uses the custom operator {element}; a where may "
-                "only use SQLAlchemy's own operators"
-            )
-        elif _wraps_binds(element):
-            # Compiling a bind (directly, under type_coerce or through a
-            # Postgres variant) wraps it in its type's bind_expression, which
-            # this walk does not see and could read other tables.
-            type_ = getattr(element, "type", None)
-            raise error(
-                f"its where has {element} of type {type_!r}, which wraps binds "
-                "in SQL (bind_expression); use a type without one"
-            )
-        elif isinstance(element, elements.BindParameter) and (
-            element.callable is not None
-        ):
-            # Its value is only known when the statement is compiled, so
-            # the proofs could not compare it.
-            raise error(
-                f"its where has a bind parameter with a callable value "
-                f"({element.key}); use a literal or a where_arg"
-            )
-        elif not isinstance(element, _ALLOWED_ELEMENTS):
-            raise error(
-                f"its where contains {type(element).__name__} ({element}); a "
-                "where may only compare columns of its table with literals and "
-                "where_args, with no subqueries or SQL text"
-            )
+    _Where(table, args, used, error).condition(result)
     unused = [arg.comparator_name for value, arg in args.items() if value not in used]
     if unused:
-        raise error(
-            f"its where does not use where_args {unused} (combine conditions "
-            "with & or sqlalchemy.and_: Python's 'and' keeps only one of them)"
-        )
+        raise error(f"its where does not use where_args {unused}")
     conjuncts = []
     for part in _flatten_and(result):
         identity = None

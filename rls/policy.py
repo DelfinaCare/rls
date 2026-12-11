@@ -285,16 +285,13 @@ class Step:
     Without a relationship (``Step(where=...)``), only allowed first, the
     condition is on the policy's own row.
 
-    The expression may only read columns of that row's table, literals,
-    the ``where_args`` and the operators of SQLAlchemy columns (``==``,
-    ``in_``, ``&``, ``|``, ``~``, ``is_``, ...) and a few pure functions
-    (``lower``, ``upper``, ``coalesce``, ...): no subqueries, no other
-    tables and no other SQL functions, since the policy may evaluate it in
-    a view that reads its table without row level security.  Combine conditions
-    with ``&``, ``|`` and ``~`` (or ``sqlalchemy.and_`` and ``or_``), not
-    Python's ``and``, ``or``, ``not`` or chained comparisons, which silently
-    keep only one of them and are rejected.  Every ``where_args`` value must
-    be used.
+    The expression may only compare columns of that row's table, literals
+    and the ``where_args`` (``==``, ``!=``, ``<``, ..., ``is_``, ``in_``),
+    with ``lower``, ``upper``, ``length`` and ``coalesce``, combined with
+    ``&``, ``|`` and ``~``, since the policy may evaluate it in a view that
+    reads its table without row level security; see the README for the
+    full list.  Python's ``and``, ``or`` and ``not`` on SQL comparisons
+    raise.  Every ``where_args`` value must be used.
     """
 
     __slots__ = ("relationship", "where", "where_args")

@@ -131,20 +131,41 @@ class TestValidation(unittest.TestCase):
             (lambda book: (book.id != 3) or (book.published == True), []),
             (lambda book: 1 < book.id < 3, []),
             (lambda book: not book.published, []),
-            (lambda book: book.id == (3 if book.published else 4), []),
         ):
             with self.subTest(where=where):
-                self._assert_raises("Python's and, or, not", where, args)
+                self._assert_raises("Python's and, or, not|Python bool", where, args)
 
-    def test_unused_where_arg(self) -> None:
-        """A where_arg a where does not use is a mistake (e.g. in a helper
-        that uses Python's 'and', whose code is not inspected)."""
-
+    def test_python_and_in_a_helper(self) -> None:
         def both(book: typing.Any, owner: typing.Any, role: typing.Any) -> typing.Any:
             return _first(book.author_id == owner, book.published == role)
 
+        self._assert_raises("Python's and, or, not", both, [test_paths._OWNER, _ROLE])
+
+    def test_python_branching_outside_the_condition(self) -> None:
+        """Plain Python on values that are not SQL expressions is fine,
+        such as a where chosen by a factory or a closure flag."""
+
+        def where_for(published: bool) -> typing.Any:
+            if published:
+                return lambda book: book.published
+            return lambda book: sql.true()
+
+        flag = True
+        for where in (
+            where_for(True),
+            where_for(False),
+            lambda book: book.id == 3 if flag else book.id == 4,
+        ):
+            with self.subTest(where=where):
+                policy.resolved_policies(
+                    test_paths._library([policy.Policy.from_row(where=where)]).metadata
+                )
+
+    def test_unused_where_arg(self) -> None:
         self._assert_raises(
-            r"does not use where_args \['role'\]", both, [test_paths._OWNER, _ROLE]
+            r"does not use where_args \['role'\]",
+            lambda book, owner, role: book.author_id == owner,
+            [test_paths._OWNER, _ROLE],
         )
 
     def test_python_bool(self) -> None:
@@ -162,13 +183,13 @@ class TestValidation(unittest.TestCase):
     def test_subquery(self) -> None:
         users = sql.table("users", sql.column("id"))
         self._assert_raises(
-            "no subqueries",
+            "ScalarSelect|Select|Exists",
             lambda book: book.author_id.in_(sqlalchemy.select(users.c.id)),
         )
 
     def test_sql_text(self) -> None:
         self._assert_raises(
-            "no subqueries or SQL text",
+            "ColumnClause|TextClause",
             lambda book: sql.literal_column("true", sqlalchemy.Boolean),
         )
 
@@ -176,38 +197,38 @@ class TestValidation(unittest.TestCase):
         """``func.app.abs`` is whatever ``app.abs`` is, not the
         builtin."""
         self._assert_raises(
-            r"calls app.abs\(.*unqualified",
+            r"call to abs\(\) \(app.abs",
             lambda book: sql.func.app.abs(book.id) == 1,
         )
 
     def test_custom_operator(self) -> None:
         self._assert_raises(
-            "custom operator",
+            "custom_op",
             lambda book: book.id.bool_op("OPERATOR(app.===)")(1),
         )
-        self._assert_raises("custom operator", lambda book: book.id.op("@@@")(1) == 1)
+        self._assert_raises("custom_op|@@@", lambda book: book.id.op("@@@")(1) == 1)
 
     def test_bind_expression(self) -> None:
         """A type's bind_expression is only added when the bind is
         compiled, so it is not checked like the rest: it could read another
         table, from a view that bypasses its policies."""
         self._assert_raises(
-            "bind_expression",
+            "wraps it in SQL|TypeCoerce",
             lambda book: book.id == sqlalchemy.literal(1, _OtherTableId()),
         )
         self._assert_raises(
-            "bind_expression",
+            "wraps it in SQL|TypeCoerce",
             lambda book: book.published == sqlalchemy.literal("x", _UpperInSql()),
         )
         self._assert_raises(
-            "bind_expression",
+            "wraps it in SQL|TypeCoerce",
             lambda book: (
                 book.id
                 == sqlalchemy.type_coerce(sqlalchemy.literal(1), _OtherTableId())
             ),
         )
         self._assert_raises(
-            "bind_expression",
+            "wraps it in SQL|TypeCoerce",
             lambda book: (
                 book.id
                 == sqlalchemy.literal(
@@ -226,7 +247,7 @@ class TestValidation(unittest.TestCase):
 
     def test_functions(self) -> None:
         self._assert_raises(
-            r"calls random\(\)", lambda book: sql.func.random() > book.id
+            r"call to random\(\)", lambda book: sql.func.random() > book.id
         )
         exprs, _ = test_paths._resolve(
             test_paths._library(
