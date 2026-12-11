@@ -178,6 +178,22 @@ class TestValidation(unittest.TestCase):
             "bind_expression",
             lambda book: book.published == sqlalchemy.literal("x", _UpperInSql()),
         )
+        self._assert_raises(
+            "bind_expression",
+            lambda book: (
+                book.id
+                == sqlalchemy.type_coerce(sqlalchemy.literal(1), _OtherTableId())
+            ),
+        )
+        self._assert_raises(
+            "bind_expression",
+            lambda book: (
+                book.id
+                == sqlalchemy.literal(
+                    1, sqlalchemy.Integer().with_variant(_OtherTableId(), "postgresql")
+                )
+            ),
+        )
 
     def test_callable_bind(self) -> None:
         self._assert_raises(

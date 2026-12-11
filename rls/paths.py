@@ -469,6 +469,19 @@ _PLAIN_TYPES = frozenset(
 )
 
 
+def _wraps_binds(element: typing.Any) -> bool:
+    """Whether ``element`` has a type that wraps binds in SQL, as written
+    or as adapted to Postgres (``with_variant``)."""
+    type_ = getattr(element, "type", None)
+    if type_ is None:
+        return False
+    try:
+        adapted = type_.dialect_impl(policy._POSTGRES_DIALECT)
+    except Exception:  # noqa: BLE001 - an unknown type is taken to wrap them
+        return True
+    return any(getattr(t, "_has_bind_expression", True) for t in (type_, adapted))
+
+
 def _constant_values(
     expr: elements.ColumnElement, table: sqlalchemy.Table
 ) -> tuple[str, frozenset[typing.Any]] | None:
@@ -567,15 +580,14 @@ def _compile_where(
                 f"its where uses the custom operator {element}; a where may "
                 "only use SQLAlchemy's own operators"
             )
-        elif isinstance(element, elements.BindParameter) and getattr(
-            element.type, "_has_bind_expression", True
-        ):
-            # Compiling the bind wraps it in its type's bind_expression,
-            # which this walk does not see and could read other tables.
+        elif _wraps_binds(element):
+            # Compiling a bind (directly, under type_coerce or through a
+            # Postgres variant) wraps it in its type's bind_expression, which
+            # this walk does not see and could read other tables.
+            type_ = getattr(element, "type", None)
             raise error(
-                f"its where has a bind parameter ({element.key}) of type "
-                f"{element.type!r}, which wraps it in SQL (bind_expression); "
-                "use a type without one"
+                f"its where has {element} of type {type_!r}, which wraps binds "
+                "in SQL (bind_expression); use a type without one"
             )
         elif isinstance(element, elements.BindParameter) and (
             element.callable is not None
