@@ -150,6 +150,7 @@ class TestStrategy(unittest.TestCase):
                 policy.Policy.from_column("owner", "id", condition_arg=_OWNER)
             ]
 
+        Base.models = (User, Note)  # type: ignore[attr-defined]
         return Base
 
     def test_from_primary_key_is_from_column_on_the_key(self) -> None:
