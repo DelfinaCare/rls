@@ -507,11 +507,24 @@ def _compile_where(
                     f"may only read columns of {table.fullname!r}"
                 )
         elif isinstance(element, sql.functions.FunctionElement):
-            if element.name.lower() not in _ALLOWED_FUNCTIONS:
+            # A schema-qualified name (func.app.lower) may be any function.
+            if (
+                getattr(element, "packagenames", ())
+                or element.name.lower() not in _ALLOWED_FUNCTIONS
+            ):
                 raise error(
-                    f"its where calls {element.name}(); a where may only call "
-                    f"{sorted(_ALLOWED_FUNCTIONS)}"
+                    f"its where calls {element}; a where may only call "
+                    f"{sorted(_ALLOWED_FUNCTIONS)}, unqualified"
                 )
+        elif isinstance(element, elements.BindParameter) and (
+            element.callable is not None
+        ):
+            # Its value is only known when the statement is compiled, so
+            # the proofs could not compare it.
+            raise error(
+                f"its where has a bind parameter with a callable value "
+                f"({element.key}); use a literal or a where_arg"
+            )
         elif not isinstance(element, _ALLOWED_ELEMENTS):
             raise error(
                 f"its where contains {type(element).__name__} ({element}); a "
@@ -840,7 +853,7 @@ class _Writer:
     keys of their conditions, with whether they allow ``bypass_rls``: when
     one of them holds, the table grants every row, so the same policy of a
     table the path reads grants nothing more (an admin policy that every
-    table has)."""
+    table has).  A restrictive policy has none: it must hold on its own."""
 
     allow_bypass_rls: bool = True
     shared: tuple[tuple[frozenset[str], bool], ...] = ()
@@ -894,6 +907,10 @@ def _session_only(p: typing.Any, mapper: orm.Mapper) -> frozenset[str] | None:
 
 
 def _writer(p: typing.Any, mapper: orm.Mapper) -> _Writer:
+    if p.policy_type is not policy.PolicyType.permissive:
+        # A restrictive policy must hold on its own: that its table's
+        # permissive admin policy grants the row does not make it hold.
+        return _Writer(p.allow_bypass_rls)
     table = typing.cast(sqlalchemy.Table, mapper.local_table)
     declared = _declared(table, table.metadata)
     shared: list[tuple[frozenset[str], bool]] = []

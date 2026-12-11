@@ -151,6 +151,22 @@ class TestValidation(unittest.TestCase):
             lambda book: sql.literal_column("true", sqlalchemy.Boolean),
         )
 
+    def test_qualified_function(self) -> None:
+        """``func.app.abs`` is whatever ``app.abs`` is, not the
+        builtin."""
+        self._assert_raises(
+            r"calls app.abs\(.*unqualified",
+            lambda book: sql.func.app.abs(book.id) == 1,
+        )
+
+    def test_callable_bind(self) -> None:
+        self._assert_raises(
+            "callable value",
+            lambda book: book.id.in_(
+                sqlalchemy.bindparam("ids", callable_=lambda: [1], expanding=True)
+            ),
+        )
+
     def test_functions(self) -> None:
         self._assert_raises(
             r"calls random\(\)", lambda book: sql.func.random() > book.id
@@ -505,6 +521,25 @@ class TestSharedSessionPolicies(unittest.TestCase):
             )
         )
         self.assertEqual(len(warned), 1)
+
+    def test_not_for_restrictive_policies(self) -> None:
+        """A restrictive policy must hold on its own, whatever books' admin
+        policy grants: an admin must still own the book."""
+        restrictive = policy.Policy.from_column(
+            "author",
+            "owner",
+            "id",
+            condition_arg=test_paths._OWNER,
+            policy_type=policy.PolicyType.restrictive,
+        )
+        exprs, warned = test_paths._resolve(
+            test_paths._library(
+                [_admin(), restrictive], [_AUTHOR_OWNER, _admin(), _HIDE]
+            )
+        )
+        self.assertEqual(len(warned), 1)
+        self.assertNotIn(_ONE_STEP, exprs["books"])
+        self.assertIn("owner_id", exprs["books"][1])
 
     def test_delegation_is_expanded(self) -> None:
         delegate = policy.Policy.delegated_access("author")
