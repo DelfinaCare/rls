@@ -294,6 +294,74 @@ class OwnerBypassingRlsEquivalenceTests(_Equivalence):
     expected_views = 3
 
 
+class OneStepEquivalenceTests(_Equivalence):
+    """A restrictive from_sqla policy hides practice 2, and no table has an
+    admin policy: practice is not proven, but seeing a practice means
+    exactly that its providers path holds, so paths through it stop there."""
+
+    options = path_models.Options(admin=False, restrict_practices=True)
+    expected_views = 2
+
+    def test_hidden_practice_stays_hidden(self) -> None:
+        self.assertEqual(self.auto["provider 1"]["note read"], [(1,), (2,), (3,), (6,)])
+
+
+class DelegatedEquivalenceTests(_Equivalence):
+    """Notes delegate to their patient.  Patient's admin policy is not a
+    path, so the delegation is one EXISTS over patient."""
+
+    options = path_models.Options(notes="delegated")
+    expected_views = 2
+
+    def test_expected_rows(self) -> None:
+        # What the three from_column paths of the default notes grant.
+        self.assertEqual(
+            self.auto["provider 1"]["note read"], [(1,), (2,), (3,), (4,), (6,)]
+        )
+        self.assertEqual(self.auto["patient 1"]["note read"], [(1,), (2,)])
+        self.assertEqual(len(self.auto["admin"]["note read"]), 9)
+
+
+class ExpandedDelegationEquivalenceTests(_Equivalence):
+    """Without admin policies, every permissive policy of patient is a
+    path, so the delegation is expanded into one path per policy."""
+
+    options = path_models.Options(notes="delegated", admin=False)
+    expected_views = 3
+
+
+class RestrictedDelegationEquivalenceTests(_Equivalence):
+    """The expanded paths would read patient under its restrictive policy,
+    so the delegation stays one EXISTS over patient."""
+
+    options = path_models.Options(
+        notes="delegated", admin=False, restrict_accounts=True
+    )
+    expected_views = 2
+
+    def test_archived_accounts_stay_hidden(self) -> None:
+        self.assertEqual(self.auto["provider 1"]["note read"], [(1,), (2,), (3,), (4,)])
+
+
+class ViaEquivalenceTests(_Equivalence):
+    """Notes delegate to each of patient's provider rules with via=."""
+
+    options = path_models.Options(notes="via")
+    expected_views = 3
+
+    def test_expected_rows(self) -> None:
+        self.assertEqual(
+            self.auto["provider 1"]["note read"], [(1,), (2,), (3,), (4,), (6,)]
+        )
+        self.assertEqual(self.auto["provider 3"]["note read"], [(1,), (2,), (3,), (5,)])
+        self.assertEqual(self.auto["patient 1"]["note read"], [(1,), (2,)])
+
+
+class RestrictedViaEquivalenceTests(_Equivalence):
+    options = path_models.Options(notes="via", restrict_accounts=True)
+    expected_views = 2
+
+
 class PatientSideTests(unittest.TestCase):
     """Patients see their practices' providers: the policies read each
     other's tables in a cycle, which only views whose owner bypasses RLS
@@ -449,16 +517,17 @@ class PrivilegeTests(unittest.TestCase):
     def _database(self, strategy: str) -> tuple[typing.Any, sqlalchemy.Engine]:
         Base = test_paths._library(
             [
-                policy.Policy.from_path(
+                policy.Policy.from_column(
                     "author",
                     "owner",
+                    "id",
                     condition_arg=test_paths._OWNER,
                     strategy=strategy,
                 )
             ],
             author_policies=[
-                policy.Policy.from_path(
-                    "owner", condition_arg=test_paths._OWNER, strategy=strategy
+                policy.Policy.from_column(
+                    "owner", "id", condition_arg=test_paths._OWNER, strategy=strategy
                 )
             ],
         )
@@ -711,7 +780,7 @@ class AlembicTests(unittest.TestCase):
             __table_args__ = schema
             id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
             __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-                policy.Policy.from_primary_key(owner_arg)
+                policy.Policy.from_column("id", condition_arg=owner_arg)
             ]
 
         class Author(Base):
@@ -723,7 +792,7 @@ class AlembicTests(unittest.TestCase):
             )
             owner = orm.relationship(User)
             __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-                policy.Policy.from_path("owner", condition_arg=owner_arg)
+                policy.Policy.from_column("owner", "id", condition_arg=owner_arg)
             ]
 
         class Book(Base):
@@ -735,7 +804,9 @@ class AlembicTests(unittest.TestCase):
             )
             author = orm.relationship(Author)
             __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-                policy.Policy.from_path("author", "owner", condition_arg=owner_arg)
+                policy.Policy.from_column(
+                    "author", "owner", "id", condition_arg=owner_arg
+                )
             ]
 
         Base.models = (User, Author, Book)  # type: ignore[attr-defined]

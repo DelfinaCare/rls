@@ -44,6 +44,16 @@ class Options:
     # tables in a cycle.
     patient_side: bool = False
     mode: policy.RlsMode = policy.RlsMode.enable_and_force
+    # Every table has a permissive admin policy written with from_sqla,
+    # which keeps tables from granting exactly the rest of a path.
+    admin: bool = True
+    # A restrictive from_sqla policy hides practice 2, so practice is not
+    # proven, but may still grant exactly the rest of the path.
+    restrict_practices: bool = False
+    # How notes declare access through their patient: "paths" (a
+    # from_column path per rule), "delegated" (delegated_access to patient)
+    # or "via" (delegated_access through each of patient's provider rules).
+    notes: str = "paths"
 
 
 EXTERNAL_PRACTICE_POLICY = "practice_hidden"
@@ -75,7 +85,13 @@ def build(options: Options = Options()) -> typing.Any:
     register.base_wrapper(Base, context_model=Context)
 
     def path(*names: str, **kw: typing.Any) -> policy.DeferredPolicy:
-        return policy.Policy.from_path(*names, strategy=options.strategy, **kw)
+        return policy.Policy.from_column(*names, strategy=options.strategy, **kw)
+
+    def delegate(*names: str, **kw: typing.Any) -> policy.DeferredPolicy:
+        return policy.Policy.delegated_access(*names, strategy=options.strategy, **kw)
+
+    def admin() -> list[policy.Policy]:
+        return [_admin()] if options.admin else []
 
     class Provider(Base):
         __tablename__ = "provider"
@@ -85,13 +101,14 @@ def build(options: Options = Options()) -> typing.Any:
             "Practice", secondary="provider_practice", viewonly=True
         )
         __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-            policy.Policy.from_primary_key(PROVIDER),
-            _admin(),
+            policy.Policy.from_column("id", condition_arg=PROVIDER),
+            *admin(),
         ] + (
             [
                 path(
                     "practices",
                     "patients",
+                    "id",
                     condition_arg=PATIENT,
                     cmd=policy.Command.select,
                 )
@@ -111,16 +128,27 @@ def build(options: Options = Options()) -> typing.Any:
             "Patient", secondary="patient_practice", viewonly=True
         )
         __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-            path("providers", condition_arg=PROVIDER),
-            _admin(),
+            path("providers", "id", condition_arg=PROVIDER),
+            *admin(),
         ] + (
-            [path("patients", condition_arg=PATIENT, cmd=policy.Command.select)]
+            [path("patients", "id", condition_arg=PATIENT, cmd=policy.Command.select)]
             if options.patient_side
             else []
         )
         if options.external_practice_policy:
             __rls_policies__.append(
                 policy.ExternalPolicy(name=EXTERNAL_PRACTICE_POLICY)
+            )
+        if options.restrict_practices:
+            __rls_policies__.append(
+                policy.Policy.from_sqla(
+                    expr=lambda: sql.column("id") != 2,
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                    name="practice_hidden",
+                    policy_type=policy.PolicyType.restrictive,
+                    allow_bypass_rls=False,
+                )
             )
 
     class Patient(Base):
@@ -137,11 +165,13 @@ def build(options: Options = Options()) -> typing.Any:
         practice = orm.relationship(
             Practice, secondary="patient_practice", viewonly=True
         )
+        by_practice = path("practice", "providers", "id", condition_arg=PROVIDER)
+        by_guide = path("guide", "id", condition_arg=PROVIDER)
         __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-            policy.Policy.from_primary_key(PATIENT),
-            path("practice", "providers", condition_arg=PROVIDER),
-            path("guide", condition_arg=PROVIDER),
-            _admin(),
+            policy.Policy.from_column("id", condition_arg=PATIENT),
+            by_practice,
+            by_guide,
+            *admin(),
         ]
         if options.restrict_accounts:
             __rls_policies__.append(
@@ -171,11 +201,11 @@ def build(options: Options = Options()) -> typing.Any:
             # reads patient inline, whose policies read patient_practice: a
             # cycle unless patient is left out.  Without the patient side,
             # the links compare a column of the row instead.
-            path("patient", condition_arg=PATIENT)
+            path("patient", "id", condition_arg=PATIENT)
             if options.patient_side
-            else path(column="patient_id", condition_arg=PATIENT),
-            path("practice", "providers", condition_arg=PROVIDER),
-            _admin(),
+            else path("patient_id", condition_arg=PATIENT),
+            path("practice", "providers", "id", condition_arg=PROVIDER),
+            *admin(),
         ]
 
     class ProviderPractice(Base):
@@ -190,13 +220,14 @@ def build(options: Options = Options()) -> typing.Any:
         provider = orm.relationship(Provider, viewonly=True)
         practice = orm.relationship(Practice, viewonly=True)
         __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-            path("provider", condition_arg=PROVIDER),
-            _admin(),
+            path("provider", "id", condition_arg=PROVIDER),
+            *admin(),
         ] + (
             [
                 path(
                     "practice",
                     "patients",
+                    "id",
                     condition_arg=PATIENT,
                     cmd=policy.Command.select,
                 )
@@ -213,12 +244,23 @@ def build(options: Options = Options()) -> typing.Any:
             sqlalchemy.Integer, sqlalchemy.ForeignKey("patient.id")
         )
         patient = orm.relationship(Patient)
-        __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-            path("patient", condition_arg=PATIENT, name="owner"),
-            path("patient", "practice", "providers", condition_arg=PROVIDER),
-            path("patient", "guide", condition_arg=PROVIDER, name="guide"),
-            _admin(),
-        ]
+        __rls_policies__: typing.ClassVar[list[typing.Any]]
+        if options.notes == "delegated":
+            __rls_policies__ = [delegate("patient"), *admin()]
+        elif options.notes == "via":
+            __rls_policies__ = [
+                path("patient", "id", condition_arg=PATIENT, name="owner"),
+                delegate("patient", via=Patient.by_practice),
+                delegate("patient", via=Patient.by_guide, name="guide"),
+                *admin(),
+            ]
+        else:
+            __rls_policies__ = [
+                path("patient", "id", condition_arg=PATIENT, name="owner"),
+                path("patient", "practice", "providers", "id", condition_arg=PROVIDER),
+                path("patient", "guide", "id", condition_arg=PROVIDER, name="guide"),
+                *admin(),
+            ]
 
     # The class registry only holds weak references.
     Base.models = {

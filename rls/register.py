@@ -83,7 +83,7 @@ def table_policies(
             raise TypeError(
                 f"Policies of table {table.fullname!r} must be Policy or "
                 f"ExternalPolicy objects, not {type(p).__name__}. "
-                "Policy.from_relationship and Policy.from_path need a mapped "
+                "Policy.from_column and Policy.delegated_access need a mapped "
                 "class."
             )
     if info["rls_policies"].get(table.fullname):
