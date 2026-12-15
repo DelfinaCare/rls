@@ -751,6 +751,19 @@ def compare_table_level(
                 _drop_policy_op(tablename, schemaname, policy_db)
                 for policy_db in check_rls_policies(connection, schemaname, tablename)
             )
+            # Dropping the table also turns off its row level security.  The
+            # disable_rls records that state, so that the downgrade, which
+            # re-creates the table, enables (and forces) RLS on it again.
+            if check_rls_enabled(connection, schemaname, tablename):
+                modify_ops.ops.append(
+                    DisableRlsOp(
+                        tablename=tablename,
+                        schemaname=schemaname,
+                        previously_forced=check_rls_forced(
+                            connection, schemaname, tablename
+                        ),
+                    )
+                )
         return
 
     # STEP 1. check if the table exists

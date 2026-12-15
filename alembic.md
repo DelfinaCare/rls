@@ -32,6 +32,8 @@ Tables without a schema are looked up in the connection's `current_schema()` (th
 
 Autogenerate compares against the policies that exist on a table even when RLS is currently disabled on it, so existing policies are not re-created and stale ones are dropped.
 
+When a migration drops a table that has RLS enabled, autogenerate also emits `op.disable_rls(...)` for it before the drop, recording whether RLS was forced. The downgrade re-creates the table and then enables (and, if it was, forces) RLS on it again, before re-creating its policies.
+
 Policies declared as `ExternalPolicy` are managed outside of this package: autogenerate never creates or drops them. Setting the `RLS_SUPPRESS_ALEMBIC_GENERATION` environment variable to `1` (or `true`, `yes`, `on`) disables all RLS autogenerate operations. Both are intended for migrating an existing RLS codebase, see the [migration guide](./migration.md).
 
 Policies declared with `Policy.from_column` or `Policy.delegated_access` are built from the relationships' join conditions when autogenerate runs, which configures the SQLAlchemy mappers. Like any other policy, their name ends with a hash of the generated expression, so changing the relationship's join (e.g. renaming the foreign key column) drops and re-creates the policy.
