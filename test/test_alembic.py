@@ -327,6 +327,27 @@ class TestAlembicOperations(unittest.TestCase):
             self._autogenerate_and_upgrade("restore forced rls")
         self.assertEqual(self._rls_flags("users"), (True, True))
 
+    def test_downgrade_of_table_drop_restores_rls(self):
+        """Downgrading a revision that dropped a table re-creates the table
+        with row level security enabled and forced, as it was."""
+        self._autogenerate_and_upgrade("ensure policies exist")
+        self.assertEqual(self._rls_flags("items"), (True, True))
+        policies = self._policy_names("items")
+
+        items = models.Item.__table__
+        models.Base.metadata.remove(items)
+        try:
+            self._autogenerate_and_upgrade("drop items")
+            command.downgrade(self.alembic_cfg, "-1")
+            self.assertEqual(self._rls_flags("items"), (True, True))
+            self.assertEqual(self._policy_names("items"), policies)
+        finally:
+            models.Base.metadata._add_table(items.name, items.schema, items)
+            # The head revision drops items: apply it, then re-create items.
+            command.upgrade(self.alembic_cfg, "head")
+            self._autogenerate_and_upgrade("restore items")
+        self.assertEqual(self._rls_flags("items"), (True, True))
+
     def test_schema_qualified_table(self):
         """Autogenerate creates, applies and then keeps policies on a table in a
         non-default schema."""

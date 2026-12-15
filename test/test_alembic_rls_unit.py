@@ -879,10 +879,25 @@ class TestCompareTableLevel(unittest.TestCase):
             [op.schemaname for op in modify_ops.ops], ["myschema", "myschema"]
         )
 
-    def test_no_ops_for_dropped_table(self):
-        """A table being dropped (no metadata table) produces no RLS ops."""
-        modify_ops = self._build_context(rls_enabled=True, metadata_table_present=False)
+    def test_no_ops_for_dropped_table_without_rls(self):
+        """A table being dropped without RLS on it produces no RLS ops."""
+        modify_ops = self._build_context(
+            rls_enabled=False, metadata_table_present=False
+        )
         self.assertEqual(modify_ops.ops, [])
+
+    def test_dropped_table_records_rls_state(self):
+        """Dropping a table with RLS on emits a disable_rls whose reverse
+        enables RLS again, with the table's previous FORCE setting."""
+        for rls_forced in (False, True):
+            modify_ops = self._build_context(
+                rls_enabled=True,
+                rls_forced=rls_forced,
+                metadata_table_present=False,
+            )
+            (disable_op,) = modify_ops.ops
+            self.assertIsInstance(disable_op, alembic_ops.DisableRlsOp)
+            self.assertEqual(disable_op.reverse().force, rls_forced)
 
     def test_external_policy_is_not_dropped(self):
         """External policies that exist in the database are left untouched."""
