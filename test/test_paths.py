@@ -153,6 +153,72 @@ class TestStrategy(unittest.TestCase):
         Base.models = (User, Note)  # type: ignore[attr-defined]
         return Base
 
+    def test_table_named_like_the_policy_table_is_aliased(self) -> None:
+        # The row being checked is written books.author_id, which Postgres
+        # would resolve to archive.books inside the subquery: the subquery
+        # would then join archive.books with itself and grant every book.
+        def build(strategy: str) -> typing.Any:
+            class Base(orm.DeclarativeBase):
+                pass
+
+            register.base_wrapper(Base)
+
+            class Author(Base):
+                __tablename__ = "authors"
+                id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+                archived = orm.relationship("ArchivedBook", viewonly=True)
+                # Not a path: authors is read under its policies.
+                __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                    policy.Policy.from_sqla(
+                        expr=lambda: sql.true(),
+                        condition_args=[],
+                        cmd=policy.Command.select,
+                    )
+                ]
+
+            class ArchivedBook(Base):
+                __tablename__ = "books"
+                __table_args__ = ({"schema": "archive"},)
+                id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+                author_id = sqlalchemy.Column(
+                    sqlalchemy.Integer, sqlalchemy.ForeignKey("authors.id")
+                )
+                owner_id = sqlalchemy.Column(sqlalchemy.Integer)
+                __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                    policy.Policy.from_column("owner_id", condition_arg=_OWNER)
+                ]
+
+            class Book(Base):
+                __tablename__ = "books"
+                id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+                author_id = sqlalchemy.Column(
+                    sqlalchemy.Integer, sqlalchemy.ForeignKey("authors.id")
+                )
+                author = orm.relationship(Author)
+                __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                    policy.Policy.from_column(
+                        "author",
+                        "archived",
+                        "owner_id",
+                        condition_arg=_OWNER,
+                        strategy=strategy,
+                    )
+                ]
+
+            Base.models = (Author, ArchivedBook, Book)  # type: ignore[attr-defined]
+            return Base
+
+        for strategy in ("inline", "auto"):
+            with self.subTest(strategy=strategy):
+                exprs, _ = _resolve(build(strategy))
+                expected = (
+                    "(EXISTS (SELECT 1 FROM authors JOIN archive.books AS rls_1 "
+                    "ON authors.id = rls_1.author_id "
+                    "WHERE authors.id = books.author_id "
+                    f"AND rls_1.owner_id = {_SETTING}))"
+                )
+                self.assertEqual(exprs["books"], [expected])
+
     def test_from_primary_key_is_from_column_on_the_key(self) -> None:
         def resolve(p: typing.Any) -> tuple[list[str], list[str], list[str]]:
             Base = self._users(p)

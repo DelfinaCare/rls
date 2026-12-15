@@ -1021,6 +1021,7 @@ def _expression(
         clause = policy._RelationshipClause(relationship=plan.term.path[0])
         return clause._clause(mapper)[0]()
     assert plan.chain is not None
+    policy_table = mapper.local_table
     start = policy._policy_table_column(plan.chain.start)
     steps = plan.chain.steps
     condition_arg = plan.term.condition_arg
@@ -1033,12 +1034,7 @@ def _expression(
         view = sql.table(
             plan.view.name, sql.column("path_key"), schema=plan.view.schemaname
         )
-        expression = (
-            sqlalchemy.select(sql.literal_column("1"))
-            .select_from(view)
-            .where(view.c.path_key == start)
-            .exists()
-        )
+        expression = policy._policy_exists(policy_table, view, view.c.path_key == start)
     elif plan.kind is _Kind.exists:
         conditions = [steps[0].in_col == start]
         if plan.compares_end:
@@ -1047,23 +1043,14 @@ def _expression(
                 typing.cast(sqlalchemy.Column, steps[-1].out_col)
                 == _value(condition_arg)
             )
-        expression = (
-            sqlalchemy.select(sql.literal_column("1"))
-            .select_from(_join(plan.chain))
-            .where(*conditions)
-            .exists()
-        )
+        expression = policy._policy_exists(policy_table, _join(plan.chain), *conditions)
     else:
         assert condition_arg is not None
-        expression = (
-            sqlalchemy.select(sql.literal_column("1"))
-            .select_from(_join(plan.chain))
-            .where(
-                steps[0].in_col == start,
-                typing.cast(sqlalchemy.Column, steps[-1].out_col)
-                == _value(condition_arg),
-            )
-            .exists()
+        expression = policy._policy_exists(
+            policy_table,
+            _join(plan.chain),
+            steps[0].in_col == start,
+            typing.cast(sqlalchemy.Column, steps[-1].out_col) == _value(condition_arg),
         )
     checks = [
         check.call(table, columns) for table, columns in _read_columns(plan.unread)

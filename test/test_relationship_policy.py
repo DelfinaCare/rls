@@ -189,6 +189,37 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
             ],
         )
 
+    def test_related_table_named_like_the_policy_table(self) -> None:
+        # The row being checked is written books.id, which Postgres would
+        # resolve to archive.books inside the subquery, so that table is
+        # read under an alias.
+        Base: typing.Any = _new_base()
+
+        class Book(Base):
+            __tablename__ = "books"
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            copies = orm.relationship("ArchivedBook", viewonly=True)
+            __rls_policies__: typing.ClassVar[_Policies] = [
+                policy.Policy.delegated_access("copies")
+            ]
+
+        class ArchivedBook(Base):
+            __tablename__ = "books"
+            __table_args__ = ({"schema": "archive"},)
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            book_id = sqlalchemy.Column(
+                sqlalchemy.Integer, sqlalchemy.ForeignKey("books.id")
+            )
+            __rls_policies__ = _owner_policies()
+
+        self.assertEqual(
+            _exprs(Base, "books"),
+            [
+                _BYPASS + "(EXISTS (SELECT 1 FROM archive.books AS rls_1 "
+                "WHERE books.id = rls_1.book_id))"
+            ],
+        )
+
     def test_identifiers_are_quoted(self) -> None:
         Base: typing.Any = _new_base()
 
@@ -758,6 +789,45 @@ class TestLinkPolicies(unittest.TestCase):
         self.assertIn(
             "FROM lib.books WHERE lib.books.id = $1",
             function.body("lib"),
+        )
+
+    def test_target_named_like_the_association_table(self) -> None:
+        # The association table's policies write the link being checked as
+        # tags.tag_id, which Postgres would resolve to catalog.tags inside
+        # the subquery, so that table is read under an alias.
+        Base: typing.Any = _new_base()
+        links = sqlalchemy.Table(
+            "tags",
+            Base.metadata,
+            sqlalchemy.Column(
+                "book_id", sqlalchemy.ForeignKey("books.id"), primary_key=True
+            ),
+            sqlalchemy.Column(
+                "tag_id", sqlalchemy.ForeignKey("catalog.tags.id"), primary_key=True
+            ),
+        )
+
+        class Book(Base):
+            __tablename__ = "books"
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            tags = orm.relationship("Tag", secondary=links)
+            __rls_policies__: typing.ClassVar[_Policies] = [
+                policy.Policy.delegated_access("tags", link_policies=True)
+            ]
+
+        class Tag(Base):
+            __tablename__ = "tags"
+            __table_args__ = ({"schema": "catalog"},)
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            __rls_policies__ = _owner_policies()
+
+        visible = "(EXISTS (SELECT 1 FROM catalog.tags AS rls_1 WHERE rls_1.id = tags.tag_id))"
+        self.assertEqual(
+            _exprs(Base, "tags"),
+            [
+                _BYPASS + visible,
+                *[_BYPASS + f"{_BOOKS_VISIBLE}(tags.book_id) AND {visible}"] * 3,
+            ],
         )
 
     def test_mixed_case_schema_is_quoted(self) -> None:
