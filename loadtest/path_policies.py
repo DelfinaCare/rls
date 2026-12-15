@@ -17,7 +17,10 @@ instead of spelling out each path: ``auto_via`` with
 ``delegated_access("patient", via=...)`` for each provider rule of patient,
 and ``auto_delegated`` with ``delegated_access("patient")``, whose patient
 has an admin policy written with ``from_sqla``, so it is one ``EXISTS``
-over patient.
+over patient.  ``auto_delegated_row`` declares the same, with every table's
+admin policy written with ``from_row``: the engine knows it depends only on
+the session and that note has it too, so the delegation is expanded (its
+tables force row level security, which expansion needs).
 
 For each session and query, it reports the median planning and execution
 time from ``EXPLAIN (ANALYZE, TIMING OFF)`` (JIT off), and checks that both
@@ -44,13 +47,22 @@ from rls import policy
 from test import path_models
 
 ROLE = "loadtest_paths"
-VARIANTS = ("inline", "auto", "auto_via", "auto_delegated")
+VARIANTS = ("inline", "auto", "auto_via", "auto_delegated", "auto_delegated_row")
 # Options of path_models.build for each variant.
 _OPTIONS: dict[str, dict[str, typing.Any]] = {
     "inline": {"strategy": "inline"},
     "auto": {"strategy": "auto"},
     "auto_via": {"strategy": "auto", "notes": "via"},
     "auto_delegated": {"strategy": "auto", "notes": "delegated"},
+    # Expanding a delegation needs the related table to force row level
+    # security; the superuser that owns the tables and views bypasses it all
+    # the same.
+    "auto_delegated_row": {
+        "strategy": "auto",
+        "notes": "delegated",
+        "admin_row": True,
+        "mode": policy.RlsMode.enable_and_force,
+    },
 }
 RUNS = 7
 
@@ -108,7 +120,7 @@ def setup(admin_url: sqlalchemy.URL, variant: str, patients: int) -> sqlalchemy.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", paths.PathPolicyWarning)
         Base = path_models.build(
-            path_models.Options(**_OPTIONS[variant], mode=policy.RlsMode.enable)
+            path_models.Options(**{"mode": policy.RlsMode.enable, **_OPTIONS[variant]})
         )
         policy.resolved_policies(Base.metadata)
     practices = max(patients // 100, 1)

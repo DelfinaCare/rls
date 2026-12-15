@@ -1,18 +1,28 @@
 """Policies that follow a path of relationships, written by one engine.
 
-Two declarations say what a policy means:
+Three declarations say what a policy means:
 
 - ``Policy.from_column(*relationships, column, condition_arg=...)``: a row
   is accessible when the relationships lead from it to a row whose
   ``column`` equals a context value (an **identity** path).  Without
   relationships it compares a column of the row itself.
+- ``Policy.from_row(*relationships, where=..., where_args=...)``: a row is
+  accessible when the relationships lead from it to a row for which
+  ``where`` holds (a **row** path).
 - ``Policy.delegated_access(*relationships, via=None)``: a row is
   accessible when the relationships lead from it to a row the session can
   see (a **delegation** path).  With ``via``, one of that model's own
   ``from_column`` or ``delegated_access`` policies, only that policy's path
   counts: the paths are joined into one.
 
-Either is reduced to **terms**: identity or delegation paths from the
+``Step`` adds a condition on a position of any of their paths.  Each
+condition is split at its top-level ``AND`` into conjuncts: those that read
+no column depend only on the session and are written outside the path,
+those on the policy's own row are written on the row, and the others are
+written where their table is read.  A row path whose last row has a
+conjunct ``column == where_arg`` is the identity path to that column.
+
+Each is reduced to **terms**: identity or delegation paths from the
 model.  ``via`` joins its paths onto the declared one, and full delegation
 is expanded into one term per permissive ``SELECT`` policy of the related
 table when those are all paths too.  A term's meaning is the ``EXISTS``
@@ -26,14 +36,16 @@ declarations:
 
     The table is **proven** when one of its permissive ``SELECT`` (or
     ``ALL``) policies for every role has the rest of the path as one of its
-    terms, and it has no restrictive ``SELECT`` or ``ALL`` policy and no
-    ``ExternalPolicy``.  Every row of it on a path to the context value (or
+    terms, with conditions that the path's conditions imply, and it has no
+    restrictive ``SELECT`` or ``ALL`` policy and no ``ExternalPolicy``.  Every row of it on a path to the context value (or
     to a visible row) is then visible to every session.
 
     The table **grants exactly the rest of the path** when every permissive
     ``SELECT`` or ``ALL`` policy of it, for whichever roles, has the rest of
     the path as its only term (and no bypass clause the policy being
-    written lacks), and it has no ``ExternalPolicy``.  Restrictive policies
+    written lacks), or is a session-only ``from_row`` policy that the
+    table being written shares (see ``_Writer``), and it has no
+    ``ExternalPolicy``.  Restrictive policies
     are allowed.  A row of it is then visible exactly when the rest of the
     path holds and its restrictive policies allow it, which is what the
     inline subquery checks.
@@ -61,19 +73,25 @@ calls a function that raises the error the inline subquery would (see
 ``PrivilegeCheck``).
 """
 
+import contextvars
 import dataclasses
+import datetime
+import decimal
 import enum
 import hashlib
 import json
 import re
 import typing
+import uuid
 import warnings
 
 import sqlalchemy
 from sqlalchemy import orm
 from sqlalchemy import sql
 from sqlalchemy.sql import elements
+from sqlalchemy.sql import operators
 from sqlalchemy.sql import sqltypes
+from sqlalchemy.sql import util as sql_util
 
 from rls import policy
 
@@ -125,17 +143,23 @@ class _Step:
     table: sqlalchemy.Table
     in_col: sqlalchemy.Column
     # None for the last table of a delegation term, which is read under its
-    # own policies rather than compared with a context value.
+    # own policies rather than compared with a context value, and of a term
+    # that ends with conditions on its last row.
     out_col: sqlalchemy.Column | None
+    # The conditions on the row, which read its columns.
+    conjuncts: tuple[_Conjunct, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class _Chain:
     """``start`` equals ``steps[0].in_col``, each step's ``out_col`` equals
     the next one's ``in_col``, and the last ``out_col`` (or ``start``,
-    without steps) equals the context value."""
+    without steps) equals the context value.  ``start`` is None for a term
+    on the conditions of a row alone, without a path.
 
-    start: sqlalchemy.Column
+    ``same_as`` compares the joins, not the steps' conditions."""
+
+    start: sqlalchemy.Column | None
     steps: tuple[_Step, ...]
 
     def same_as(self, other: _Chain) -> bool:
@@ -300,9 +324,11 @@ def _read_columns(
     read: dict[sqlalchemy.Table, list[str]] = {}
     for step in reversed(steps):
         columns = read.setdefault(step.table, [])
-        for column in (step.in_col, step.out_col):
-            if column is not None and column.name not in columns:
-                columns.append(column.name)
+        names = [c.name for c in (step.in_col, step.out_col) if c is not None]
+        names += [name for conjunct in step.conjuncts for name in conjunct.columns]
+        for name in names:
+            if name not in columns:
+                columns.append(name)
     return list(read.items())
 
 
@@ -366,6 +392,427 @@ def _value(condition_arg: policy.ConditionArg) -> elements.ColumnElement:
     )
 
 
+# --- Conditions ------------------------------------------------------------
+#
+# A ``where`` (of a ``Step`` or ``from_row``) is compiled against the table
+# of the row it is on, and split into conjuncts at its top-level ``AND``.  A
+# conjunct that reads no column depends only on the session: it is written
+# outside the plan (``<conjunct> AND <plan>``), so views stay shared.  The
+# others are written where their table is read, or on the policy's own row.
+
+# SQL functions a condition may call: built in, immutable, and reading only
+# their arguments.
+# What a ``where`` may contain (see ``_Where``): anything else raises, and
+# the policy can be written with ``from_sqla``.
+_FUNCTIONS = frozenset({"coalesce", "length", "lower", "upper"})
+_COMPARISONS = frozenset(
+    {
+        operators.eq,
+        operators.ne,
+        operators.lt,
+        operators.le,
+        operators.gt,
+        operators.ge,
+    }
+)
+_NULL_TESTS = frozenset({operators.is_, operators.is_not})
+_SET_TESTS = frozenset({operators.in_op, operators.not_in_op})
+_LITERAL_TYPES = (
+    str,
+    int,
+    float,
+    decimal.Decimal,
+    datetime.date,
+    datetime.time,
+    datetime.timedelta,
+    uuid.UUID,
+    enum.Enum,
+)
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class _Conjunct:
+    """One condition of a ``where``, joined to the others with ``AND``.
+
+    ``expr`` reads the columns of its table, which ``columns`` names (none
+    for a condition on the session only); ``key`` is its SQL, by which
+    conditions are compared.  ``values`` is ``(column, values)`` for
+    ``column IN (constants)`` and ``column = constant``, which imply
+    ``column IN`` any superset of the values; each value is kept as the SQL
+    literal its bind renders, so that only values that are surely the same
+    compare equal.  ``identity`` is ``(column,
+    condition_arg)`` for ``column = <context value>``."""
+
+    expr: elements.ColumnElement
+    key: str
+    columns: tuple[str, ...]
+    values: tuple[str, frozenset[typing.Any]] | None = None
+    identity: tuple[sqlalchemy.Column, policy.ConditionArg] | None = None
+
+
+def _flatten_and(expr: elements.ColumnElement) -> list[elements.ColumnElement]:
+    if isinstance(expr, elements.Grouping):
+        inner = expr.element
+        if (
+            isinstance(inner, elements.BooleanClauseList)
+            and inner.operator is operators.and_
+        ):
+            return _flatten_and(inner)
+        return [expr]
+    if isinstance(expr, elements.BooleanClauseList) and expr.operator is operators.and_:
+        return [part for clause in expr.clauses for part in _flatten_and(clause)]
+    return [expr]
+
+
+# Bind types whose values ``_constant_values`` compares (exactly these
+# classes, not subclasses).
+_PLAIN_TYPES = frozenset(
+    {
+        sqltypes.BigInteger,
+        sqltypes.Boolean,
+        sqltypes.Integer,
+        sqltypes.SmallInteger,
+        sqltypes.String,
+        sqltypes.Text,
+        sqltypes.Unicode,
+        sqltypes.UnicodeText,
+    }
+)
+
+
+def _wraps_binds(element: typing.Any) -> bool:
+    """Whether ``element`` has a type that wraps binds in SQL, as written
+    or as adapted to Postgres (``with_variant``)."""
+    type_ = getattr(element, "type", None)
+    if type_ is None:
+        return False
+    try:
+        adapted = type_.dialect_impl(policy._POSTGRES_DIALECT)
+    except Exception:  # noqa: BLE001 - an unknown type is taken to wrap them
+        return True
+    return any(getattr(t, "_has_bind_expression", True) for t in (type_, adapted))
+
+
+# While a ``where`` runs, testing the truth of an ``==`` or ``!=`` SQL
+# expression or of a mapped attribute raises (other SQL expressions always
+# do): ``a and b``, ``not a``, ``a == b == c`` or ``x if Model.flag else y``
+# would otherwise silently keep only one condition.
+_TESTING_WHERE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "rls_testing_where", default=False
+)
+_binary_bool = elements.BinaryExpression.__bool__
+
+
+def _guarded_bool(self: elements.BinaryExpression) -> bool:
+    if _TESTING_WHERE.get():
+        raise TypeError(
+            "the truth of a SQL expression is not defined in a where: combine "
+            "conditions with &, | and ~ (or sqlalchemy.and_, or_ and not_), "
+            "not Python's and, or, not or chained comparisons"
+        )
+    return _binary_bool(self)
+
+
+elements.BinaryExpression.__bool__ = _guarded_bool  # type: ignore[method-assign]
+
+
+def _guarded_attribute_bool(self: typing.Any) -> bool:
+    # A mapped attribute (Model.flag in a where, which gets the mapped class)
+    # is otherwise always true, so "x if Model.flag else y" keeps only x.
+    if _TESTING_WHERE.get():
+        raise TypeError(
+            f"the truth of {self} is not defined in a where: it is a column, "
+            "not a row's value (write the condition in SQL, e.g. "
+            "(Model.flag & x) | (~Model.flag & y))"
+        )
+    return True
+
+
+orm.attributes.QueryableAttribute.__bool__ = _guarded_attribute_bool  # type: ignore[attr-defined]
+
+
+def _constant_values(
+    expr: elements.ColumnElement, table: sqlalchemy.Table
+) -> tuple[str, frozenset[typing.Any]] | None:
+    if not isinstance(expr, elements.BinaryExpression):
+        return None
+    left, right = expr.left, expr.right
+    if not isinstance(left, sqlalchemy.Column) or left.table is not table:
+        return None
+    if not isinstance(right, elements.BindParameter):
+        return None
+    if right.callable is not None:
+        return None
+    if expr.operator is operators.in_op and right.expanding:
+        values = list(right.value or ())
+    elif expr.operator is operators.eq and not right.expanding:
+        values = [right.value]
+    else:
+        return None
+    # Only plain values of built-in types are compared, by the SQL literal
+    # they render: Python equality equates different literals (1 and True,
+    # 10**18 + 128 and 1e18), and a TypeDecorator, Enum or custom type may
+    # render a value differently or wrap the bind in SQL (bind_expression).
+    # Anything else proves nothing.
+    if type(right.type) not in _PLAIN_TYPES or any(v is None for v in values):
+        return None
+    try:
+        process = right.type.dialect_impl(policy._POSTGRES_DIALECT).literal_processor(
+            policy._POSTGRES_DIALECT
+        )
+        if process is None:
+            return None
+        literals = frozenset(str(process(v)) for v in values)
+    except (
+        TypeError,
+        ValueError,
+        LookupError,
+        NotImplementedError,
+        sqlalchemy.exc.SQLAlchemyError,
+    ):
+        return None
+    return left.name, literals
+
+
+@dataclasses.dataclass
+class _Where:
+    """Checks a ``where`` against what it may contain:
+
+    - conditions: ``&``, ``|`` and ``~`` of conditions, a comparison
+      (``==``, ``!=``, ``<``, ``<=``, ``>``, ``>=``) of two operands, an
+      operand ``IS [NOT] NULL`` (``TRUE``, ``FALSE``), an operand ``[NOT]
+      IN`` literals, a boolean column of the table, ``true()`` and
+      ``false()``, and a boolean function call (``coalesce(flag, false)``);
+    - operands: a column of the table, a ``where_arg``, a literal of a
+      plain Python type (``str``, ``int``, ``Decimal``, ``date``, an
+      ``Enum`` member, ...) whose type does not wrap binds in SQL, ``NULL``,
+      and ``lower``, ``upper``, ``length`` and ``coalesce`` of operands.
+
+    Every piece of it is SQL whose meaning is known, which reads only the
+    row and the session (a view may evaluate it without row level
+    security)."""
+
+    table: sqlalchemy.Table
+    args: dict[int, policy.ConditionArg]
+    used: set[int]
+    error: typing.Callable[[str], ValueError]
+
+    def reject(self, element: typing.Any, what: str) -> typing.NoReturn:
+        raise self.error(
+            f"its where contains {what} ({element}); a where may only compare "
+            f"columns of {self.table.fullname!r}, where_args and literals (with "
+            f"==, !=, <, <=, >, >=, is_, in_ and {sorted(_FUNCTIONS)}), "
+            "combined with &, | and ~; write other policies with from_sqla"
+        )
+
+    def condition(self, element: typing.Any) -> None:
+        if isinstance(element, elements.Grouping):
+            self.condition(element.element)
+        elif isinstance(element, elements.BooleanClauseList):
+            if element.operator not in (operators.and_, operators.or_):
+                self.reject(element, "an operator other than AND and OR")
+            for clause in element.clauses:
+                self.condition(clause)
+        elif isinstance(element, elements.AsBoolean):
+            # A boolean column, or NOT one.
+            if element.operator not in (operators.is_true, operators.is_false):
+                self.reject(element, "a unary operator other than NOT")
+            self.condition(element.element)
+        elif isinstance(element, elements.UnaryExpression):
+            if element.operator is not operators.inv or element.modifier is not None:
+                self.reject(element, "a unary operator other than NOT")
+            self.condition(element.element)
+        elif isinstance(element, (elements.True_, elements.False_)):
+            pass
+        elif isinstance(element, sql.functions.FunctionElement) and isinstance(
+            element.type, sqltypes.Boolean
+        ):
+            # coalesce(flag, false)
+            self.operand(element)
+        elif isinstance(element, sqlalchemy.Column):
+            self.column(element)
+            if not isinstance(element.type, sqltypes.Boolean):
+                self.reject(element, "a column that is not boolean as a condition")
+        elif isinstance(element, elements.BinaryExpression):
+            if element.operator in _COMPARISONS:
+                self.operand(element.left)
+                self.operand(element.right)
+            elif element.operator in _NULL_TESTS:
+                self.operand(element.left)
+                if not isinstance(
+                    element.right, (elements.Null, elements.True_, elements.False_)
+                ):
+                    self.reject(element, "IS with something other than NULL")
+            elif element.operator in _SET_TESTS:
+                self.operand(element.left)
+                self.literals(element.right)
+            else:
+                self.reject(
+                    element,
+                    f"the operator {getattr(element.operator, '__name__', element.operator)}",
+                )
+        else:
+            self.reject(element, type(element).__name__)
+
+    def operand(self, element: typing.Any) -> None:
+        if id(element) in self.args:
+            self.used.add(id(element))
+        elif isinstance(element, elements.Grouping):
+            self.operand(element.element)
+        elif isinstance(element, sqlalchemy.Column):
+            self.column(element)
+        elif isinstance(element, elements.BindParameter):
+            self.literals(element)
+        elif isinstance(element, (elements.Null, elements.True_, elements.False_)):
+            pass
+        elif isinstance(element, sql.functions.FunctionElement):
+            # A schema-qualified name (func.app.lower) may be any function.
+            if (
+                type(element) not in (sql.functions.Function, sql.functions.coalesce)
+                or getattr(element, "packagenames", None)
+                or element.name.lower() not in _FUNCTIONS
+            ):
+                self.reject(element, f"a call to {element.name}()")
+            for argument in element.clauses.clauses:
+                self.operand(argument)
+        else:
+            self.reject(element, type(element).__name__)
+
+    def column(self, element: sqlalchemy.Column) -> None:
+        if element.table is not self.table:
+            raise self.error(
+                f"its where reads {element.table}.{element.name}; a where may "
+                f"only read columns of {self.table.fullname!r}"
+            )
+
+    def literals(self, element: typing.Any) -> None:
+        """A literal, or the literals of ``IN``."""
+        if not isinstance(element, elements.BindParameter):
+            self.reject(element, f"{type(element).__name__} where literals go")
+        if element.callable is not None:
+            # Its value is only known when the statement is compiled.
+            self.reject(element, "a bind parameter with a callable value")
+        if _wraps_binds(element):
+            # Compiling the bind (directly or through a Postgres variant)
+            # wraps it in its type's bind_expression, which this check does
+            # not see and could read other tables.
+            self.reject(
+                element, f"a literal of {element.type!r}, which wraps it in SQL"
+            )
+        values = list(element.value or ()) if element.expanding else [element.value]
+        for value in values:
+            if value is not None and not isinstance(value, _LITERAL_TYPES):
+                self.reject(element, f"a literal of Python type {type(value)}")
+
+
+def _compile_where(
+    step: policy.Step,
+    mapper: orm.Mapper,
+    error: typing.Callable[[str], ValueError],
+) -> list[_Conjunct]:
+    """The conjuncts of ``step.where`` on the rows of ``mapper``'s table."""
+    assert step.where is not None
+    table = typing.cast(sqlalchemy.Table, mapper.local_table)
+    values = [_value(arg) for arg in step.where_args]
+    args = {id(value): arg for value, arg in zip(values, step.where_args, strict=True)}
+    token = _TESTING_WHERE.set(True)
+    try:
+        result = step.where(mapper.class_, *values)
+    except Exception as exc:
+        raise error(f"its where raised {exc!r}") from exc
+    finally:
+        _TESTING_WHERE.reset(token)
+    if isinstance(result, bool):
+        raise error(
+            "its where returned a Python bool, not an expression (combine "
+            "conditions with & or sqlalchemy.and_, not 'and' or 'or')"
+        )
+    if hasattr(result, "__clause_element__"):
+        result = result.__clause_element__()
+    if not isinstance(result, elements.ColumnElement) or not isinstance(
+        result.type, sqltypes.Boolean
+    ):
+        raise error("its where must return a SQLAlchemy boolean expression")
+    used: set[int] = set()
+    _Where(table, args, used, error).condition(result)
+    unused = [arg.comparator_name for value, arg in args.items() if value not in used]
+    if unused:
+        raise error(f"its where does not use where_args {unused}")
+    conjuncts = []
+    for part in _flatten_and(result):
+        identity = None
+        if isinstance(part, elements.BinaryExpression) and part.operator is (
+            operators.eq
+        ):
+            for column, other in ((part.left, part.right), (part.right, part.left)):
+                if (
+                    isinstance(column, sqlalchemy.Column)
+                    and column.table is table
+                    and id(other) in args
+                ):
+                    identity = (table.c[column.key], args[id(other)])
+                    break
+        plain = typing.cast(elements.ColumnElement, sql_util._deep_deannotate(part))
+        columns = tuple(
+            dict.fromkeys(
+                element.name
+                for element in sql.visitors.iterate(plain)
+                if isinstance(element, sqlalchemy.Column)
+            )
+        )
+        key = str(
+            plain.compile(
+                dialect=policy._POSTGRES_DIALECT,
+                compile_kwargs={"literal_binds": True},
+            )
+        )
+        conjuncts.append(
+            _Conjunct(plain, key, columns, _constant_values(plain, table), identity)
+        )
+    return conjuncts
+
+
+def _dedupe(conjuncts: typing.Iterable[_Conjunct]) -> tuple[_Conjunct, ...]:
+    return tuple({c.key: c for c in conjuncts}.values())
+
+
+def _implied(
+    given: typing.Sequence[_Conjunct], required: typing.Sequence[_Conjunct]
+) -> bool:
+    """Whether ``given`` (all true) implies every one of ``required``:
+    syntactically, or by ``column IN`` a subset of the values."""
+
+    def implies(g: _Conjunct, r: _Conjunct) -> bool:
+        if g.key == r.key:
+            return True
+        return (
+            g.values is not None
+            and r.values is not None
+            and g.values[0] == r.values[0]
+            and g.values[1] <= r.values[1]
+        )
+
+    return all(any(implies(g, r) for g in given) for r in required)
+
+
+def _same_conditions(a: typing.Sequence[_Conjunct], b: typing.Sequence[_Conjunct]):
+    return {c.key for c in a} == {c.key for c in b}
+
+
+def _render_on_policy_table(
+    expr: elements.ColumnElement, table: sqlalchemy.Table
+) -> elements.ColumnElement:
+    """``expr`` with the columns of the policy's own table referring to the
+    row being checked (see ``policy._policy_table_column``)."""
+
+    def replace(element: typing.Any, **_: typing.Any) -> typing.Any:
+        if isinstance(element, sqlalchemy.Column) and element.table is table:
+            return policy._policy_table_column(element)
+        return None
+
+    return sql.visitors.replacement_traverse(expr, {}, replace)
+
+
 # --- Terms -----------------------------------------------------------------
 #
 # Both declarations are turned into terms, which the planner writes one at a
@@ -394,24 +841,68 @@ class _Term:
     path: tuple[str, ...]
     column: str | None = None
     condition_arg: policy.ConditionArg | None = None
+    # The ``Step`` conditions on each position of the path: the row itself,
+    # then the row each relationship leads to.  Empty without conditions.
+    filters: tuple[tuple[policy.Step, ...], ...] = ()
+    # A **row** term (``from_row``) grants the row when the path leads to a
+    # row for which the conditions on its last position hold.
+    row: bool = False
 
     @property
     def delegated(self) -> bool:
-        return self.condition_arg is None
+        return self.condition_arg is None and not self.row
 
-    def prefixed(self, path: tuple[str, ...]) -> _Term:
-        return _Term((*path, *self.path), self.column, self.condition_arg)
+    def at(self, position: int) -> tuple[policy.Step, ...]:
+        return self.filters[position] if self.filters else ()
+
+    def prefixed(
+        self,
+        path: tuple[str, ...],
+        filters: tuple[tuple[policy.Step, ...], ...] = (),
+    ) -> _Term:
+        """The term followed from the end of ``path``, whose conditions
+        (``filters``) are kept: the last position of ``path`` is this term's
+        first."""
+        before = filters or tuple(() for _ in range(len(path) + 1))
+        after = self.filters or tuple(() for _ in range(len(self.path) + 1))
+        merged = (*before[:-1], (*before[-1], *after[0]), *after[1:])
+        return _Term(
+            (*path, *self.path),
+            self.column,
+            self.condition_arg,
+            merged if any(merged) else (),
+            self.row,
+        )
+
+    def where_args(self) -> list[policy.ConditionArg]:
+        return [
+            arg for steps in self.filters for step in steps for arg in step.where_args
+        ]
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class _Goal:
     """A term as columns: ``chain`` and what its end must satisfy (equal
-    ``condition_arg``, or be visible when it is None)."""
+    ``condition_arg``; with ``row``, only the conditions of its last step;
+    otherwise be visible).
+
+    ``start`` holds the conditions on the row the chain starts from, and
+    ``session`` those that read no column, wherever they were declared."""
 
     chain: _Chain
     condition_arg: policy.ConditionArg | None
+    row: bool = False
+    start: tuple[_Conjunct, ...] = ()
+    session: tuple[_Conjunct, ...] = ()
 
-    def same_as(self, other: _Goal) -> bool:
+    @property
+    def delegated(self) -> bool:
+        return self.condition_arg is None and not self.row
+
+    def same_shape(self, other: _Goal) -> bool:
+        """The same joins to the same kind of end, whatever the conditions."""
+        if self.row is not other.row:
+            return False
         if self.condition_arg is None or other.condition_arg is None:
             if self.condition_arg is not other.condition_arg:
                 return False
@@ -419,12 +910,49 @@ class _Goal:
             return False
         return self.chain.same_as(other.chain)
 
+    def covers(self, other: _Goal) -> bool:
+        """Whether this goal, a policy's, grants every row ``other`` needs:
+        the same path, with conditions that ``other``'s imply."""
+        return (
+            self.same_shape(other)
+            and _implied(other.session, self.session)
+            and _implied(other.start, self.start)
+            and all(
+                _implied(theirs.conjuncts, mine.conjuncts)
+                for mine, theirs in zip(
+                    self.chain.steps, other.chain.steps, strict=True
+                )
+            )
+        )
+
+    def grants_exactly(self, other: _Goal) -> bool:
+        """Whether reading the start row under this goal, a policy's, checks
+        exactly the rest of ``other`` when ``other``'s conditions on the
+        session and on that row are written too: the same path with the
+        same conditions after it, and conditions on the session and the row
+        that ``other``'s imply."""
+        return (
+            self.same_shape(other)
+            and _implied(other.session, self.session)
+            and _implied(other.start, self.start)
+            and all(
+                _same_conditions(mine.conjuncts, theirs.conjuncts)
+                for mine, theirs in zip(
+                    self.chain.steps, other.chain.steps, strict=True
+                )
+            )
+        )
+
     def rest(self, index: int) -> _Goal:
         """The goal of the table at step ``index``: the rest of the path."""
         step = self.chain.steps[index]
-        assert step.out_col is not None
+        assert step.out_col is not None or index == len(self.chain.steps) - 1
         return _Goal(
-            _Chain(step.out_col, self.chain.steps[index + 1 :]), self.condition_arg
+            _Chain(step.out_col, self.chain.steps[index + 1 :]),
+            self.condition_arg,
+            self.row,
+            step.conjuncts,
+            self.session,
         )
 
 
@@ -514,29 +1042,118 @@ def _cached(
     return result
 
 
+@dataclasses.dataclass(frozen=True)
+class _Writer:
+    """What the tables a policy reads need to know of the policy being
+    written (the outermost one, through ``via=`` and expansion).
+
+    ``allow_bypass_rls`` is False when it, or a policy on the way, has no
+    bypass clause: a related table whose policies allow ``bypass_rls`` then
+    grants more than the path.  ``shared`` lists the session-only
+    ``from_row`` policies of its table that apply to its command, by the
+    keys of their conditions, with whether they allow ``bypass_rls``: when
+    one of them holds, the table grants every row, so the same policy of a
+    table the path reads grants nothing more (an admin policy that every
+    table has).  A restrictive policy has none: it must hold on its own."""
+
+    allow_bypass_rls: bool = True
+    shared: tuple[tuple[frozenset[str], bool], ...] = ()
+
+    @property
+    def key(self) -> str:
+        return repr(
+            (
+                self.allow_bypass_rls,
+                sorted((sorted(keys), bypass) for keys, bypass in self.shared),
+            )
+        )
+
+    def without_bypass(self) -> _Writer:
+        return dataclasses.replace(self, allow_bypass_rls=False)
+
+    def exempts(self, p: typing.Any, mapper: orm.Mapper) -> bool:
+        """Whether ``p``, a permissive policy of a table the path reads,
+        grants no row that the policy's own table does not already grant
+        whenever ``p`` does."""
+        keys = _session_only(p, mapper)
+        return keys is not None and any(
+            shared == keys and (bypass or not p.allow_bypass_rls)
+            for shared, bypass in self.shared
+        )
+
+
+def _session_only(p: typing.Any, mapper: orm.Mapper) -> frozenset[str] | None:
+    """The keys of the conditions of ``p`` if it is a permissive
+    ``from_row`` policy for every role that depends only on the session."""
+    if (
+        not isinstance(p, RowPolicy)
+        or p.path
+        or p.policy_type is not policy.PolicyType.permissive
+        or not _applies_to_everyone(p.roles)
+    ):
+        return None
+    goals = _policy_goals(p, mapper)
+    if not goals or len(goals) != 1:
+        return None
+    goal = goals[0]
+    if (
+        not goal.row
+        or goal.start
+        or goal.chain.steps
+        or goal.chain.start is not None
+        or not goal.session
+    ):
+        return None
+    return frozenset(c.key for c in goal.session)
+
+
+def _writer(p: typing.Any, mapper: orm.Mapper) -> _Writer:
+    if p.policy_type is not policy.PolicyType.permissive:
+        # A restrictive policy must hold on its own: that its table's
+        # permissive admin policy grants the row does not make it hold.
+        return _Writer(p.allow_bypass_rls)
+    table = typing.cast(sqlalchemy.Table, mapper.local_table)
+    declared = _declared(table, table.metadata)
+    shared: list[tuple[frozenset[str], bool]] = []
+    if declared is not None and declared[0] is not None:
+        for q in declared[1]:
+            if isinstance(q, policy.ExternalPolicy):
+                continue
+            if q.cmd is not policy.Command.all and q.cmd is not p.cmd:
+                continue
+            keys = _session_only(q, declared[0])
+            if keys is not None:
+                shared.append((keys, q.allow_bypass_rls))
+    return _Writer(p.allow_bypass_rls, tuple(shared))
+
+
+_NO_WRITER = _Writer()
+
+
 def _policy_terms(
     p: typing.Any,
     mapper: orm.Mapper,
     memo: _Memo | None = None,
-    allow_bypass_rls: bool = True,
+    writer: _Writer = _NO_WRITER,
 ) -> list[_Term] | None:
     """The terms of a declared policy, or None if it is not a path.
 
-    ``allow_bypass_rls=False`` gives the terms for a policy without a
-    bypass clause that uses them (through ``via=`` or expansion): a related
-    table whose policies allow ``bypass_rls`` is then not expanded, since
-    its rows are visible in ``bypass_rls`` sessions whatever its paths."""
+    The terms of full delegation depend on the policy being written (see
+    ``_Writer``)."""
     if isinstance(p, ColumnPolicy):
-        return [_Term(p.path, p._column(mapper), p.condition_arg)]
+        return [_Term(p.path, p._column(mapper), p.condition_arg, p.filters)]
+    if isinstance(p, RowPolicy):
+        return [_Term(p.path, filters=p.filters, row=True)]
     if isinstance(p, DelegatedPolicy):
         memo = _memo(mapper) if memo is None else memo
-        bypass = allow_bypass_rls and p.allow_bypass_rls
+        if not p.allow_bypass_rls:
+            writer = writer.without_bypass()
         return _cached(
             memo,
             mapper,
-            "terms" if bypass else "terms without bypass",
+            f"terms {writer.key}",
             p,
-            lambda: p._terms(mapper, memo, bypass),
+            lambda: p._terms(mapper, memo, writer),
         )
     return None
 
@@ -550,10 +1167,7 @@ def _policy_goals(p: typing.Any, mapper: orm.Mapper) -> list[_Goal] | None:
             terms = _policy_terms(p, mapper)
             if terms is None:
                 return None
-            return [
-                _Goal(_chain(mapper, term, p._error), term.condition_arg)
-                for term in terms
-            ]
+            return [_goal(mapper, term, p._error) for term in terms]
         except ValueError:
             return None
 
@@ -586,9 +1200,7 @@ def _chain(
         return end_table.c[term.column]
 
     if not term.path:
-        column = end(mapper, table)
-        assert column is not None
-        return _Chain(column, ())
+        return _Chain(end(mapper, table), ())
     current_mapper, current_table = mapper, table
     start: sqlalchemy.Column | None = None
     steps: list[list[typing.Any]] = []
@@ -605,7 +1217,7 @@ def _chain(
         else:
             start = column
 
-    for name in term.path:
+    for position, name in enumerate(term.path, start=1):
         prop = current_mapper.relationships.get(name)
         if prop is None:
             raise error(
@@ -641,7 +1253,7 @@ def _chain(
                     f"{name!r} must join on a column of {target_table.fullname!r}",
                 )
             leave(local)
-            steps.append([target_table, remote, None])
+            steps.append([target_table, remote, None, ()])
         else:
             secondary = prop.secondary
             # Whoever can write links decides who reaches the rows.
@@ -676,9 +1288,17 @@ def _chain(
                     "on a single column equality",
                 )
             leave(pairs[0][0])
-            steps.append([secondary, pairs[0][1], secondary_pairs[0][1]])
-            steps.append([target_table, secondary_pairs[0][0], None])
+            steps.append([secondary, pairs[0][1], secondary_pairs[0][1], ()])
+            steps.append([target_table, secondary_pairs[0][0], None, ()])
         current_mapper, current_table = target, target_table
+        if term.at(position):
+            if target.inherits is not None or target.local_table is not target_table:
+                raise error(mapper, f"{name!r} leads to an inheriting class")
+            steps[-1][3] = tuple(
+                c
+                for c in _position_conjuncts(mapper, term, position, target, error)
+                if c.columns
+            )
     steps[-1][2] = end(current_mapper, current_table)
     assert start is not None
     read = [step[0] for step in steps]
@@ -692,6 +1312,73 @@ def _chain(
     if repeated:
         raise error(mapper, f"the path reads {repeated} more than once; use from_sqla")
     return _Chain(start, tuple(_Step(*step) for step in steps))
+
+
+def _position_conjuncts(
+    mapper: orm.Mapper,
+    term: _Term,
+    position: int,
+    target: orm.Mapper,
+    error: typing.Callable[[orm.Mapper, str], ValueError],
+) -> list[_Conjunct]:
+    """The conditions of ``term`` on the row at ``position``, of
+    ``target``'s table."""
+    return [
+        conjunct
+        for step in term.at(position)
+        for conjunct in _compile_where(
+            step, target, lambda message: error(mapper, message)
+        )
+    ]
+
+
+def _goal(
+    mapper: orm.Mapper,
+    term: _Term,
+    error: typing.Callable[[orm.Mapper, str], ValueError],
+) -> _Goal:
+    """``term`` as columns and conditions.
+
+    A row term whose last row is compared with a context value (``row.c ==
+    arg``) becomes the identity term ``from_column`` declares, with the
+    other conditions on that row, so that both are written and proven the
+    same way."""
+    chain = _chain(mapper, term, error)
+    own = _position_conjuncts(mapper, term, 0, mapper, error) if term.at(0) else []
+    session = [c for c in own if not c.columns]
+    for position in range(1, len(term.path) + 1):
+        if term.at(position):
+            current = mapper
+            for name in term.path[:position]:
+                current = current.relationships[name].mapper
+            session += [
+                c
+                for c in _position_conjuncts(mapper, term, position, current, error)
+                if not c.columns
+            ]
+    start = tuple(c for c in own if c.columns)
+    condition_arg = term.condition_arg
+    row = term.row
+    if row:
+        last = chain.steps[-1].conjuncts if chain.steps else start
+        identity = next((c for c in last if c.identity is not None), None)
+        if identity is not None:
+            assert identity.identity is not None
+            column, condition_arg = identity.identity
+            remaining = tuple(c for c in last if c is not identity)
+            row = False
+            if chain.steps:
+                step = chain.steps[-1]
+                chain = _Chain(
+                    chain.start,
+                    (
+                        *chain.steps[:-1],
+                        _Step(step.table, step.in_col, column, remaining),
+                    ),
+                )
+            else:
+                chain, start = _Chain(column, ()), remaining
+    return _Goal(chain, condition_arg, row, start, _dedupe(session))
 
 
 # --- Proofs ----------------------------------------------------------------
@@ -717,20 +1404,27 @@ def _unproven_reason(
         if proven or mapper is None or not _applies_to_everyone(p.roles):
             continue
         goals = _policy_goals(p, mapper)
-        proven = goals is not None and any(g.same_as(goal) for g in goals)
+        proven = goals is not None and any(g.covers(goal) for g in goals)
     if proven:
         return None
     return (
-        "has no permissive from_column or delegated_access SELECT policy for "
-        "every role following the rest of the path"
+        "has no permissive from_column, from_row or delegated_access SELECT "
+        "policy for every role following the rest of the path"
         + (" to the same context value" if goal.condition_arg is not None else "")
+        + (" with conditions the path's imply" if _has_conditions(goal) else "")
+    )
+
+
+def _has_conditions(goal: _Goal) -> bool:
+    return bool(
+        goal.session or goal.start or any(step.conjuncts for step in goal.chain.steps)
     )
 
 
 def _ineligible_reason(
     table: sqlalchemy.Table,
     goal: _Goal,
-    allow_bypass_rls: bool,
+    writer: _Writer,
     metadata: sqlalchemy.MetaData,
 ) -> str | None:
     """Why the session seeing a row of ``table`` does not mean exactly that
@@ -742,7 +1436,8 @@ def _ineligible_reason(
     when the rest of the path holds and the restrictive policies allow it,
     which is what reading the whole rest of the path under its policies
     checks.  Their bypass clauses grant more, which is only the same when
-    the policy being written has one too.
+    the policy being written has one too.  Session-only policies that the
+    policy's own table has too (see ``_Writer``) don't count.
     """
     declared = _declared(table, metadata)
     if declared is None or declared[0] is None:
@@ -759,10 +1454,12 @@ def _ineligible_reason(
             return "has an ExternalPolicy"
         if not _reads_rows(p) or p.policy_type is policy.PolicyType.restrictive:
             continue
+        if writer.exempts(p, declared_mapper):
+            continue
         goals = _policy_goals(p, declared_mapper)
-        if goals is None or not all(g.same_as(goal) for g in goals):
+        if goals is None or not all(g.grants_exactly(goal) for g in goals):
             return "has another permissive SELECT policy"
-        if p.allow_bypass_rls and not allow_bypass_rls:
+        if p.allow_bypass_rls and not writer.allow_bypass_rls:
             return "allows bypass_rls, and the policy does not"
         found = True
     return None if found else "has no permissive SELECT policy"
@@ -807,6 +1504,13 @@ class _Plan:
     # this changes no result, but it lets Postgres estimate the rows from the
     # column (and use its index) instead of from the policies' ``OR``.
     compares_end: bool = False
+    # The context value the end is compared with: the term's, or the one a
+    # row term's condition compares its last row with.
+    condition_arg: policy.ConditionArg | None = None
+    # Conditions written outside the plan: on the session only, then on the
+    # policy's own row.
+    session: tuple[_Conjunct, ...] = ()
+    start: tuple[_Conjunct, ...] = ()
 
     @property
     def read_under_policies(self) -> frozenset[str]:
@@ -840,6 +1544,7 @@ def _left_out(
             pk = _single_pk(step.table)
             if (
                 index in unproven
+                or step.conjuncts
                 or pk is None
                 or step.in_col is not pk
                 or step.out_col is not pk
@@ -870,19 +1575,23 @@ def _left_out(
 
 
 def _view(
-    chain: _Chain, rest: tuple[_Step, ...], value: elements.ColumnElement
+    chain: _Chain, rest: tuple[_Step, ...], value: elements.ColumnElement | None
 ) -> PathView:
     # The key is projected as stored: a type's column_expression (e.g. a
     # TypeDecorator that lowercases it) would change which rows match.
     key = sqlalchemy.type_coerce(chain.steps[0].in_col, sqltypes.NullType())
     check = PrivilegeCheck.in_schema(chain.steps[0].table.schema)
     last = chain.steps[-1].out_col
-    assert last is not None
+    compared = []
+    if value is not None:
+        assert last is not None
+        compared.append(last == value)
     query = (
         sqlalchemy.select(key.label("path_key"))
         .select_from(_join(chain))
         .where(
-            last == value,
+            *compared,
+            *_conditions(chain.steps),
             *(check.call(table, columns) for table, columns in _read_columns(rest)),
         )
     )
@@ -902,6 +1611,10 @@ def _view(
     return PathView(f"{prefix}_{digest}", schemaname, definition)
 
 
+def _conditions(steps: typing.Sequence[_Step]) -> list[elements.ColumnElement]:
+    return [conjunct.expr for step in steps for conjunct in step.conjuncts]
+
+
 def _join(chain: _Chain) -> sql.FromClause:
     from_: sql.FromClause = chain.steps[0].table
     for before, step in zip(chain.steps, chain.steps[1:]):
@@ -914,21 +1627,24 @@ def _join(chain: _Chain) -> sql.FromClause:
 def _plan(
     mapper: orm.Mapper,
     term: _Term,
-    goal: _Goal | None,
+    goal: _Goal,
     strategy: Strategy,
-    allow_bypass_rls: bool,
+    writer: _Writer,
 ) -> _Plan:
     """Choose how to write ``term``: the cheapest of a comparison, the view,
     an ``EXISTS`` that stops at the first table granting exactly the rest of
     the path, and the inline subquery that applies."""
-    if goal is None:
-        return _Plan(term, _Kind.relationship)
+    outer: dict[str, typing.Any] = {
+        "condition_arg": goal.condition_arg,
+        "session": goal.session,
+        "start": goal.start,
+    }
     raw = goal.chain
-    delegated = goal.condition_arg is None
+    delegated = goal.delegated
     if not raw.steps:
-        return _Plan(term, _Kind.compare, raw)
+        return _Plan(term, _Kind.compare, raw, **outer)
     if strategy is Strategy.inline:
-        return _Plan(term, _Kind.exists if delegated else _Kind.inline, raw)
+        return _Plan(term, _Kind.exists if delegated else _Kind.inline, raw, **outer)
     metadata = typing.cast(sqlalchemy.Table, mapper.local_table).metadata
     last = len(raw.steps) - 1
     unproven: dict[int, str] = {}
@@ -945,13 +1661,15 @@ def _plan(
     kept = [i for i in range(len(raw.steps)) if i not in left_out]
 
     if not kept:
-        return _Plan(term, _Kind.compare, _Chain(raw.start, ()), unread=raw.steps)
+        return _Plan(
+            term, _Kind.compare, _Chain(raw.start, ()), unread=raw.steps, **outer
+        )
 
     chain = _Chain(raw.start, tuple(raw.steps[i] for i in kept))
     if not delegated and not any(i in unproven for i in kept):
-        assert goal.condition_arg is not None
-        view = _view(chain, raw.steps[kept[0] :], _value(goal.condition_arg))
-        return _Plan(term, _Kind.view, chain, view, unread=raw.steps)
+        value = _value(goal.condition_arg) if goal.condition_arg is not None else None
+        view = _view(chain, raw.steps[kept[0] :], value)
+        return _Plan(term, _Kind.view, chain, view, unread=raw.steps, **outer)
 
     # Stop at the first kept table that grants exactly the rest of the path:
     # reading it under its policies checks the rest of the path.
@@ -960,13 +1678,13 @@ def _plan(
             break
         if (
             _ineligible_reason(
-                raw.steps[index].table, goal.rest(index), allow_bypass_rls, metadata
+                raw.steps[index].table, goal.rest(index), writer, metadata
             )
             is None
         ):
-            return _exists_plan(term, raw, kept, position, unproven, left_out)
+            return _exists_plan(term, goal, kept, position, unproven, left_out)
     if delegated:
-        return _exists_plan(term, raw, kept, len(kept) - 1, unproven, left_out)
+        return _exists_plan(term, goal, kept, len(kept) - 1, unproven, left_out)
     return _Plan(
         term,
         _Kind.inline,
@@ -975,12 +1693,13 @@ def _plan(
             raw.steps[i].table.fullname: unproven[i] for i in kept if i in unproven
         },
         unread=tuple(raw.steps[i] for i in sorted(left_out)),
+        **outer,
     )
 
 
 def _exists_plan(
     term: _Term,
-    raw: _Chain,
+    goal: _Goal,
     kept: list[int],
     position: int,
     unproven: dict[int, str],
@@ -988,6 +1707,7 @@ def _exists_plan(
 ) -> _Plan:
     """An ``EXISTS`` over the kept tables up to ``kept[position]``, which is
     read under its own policies in place of the rest of the path."""
+    raw = goal.chain
     read = kept[: position + 1]
     end = kept[position]
     # The tables before the end are read under their policies too.
@@ -995,7 +1715,7 @@ def _exists_plan(
         raw.steps[i].table.fullname: unproven[i] for i in read[:-1] if i in unproven
     }
     at_end = end == len(raw.steps) - 1
-    delegated_end = term.delegated and at_end
+    delegated_end = goal.delegated and at_end
     unread = tuple(
         step
         for i, step in enumerate(raw.steps)
@@ -1007,7 +1727,10 @@ def _exists_plan(
         _Chain(raw.start, tuple(raw.steps[i] for i in read)),
         unproven=reasons,
         unread=unread,
-        compares_end=at_end and not term.delegated,
+        compares_end=at_end and goal.condition_arg is not None,
+        condition_arg=goal.condition_arg,
+        session=goal.session,
+        start=goal.start,
     )
 
 
@@ -1016,72 +1739,95 @@ def _expression(
 ) -> elements.ColumnElement:
     """The SQL of a plan, after the privilege checks of the tables it does
     not read itself, in the path's order, as Postgres checks those of the
-    inline subquery's tables."""
+    inline subquery's tables, and the conditions on the session and on the
+    policy's own row."""
+    table = typing.cast(sqlalchemy.Table, mapper.local_table)
+    outer = [conjunct.expr for conjunct in plan.session] + [
+        _render_on_policy_table(conjunct.expr, table) for conjunct in plan.start
+    ]
+    expression: elements.ColumnElement | None
+    condition_arg = plan.condition_arg
     if plan.kind is _Kind.relationship:
         clause = policy._RelationshipClause(relationship=plan.term.path[0])
-        return clause._clause(mapper)[0]()
-    assert plan.chain is not None
-    start = policy._policy_table_column(plan.chain.start)
-    steps = plan.chain.steps
-    condition_arg = plan.term.condition_arg
-    expression: elements.ColumnElement
-    if plan.kind is _Kind.compare:
-        assert condition_arg is not None
-        expression = start == _value(condition_arg)
-    elif plan.kind is _Kind.view:
-        assert plan.view is not None
-        view = sql.table(
-            plan.view.name, sql.column("path_key"), schema=plan.view.schemaname
-        )
-        expression = (
-            sqlalchemy.select(sql.literal_column("1"))
-            .select_from(view)
-            .where(view.c.path_key == start)
-            .exists()
-        )
-    elif plan.kind is _Kind.exists:
-        conditions = [steps[0].in_col == start]
-        if plan.compares_end:
-            assert condition_arg is not None
-            conditions.append(
-                typing.cast(sqlalchemy.Column, steps[-1].out_col)
-                == _value(condition_arg)
-            )
-        expression = (
-            sqlalchemy.select(sql.literal_column("1"))
-            .select_from(_join(plan.chain))
-            .where(*conditions)
-            .exists()
-        )
+        expression = clause._clause(mapper)[0]()
     else:
-        assert condition_arg is not None
-        expression = (
-            sqlalchemy.select(sql.literal_column("1"))
-            .select_from(_join(plan.chain))
-            .where(
-                steps[0].in_col == start,
-                typing.cast(sqlalchemy.Column, steps[-1].out_col)
-                == _value(condition_arg),
-            )
-            .exists()
+        assert plan.chain is not None
+        start = (
+            policy._policy_table_column(plan.chain.start)
+            if plan.chain.start is not None
+            else None
         )
+        steps = plan.chain.steps
+        if plan.kind is _Kind.compare:
+            if condition_arg is None:
+                expression = None
+            else:
+                assert start is not None
+                expression = start == _value(condition_arg)
+        elif plan.kind is _Kind.view:
+            assert plan.view is not None and start is not None
+            view = sql.table(
+                plan.view.name, sql.column("path_key"), schema=plan.view.schemaname
+            )
+            expression = (
+                sqlalchemy.select(sql.literal_column("1"))
+                .select_from(view)
+                .where(view.c.path_key == start)
+                .exists()
+            )
+        else:
+            # A one-step EXISTS, or inline: the tables of the chain with
+            # their conditions; the end is compared with the value when
+            # inline, or when the EXISTS stops at it.
+            assert start is not None
+            conditions = [steps[0].in_col == start, *_conditions(steps)]
+            if condition_arg is not None and (
+                plan.kind is _Kind.inline or plan.compares_end
+            ):
+                conditions.append(
+                    typing.cast(sqlalchemy.Column, steps[-1].out_col)
+                    == _value(condition_arg)
+                )
+            expression = (
+                sqlalchemy.select(sql.literal_column("1"))
+                .select_from(_join(plan.chain))
+                .where(*conditions)
+                .exists()
+            )
     checks = [
         check.call(table, columns) for table, columns in _read_columns(plan.unread)
     ]
-    if not checks:
-        return expression
-    return sqlalchemy.and_(*checks, expression)
+    parts = [*checks, *outer, *([expression] if expression is not None else [])]
+    assert parts, "a plan writes at least one condition"
+    if len(parts) == 1:
+        return parts[0]
+    return sqlalchemy.and_(*parts)
 
 
 # --- Declarations ----------------------------------------------------------
 
 
 class _PathPolicy(policy.DeferredPolicy):
-    """What ``ColumnPolicy`` and ``DelegatedPolicy`` share: they are turned
-    into terms, and each term is planned and written by the same engine."""
+    """What ``ColumnPolicy``, ``RowPolicy`` and ``DelegatedPolicy`` share:
+    they are turned into terms, and each term is planned and written by the
+    same engine."""
 
     path: tuple[str, ...] = ()
+    # The ``Step`` conditions on each position of the path (see ``_Term``).
+    filters: tuple[tuple[policy.Step, ...], ...] = ()
     strategy: Strategy = Strategy.auto
+
+    @property
+    def comparator_names(self) -> tuple[str, ...]:
+        names = [] if self.condition_arg is None else [self.condition_arg]
+        names += [arg for steps in self.filters for s in steps for arg in s.where_args]
+        via = getattr(self, "via", None)
+        return tuple(
+            dict.fromkeys(
+                [arg.comparator_name for arg in names]
+                + list(via.comparator_names if via is not None else ())
+            )
+        )
 
     def _error(self, mapper: orm.Mapper, message: str) -> ValueError:
         return ValueError(
@@ -1090,7 +1836,7 @@ class _PathPolicy(policy.DeferredPolicy):
         )
 
     def _terms(
-        self, mapper: orm.Mapper, memo: _Memo, allow_bypass_rls: bool = True
+        self, mapper: orm.Mapper, memo: _Memo, writer: _Writer = _NO_WRITER
     ) -> list[_Term]:
         raise NotImplementedError
 
@@ -1102,19 +1848,28 @@ class _PathPolicy(policy.DeferredPolicy):
 
     def _plans(self, mapper: orm.Mapper) -> list[_Plan]:
         self._validate(mapper)
-        terms = _policy_terms(self, mapper)
+        writer = _writer(self, mapper)
+        terms = _policy_terms(self, mapper, writer=writer)
         assert terms is not None
-        plans = []
-        for term in terms:
-            goal = (
-                None
-                if term.delegated and len(term.path) == 1
-                else _Goal(_chain(mapper, term, self._error), term.condition_arg)
+        return [self._plan_term(mapper, term, writer) for term in terms]
+
+    def _plan_term(self, mapper: orm.Mapper, term: _Term, writer: _Writer) -> _Plan:
+        if term.delegated and len(term.path) == 1 and not term.at(1):
+            # One relationship, joined on its own condition, which may be
+            # more than a column equality.
+            own = (
+                _position_conjuncts(mapper, term, 0, mapper, self._error)
+                if term.at(0)
+                else []
             )
-            plans.append(
-                _plan(mapper, term, goal, self.strategy, self.allow_bypass_rls)
+            return _Plan(
+                term,
+                _Kind.relationship,
+                session=_dedupe(c for c in own if not c.columns),
+                start=tuple(c for c in own if c.columns),
             )
-        return plans
+        goal = _goal(mapper, term, self._error)
+        return _plan(mapper, term, goal, self.strategy, writer)
 
     def resolve_with_views(
         self, mapper: orm.Mapper
@@ -1153,9 +1908,12 @@ class _PathPolicy(policy.DeferredPolicy):
         )
         comparator_names = tuple(
             dict.fromkeys(
-                plan.term.condition_arg.comparator_name
+                arg.comparator_name
                 for plan in plans
-                if plan.term.condition_arg is not None
+                for arg in (
+                    *([plan.term.condition_arg] if plan.term.condition_arg else []),
+                    *plan.term.where_args(),
+                )
             )
         )
         resolved = resolved.model_copy(update={"comparator_names": comparator_names})
@@ -1214,12 +1972,32 @@ class ColumnPolicy(_PathPolicy):
         return keys[0].key
 
     def _terms(
-        self, mapper: orm.Mapper, memo: _Memo, allow_bypass_rls: bool = True
+        self, mapper: orm.Mapper, memo: _Memo, writer: _Writer = _NO_WRITER
     ) -> list[_Term]:
-        return [_Term(self.path, self._column(mapper), self.condition_arg)]
+        return [
+            _Term(self.path, self._column(mapper), self.condition_arg, self.filters)
+        ]
 
     def _default_name(self, mapper: orm.Mapper) -> list[str]:
         return [*self.path, self._column(mapper), self.condition_arg.comparator_name]
+
+
+class RowPolicy(_PathPolicy):
+    """A policy declared with ``Policy.from_row``: its ``where`` is the
+    last ``Step`` condition of the last position of the path."""
+
+    @property
+    def label(self) -> str:
+        return f"for the row at {list(self.path)!r}" if self.path else "for the row"
+
+    def _terms(
+        self, mapper: orm.Mapper, memo: _Memo, writer: _Writer = _NO_WRITER
+    ) -> list[_Term]:
+        return [_Term(self.path, filters=self.filters, row=True)]
+
+    def _default_name(self, mapper: orm.Mapper) -> list[str]:
+        end = self.filters[-1][-1]
+        return [*self.path, "where", *(arg.comparator_name for arg in end.where_args)]
 
 
 class DelegatedPolicy(_PathPolicy):
@@ -1231,10 +2009,6 @@ class DelegatedPolicy(_PathPolicy):
     @property
     def label(self) -> str:
         return f"delegating to {list(self.path)!r}"
-
-    @property
-    def comparator_names(self) -> tuple[str, ...]:
-        return self.via.comparator_names if self.via is not None else ()
 
     def _default_name(self, mapper: orm.Mapper) -> list[str]:
         if self.via is None:
@@ -1253,7 +2027,7 @@ class DelegatedPolicy(_PathPolicy):
         # what the policy means.
         if self.via is not None:
             return super()._plans(mapper)
-        opaque = _Term(self.path)
+        opaque = _Term(self.path, filters=self.filters)
         if self.strategy is Strategy.auto:
             plans = super()._plans(mapper)
             expanded = not (
@@ -1265,12 +2039,7 @@ class DelegatedPolicy(_PathPolicy):
                 return plans
         else:
             self._validate(mapper)
-        goal = (
-            None
-            if len(self.path) == 1
-            else _Goal(_chain(mapper, opaque, self._error), None)
-        )
-        return [_plan(mapper, opaque, goal, self.strategy, self.allow_bypass_rls)]
+        return [self._plan_term(mapper, opaque, _writer(self, mapper))]
 
     def _end_mapper(self, mapper: orm.Mapper) -> orm.Mapper:
         current = mapper
@@ -1301,7 +2070,7 @@ class DelegatedPolicy(_PathPolicy):
             )
 
     def _terms(
-        self, mapper: orm.Mapper, memo: _Memo, allow_bypass_rls: bool = True
+        self, mapper: orm.Mapper, memo: _Memo, writer: _Writer = _NO_WRITER
     ) -> list[_Term]:
         end_mapper = self._end_mapper(mapper)
         end_table = typing.cast(sqlalchemy.Table, end_mapper.local_table)
@@ -1332,20 +2101,22 @@ class DelegatedPolicy(_PathPolicy):
                 )
             via_mapper = declared[0] if declared[0] is not None else end_mapper
             try:
-                sub = _policy_terms(via, via_mapper, memo, allow_bypass_rls)
+                sub = _policy_terms(via, via_mapper, memo, writer)
             except _Cycle:
                 raise self._error(
                     mapper, "its via= policies delegate to each other in a cycle"
                 ) from None
             assert sub is not None
-            return [term.prefixed(self.path) for term in sub]
+            return [term.prefixed(self.path, self.filters) for term in sub]
 
         # Full delegation: the row is visible when the related row is, which
         # is when one of the related table's permissive SELECT policies
         # grants it.  If they are all paths, each becomes a path from here,
         # read with the related table's restrictive policies like the rest
-        # of the path; otherwise one EXISTS reads the related table.
-        opaque = [_Term(self.path)]
+        # of the path; otherwise one EXISTS reads the related table.  A
+        # session-only policy that the policy's own table has too grants
+        # nothing more (see ``_Writer``), so it is left out.
+        opaque = [_Term(self.path, filters=self.filters)]
         if (
             declared is None
             or not _rls_forced(end_table)
@@ -1361,23 +2132,25 @@ class DelegatedPolicy(_PathPolicy):
                 return opaque
             if not _reads_rows(p) or p.policy_type is not policy.PolicyType.permissive:
                 continue
+            if writer.exempts(p, end_declared_mapper):
+                continue
             if not isinstance(p, _PathPolicy):
                 return opaque
-            if p.allow_bypass_rls and not allow_bypass_rls:
+            if p.allow_bypass_rls and not writer.allow_bypass_rls:
                 return opaque
             try:
-                sub = _policy_terms(p, end_declared_mapper, memo, allow_bypass_rls)
+                sub = _policy_terms(p, end_declared_mapper, memo, writer)
             except ValueError, _Cycle:
                 return opaque
             assert sub is not None
-            terms.extend(term.prefixed(self.path) for term in sub)
+            terms.extend(term.prefixed(self.path, self.filters) for term in sub)
             if len(terms) > _MAX_TERMS:
                 return opaque
         if not terms:
             return opaque
         try:
             for term in terms:
-                _chain(mapper, term, self._error)
+                _goal(mapper, term, self._error)
         except ValueError:
             return opaque
         return terms
