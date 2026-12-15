@@ -212,6 +212,7 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
             )
             __rls_policies__ = _owner_policies()
 
+        Base.models = (Book, ArchivedBook)
         self.assertEqual(
             _exprs(Base, "books"),
             [
@@ -821,6 +822,7 @@ class TestLinkPolicies(unittest.TestCase):
             id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
             __rls_policies__ = _owner_policies()
 
+        Base.models = (Book, Tag)
         visible = "(EXISTS (SELECT 1 FROM catalog.tags AS rls_1 WHERE rls_1.id = tags.tag_id))"
         self.assertEqual(
             _exprs(Base, "tags"),

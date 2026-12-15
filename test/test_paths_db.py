@@ -473,7 +473,7 @@ class SameNameTests(unittest.TestCase):
                     # Not a path: patient is read under its policies.
                     __rls_policies__: typing.ClassVar[list[typing.Any]] = [
                         policy.Policy.from_sqla(
-                            expr=lambda: sqlalchemy.true(),
+                            expr=sqlalchemy.true,
                             condition_args=[],
                             cmd=policy.Command.select,
                         )
