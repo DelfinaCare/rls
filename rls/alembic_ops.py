@@ -28,14 +28,26 @@ def alembic_generation_suppressed() -> bool:
 
 @alembic_operations.Operations.register_operation("enable_rls")
 class EnableRlsOp(alembic_operations.MigrateOperation):
-    """Enable RowLevelSecurity, forcing it unless ``force`` is False."""
+    """Enable RowLevelSecurity, forcing it unless ``force`` is False.
+
+    ``previously_enabled`` and ``previously_forced`` record the table's state
+    before the operation, when autogenerate knows it, so that the reverse
+    operation restores that state rather than disabling RLS.
+    """
 
     def __init__(
-        self, tablename: str, schemaname: str | None = None, force: bool = True
+        self,
+        tablename: str,
+        schemaname: str | None = None,
+        force: bool = True,
+        previously_enabled: bool = False,
+        previously_forced: bool = False,
     ) -> None:
         self.tablename = tablename
         self.schemaname = schemaname
         self.force = force
+        self.previously_enabled = previously_enabled
+        self.previously_forced = previously_forced
 
     @classmethod
     def enable_rls(
@@ -47,18 +59,38 @@ class EnableRlsOp(alembic_operations.MigrateOperation):
         op = EnableRlsOp(tablename, **kw)
         operations.invoke(op)
 
-    def reverse(self) -> DisableRlsOp:
+    def reverse(self) -> EnableRlsOp | DisableRlsOp:
         # only needed to support autogenerate
-        return DisableRlsOp(self.tablename, schemaname=self.schemaname)
+        if self.previously_enabled:
+            return EnableRlsOp(
+                self.tablename,
+                schemaname=self.schemaname,
+                force=self.previously_forced,
+                previously_enabled=True,
+                previously_forced=self.force,
+            )
+        return DisableRlsOp(
+            self.tablename, schemaname=self.schemaname, previously_forced=self.force
+        )
 
 
 @alembic_operations.Operations.register_operation("disable_rls")
 class DisableRlsOp(alembic_operations.MigrateOperation):
-    """Disable RowLevelSecurity."""
+    """Disable RowLevelSecurity.
 
-    def __init__(self, tablename: str, schemaname: str | None = None) -> None:
+    ``previously_forced`` records whether the table forced RLS before the
+    operation, so that the reverse operation restores it as it was.
+    """
+
+    def __init__(
+        self,
+        tablename: str,
+        schemaname: str | None = None,
+        previously_forced: bool = True,
+    ) -> None:
         self.tablename = tablename
         self.schemaname = schemaname
+        self.previously_forced = previously_forced
 
     @classmethod
     def disable_rls(
@@ -72,7 +104,11 @@ class DisableRlsOp(alembic_operations.MigrateOperation):
 
     def reverse(self) -> EnableRlsOp:
         # only needed to support autogenerate
-        return EnableRlsOp(self.tablename, schemaname=self.schemaname)
+        return EnableRlsOp(
+            self.tablename,
+            schemaname=self.schemaname,
+            force=self.previously_forced,
+        )
 
 
 class _RowVisibleFunctionOp(alembic_operations.MigrateOperation):
@@ -756,11 +792,21 @@ def compare_table_level(
     if rls_enabled_meta and not (rls_enabled_db and rls_forced_db == rls_forced_meta):
         modify_ops.ops.append(
             EnableRlsOp(
-                tablename=tablename, schemaname=schemaname, force=rls_forced_meta
+                tablename=tablename,
+                schemaname=schemaname,
+                force=rls_forced_meta,
+                previously_enabled=rls_enabled_db,
+                previously_forced=rls_forced_db,
             )
         )
     if rls_enabled_db and not rls_enabled_meta:
-        modify_ops.ops.append(DisableRlsOp(tablename=tablename, schemaname=schemaname))
+        modify_ops.ops.append(
+            DisableRlsOp(
+                tablename=tablename,
+                schemaname=schemaname,
+                previously_forced=rls_forced_db,
+            )
+        )
 
     # STEP 5. Compare policies by name. Policy names embed a hash of the
     # policy definition, so any change to a policy produces a new name.

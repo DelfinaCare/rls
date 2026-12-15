@@ -295,6 +295,38 @@ class TestAlembicOperations(unittest.TestCase):
         self.assertEqual(self._rls_flags("users"), (True, True))
         self.assertEqual(self._pending_enable_ops(), [])
 
+    def test_downgrade_restores_previous_rls_state(self):
+        """Downgrading a revision that only changed FORCE restores the table's
+        previous FORCE setting instead of disabling row level security."""
+        self._autogenerate_and_upgrade("ensure policies exist")
+
+        # Enabled without FORCE -> forced -> downgrade: still enabled, not forced.
+        with self.admin_engine.begin() as conn:
+            conn.execute(
+                sqlalchemy.text("ALTER TABLE users NO FORCE ROW LEVEL SECURITY")
+            )
+        self._autogenerate_and_upgrade("force users")
+        self.assertEqual(self._rls_flags("users"), (True, True))
+        command.downgrade(self.alembic_cfg, "-1")
+        self.assertEqual(self._rls_flags("users"), (True, False))
+        command.upgrade(self.alembic_cfg, "head")
+        self.assertEqual(self._rls_flags("users"), (True, True))
+
+        # Forced -> enable only -> downgrade: forced again.
+        try:
+            with mock.patch.object(
+                models.User, "__rls_mode__", policy.RlsMode.enable, create=True
+            ):
+                self._autogenerate_and_upgrade("stop forcing users")
+                self.assertEqual(self._rls_flags("users"), (True, False))
+                command.downgrade(self.alembic_cfg, "-1")
+                self.assertEqual(self._rls_flags("users"), (True, True))
+                command.upgrade(self.alembic_cfg, "head")
+                self.assertEqual(self._rls_flags("users"), (True, False))
+        finally:
+            self._autogenerate_and_upgrade("restore forced rls")
+        self.assertEqual(self._rls_flags("users"), (True, True))
+
     def test_schema_qualified_table(self):
         """Autogenerate creates, applies and then keeps policies on a table in a
         non-default schema."""

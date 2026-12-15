@@ -93,6 +93,22 @@ class TestEnableRlsOp(unittest.TestCase):
         self.assertEqual(rev.tablename, "users")
         self.assertEqual(rev.schemaname, "myschema")
 
+    def test_reverse_restores_previous_force_setting(self):
+        for previously_forced in (False, True):
+            op = alembic_ops.EnableRlsOp(
+                "users",
+                schemaname="myschema",
+                force=not previously_forced,
+                previously_enabled=True,
+                previously_forced=previously_forced,
+            )
+            rev = op.reverse()
+            self.assertIsInstance(rev, alembic_ops.EnableRlsOp)
+            assert isinstance(rev, alembic_ops.EnableRlsOp)
+            self.assertEqual(rev.tablename, "users")
+            self.assertEqual(rev.schemaname, "myschema")
+            self.assertEqual(rev.force, previously_forced)
+
 
 class TestDisableRlsOp(unittest.TestCase):
     def test_init_without_schema(self):
@@ -119,6 +135,11 @@ class TestDisableRlsOp(unittest.TestCase):
         self.assertIsInstance(rev, alembic_ops.EnableRlsOp)
         self.assertEqual(rev.tablename, "items")
         self.assertEqual(rev.schemaname, "s")
+
+    def test_reverse_restores_previous_force_setting(self):
+        for previously_forced in (False, True):
+            op = alembic_ops.DisableRlsOp("items", previously_forced=previously_forced)
+            self.assertEqual(op.reverse().force, previously_forced)
 
 
 class TestEnableRlsImpl(unittest.TestCase):
@@ -478,6 +499,40 @@ class TestCompareTableLevel(unittest.TestCase):
             op for op in modify_ops.ops if isinstance(op, alembic_ops.DisableRlsOp)
         ]
         self.assertEqual(len(disable_ops), 1)
+
+    def test_disable_rls_records_previous_force_setting(self):
+        """Removing the policies of a table enabled without FORCE emits a
+        disable_rls whose reverse re-enables RLS without forcing it."""
+        for rls_forced in (False, True):
+            modify_ops = self._build_context(
+                table_exists=True,
+                rls_enabled=True,
+                rls_forced=rls_forced,
+                meta_policies={},
+            )
+            (disable_op,) = [
+                op for op in modify_ops.ops if isinstance(op, alembic_ops.DisableRlsOp)
+            ]
+            self.assertEqual(disable_op.previously_forced, rls_forced)
+            self.assertEqual(disable_op.reverse().force, rls_forced)
+
+    def test_force_only_change_reverses_to_previous_force_setting(self):
+        """A table enabled without FORCE whose mode forces RLS gets an
+        enable_rls whose reverse removes FORCE again instead of disabling RLS."""
+        modify_ops = self._build_context(
+            table_exists=True,
+            rls_enabled=True,
+            rls_forced=False,
+            meta_policies={"users": [_sample_policy()]},
+        )
+        (enable_op,) = [
+            op for op in modify_ops.ops if isinstance(op, alembic_ops.EnableRlsOp)
+        ]
+        self.assertTrue(enable_op.force)
+        reverse = enable_op.reverse()
+        self.assertIsInstance(reverse, alembic_ops.EnableRlsOp)
+        assert isinstance(reverse, alembic_ops.EnableRlsOp)
+        self.assertFalse(reverse.force)
 
     def test_no_rls_change_when_both_enabled(self):
         meta_policy = _sample_policy()
