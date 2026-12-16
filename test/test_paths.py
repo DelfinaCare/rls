@@ -1422,10 +1422,6 @@ class TestDelegation(unittest.TestCase):
         self.assertEqual(resolved.comparator_names, ("owner_id",))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 _PROVIDER = policy.ConditionArg(comparator_name="provider_id", type=sqlalchemy.Integer)
 _PROVIDER_SETTING = (
     "(SELECT CAST(nullif(current_setting('rls.provider_id', true), '') AS INTEGER))"
@@ -1675,3 +1671,7 @@ class TestPeerPaths(unittest.TestCase):
                 policy.Policy.delegated_access("practice", "memberships"),
             ],
         )
+
+
+if __name__ == "__main__":
+    unittest.main()
