@@ -1091,6 +1091,12 @@ def _events(where: typing.Any, args: typing.Any = ()) -> typing.Any:
         scores: sqlalchemy.Column[typing.Any] = sqlalchemy.Column(
             sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Float)
         )
+        # Float elsewhere, numeric on Postgres.
+        fscores: sqlalchemy.Column[typing.Any] = sqlalchemy.Column(
+            sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Float).with_variant(
+                sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Numeric), "postgresql"
+            )
+        )
         amount_d: sqlalchemy.Column[typing.Any] = sqlalchemy.Column(
             sqlalchemy.dialects.postgresql.DOMAIN("amount_d", sqlalchemy.Numeric)
         )
@@ -1146,6 +1152,28 @@ class TestConversions(unittest.TestCase):
             (lambda Event: f.coalesce(Event.score, 1.5) == Event.amount, ()),
             # Beyond bigint, an integer literal is numeric.
             (lambda Event: f.coalesce(Event.id, 10**400) == Event.score, ()),
+            # A literal's kind is what it renders to: a number here.
+            (
+                lambda Event: (
+                    f.coalesce(
+                        Event.id, sqlalchemy.literal("1e600", sqlalchemy.Numeric)
+                    )
+                    == Event.score
+                ),
+                (),
+            ),
+            # An array's Postgres variant has numeric elements.
+            (lambda Event: Event.score == sqlalchemy.any_(Event.fscores), ()),
+            # A quoted name is not the built-in function.
+            (
+                lambda Event: (
+                    sql.functions.Function(
+                        sqlalchemy.sql.elements.quoted_name("TRIM", None), Event.name
+                    )
+                    == "x"
+                ),
+                (),
+            ),
             # Domains are of their underlying types.
             (lambda Event: Event.amount_d == Event.score_d, ()),
             # Types Postgres cannot match compare with nothing.
@@ -1245,6 +1273,15 @@ class TestConversions(unittest.TestCase):
                 "coalesce(events.score, events.id) > 0",
             ),
             (lambda Event: Event.amount_d == Event.id, "events.amount_d = events.id"),
+            (
+                lambda Event: Event.amount == sqlalchemy.any_(Event.fscores),
+                "events.amount = ANY (events.fscores)",
+            ),
+            (
+                lambda Event: f.coalesce(Event.id, -(2**40)) == Event.score,
+                "coalesce(events.id, -1099511627776) = events.score",
+            ),
+            (lambda Event: f.TRIM(Event.name) == "x", "TRIM(events.name) = 'x'"),
             (
                 lambda Event: f.coalesce(Event.id, 10**10) == Event.score,
                 "coalesce(events.id, 10000000000) = events.score",

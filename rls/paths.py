@@ -523,6 +523,10 @@ _COMPARABLE_KINDS = (
     frozenset({"time", "timetz"}),
 )
 _POSTGRES = postgresql.dialect()
+_ARRAY_OF = "array of "
+_QUOTED = re.compile(r"'(?:[^']|'')*'")
+_INTEGER = re.compile(r"-?\d+")
+_NUMBER = re.compile(r"-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
 # The types a LIKE pattern may be of, which render a string unchanged.
 _PLAIN_STRING_TYPES = frozenset(
     {
@@ -712,7 +716,7 @@ def _type_kind(type_: typing.Any) -> str | None:
     if isinstance(type_, sqltypes.NullType):
         return None
     if isinstance(type_, sqltypes.ARRAY):
-        return f"array of {_type_kind(type_.item_type)}"
+        return f"{_ARRAY_OF}{_type_kind(type_.item_type)}"
     if isinstance(type_, sqltypes.LargeBinary):
         return "bytea"
     if isinstance(type_, sqltypes.Boolean):
@@ -740,18 +744,33 @@ def _type_kind(type_: typing.Any) -> str | None:
     return type(type_).__name__
 
 
-def _literal_kind(value: typing.Any) -> str | None:
-    """The kind Postgres gives a literal: numbers are typed, while strings
-    (dates and enum members are written as strings) and NULL take the
-    other operand's type."""
-    if isinstance(value, bool):
+def _render(element: typing.Any) -> str:
+    """``element`` as the policy's SQL has it."""
+    return str(
+        element.compile(dialect=_POSTGRES, compile_kwargs={"literal_binds": True})
+    )
+
+
+def _literal_kind(bind: elements.BindParameter) -> str | None:
+    """The kind Postgres gives a literal, read from the SQL it renders to
+    (its SQLAlchemy type decides that, not its Python value: a Numeric
+    literal of "1e600" renders as a number): numbers are typed, while
+    strings (dates and enum members are written as strings) and NULL take
+    the other operand's type.  Anything else is a kind equal to no other."""
+    try:
+        text = _render(bind)
+    except Exception:  # noqa: BLE001 - a literal it cannot render
+        return f"a literal of {bind.type!r}"
+    if text == "NULL" or _QUOTED.fullmatch(text):
+        return None
+    if text.lower() in ("true", "false"):
         return "boolean"
-    if isinstance(value, int):
+    if _INTEGER.fullmatch(text):
         # Beyond bigint, Postgres reads an integer as numeric.
-        return "integer" if -(2**63) <= value < 2**63 else "numeric"
-    if isinstance(value, (float, decimal.Decimal)):
+        return "integer" if -(2**63) <= int(text) < 2**63 else "numeric"
+    if _NUMBER.fullmatch(text):
         return "numeric"
-    return None
+    return f"a literal {text}"
 
 
 def _common_kind(kinds: set[str]) -> str | None:
@@ -850,10 +869,11 @@ class _Where:
                 array: typing.Any = element.right.element
                 while isinstance(array, elements.Grouping):
                     array = array.element
+                item = str(_type_kind(array.type))[len(_ARRAY_OF) :]
                 self.compared_kinds(
                     element,
                     self.kind(element.left),
-                    _type_kind(array.type.item_type),
+                    None if item == "None" else item,
                 )
             elif element.operator in _COMPARISONS | _DISTINCT_TESTS:
                 self.operand(element.left)
@@ -941,6 +961,10 @@ class _Where:
                 or element.name.lower() not in _FUNCTIONS
             ):
                 self.reject(element, f"a call to {element.name}()")
+            if _render(element).startswith('"'):
+                # A quoted_name compiles as a quoted identifier ("TRIM"),
+                # which names some other function than the built-in.
+                self.reject(element, f"a call to a quoted {element.name}()")
             for argument in element.clauses.clauses:
                 self.operand(argument)
             name = element.name.lower()
@@ -966,7 +990,7 @@ class _Where:
         if id(element) in self.args:
             return _type_kind(element.type)
         if isinstance(element, elements.BindParameter):
-            return _literal_kind(element.value) if literal else None
+            return _literal_kind(element) if literal else None
         if isinstance(element, elements.Null):
             return None
         if isinstance(element, (elements.True_, elements.False_)):
@@ -1043,7 +1067,8 @@ class _Where:
             self.reject(
                 element, "ANY or ALL of something other than a column or condition_arg"
             )
-        if not isinstance(array.type, sqltypes.ARRAY):
+        if not (_type_kind(array.type) or "").startswith(_ARRAY_OF):
+            # As Postgres sees it: an array's postgresql variant may differ.
             self.reject(element, f"ANY or ALL of {array.type!r}, which is not an array")
 
     def members(self, element: typing.Any) -> None:
