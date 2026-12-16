@@ -1097,6 +1097,7 @@ def _events(where: typing.Any, args: typing.Any = ()) -> typing.Any:
                 sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Numeric), "postgresql"
             )
         )
+        name_ci = sqlalchemy.Column(sqlalchemy.String(collation="ci"))
         amount_d: sqlalchemy.Column[typing.Any] = sqlalchemy.Column(
             sqlalchemy.dialects.postgresql.DOMAIN("amount_d", sqlalchemy.Numeric)
         )
@@ -1174,6 +1175,9 @@ class TestConversions(unittest.TestCase):
                 ),
                 (),
             ),
+            # The built-in now() takes no arguments.
+            (lambda Event: f.now(Event.id) > Event.at, ()),
+            (lambda Event: f.current_date(Event.id) > Event.day, ()),
             # Domains are of their underlying types.
             (lambda Event: Event.amount_d == Event.score_d, ()),
             # Types Postgres cannot match compare with nothing.
@@ -1186,7 +1190,7 @@ class TestConversions(unittest.TestCase):
             with self.subTest():
                 Base = _events(where, args)
                 with self.assertRaisesRegex(
-                    ValueError, "fails|overflowing|a call to|a mix of"
+                    ValueError, "fails|overflowing|a call to|a mix of|with arguments"
                 ):
                     policy.resolved_policies(Base.metadata)
 
@@ -1203,6 +1207,21 @@ class TestConversions(unittest.TestCase):
             with self.subTest():
                 Base = _events(where)
                 with self.assertRaisesRegex(ValueError, "bytea"):
+                    policy.resolved_policies(Base.metadata)
+
+    def test_like_has_no_collation(self) -> None:
+        """A nondeterministic collation makes ILIKE raise on every value but
+        NULL, and so LIKE before Postgres 18."""
+        for where in (
+            lambda Event: Event.name_ci.ilike("a"),
+            lambda Event: sql.func.lower(Event.name_ci).like("a"),
+            lambda Event: Event.name.like(
+                sqlalchemy.literal("a", sqlalchemy.String(collation="ci"))
+            ),
+        ):
+            with self.subTest():
+                Base = _events(where)
+                with self.assertRaisesRegex(ValueError, "has a collation"):
                     policy.resolved_policies(Base.metadata)
 
     def test_like_pattern_is_plain(self) -> None:

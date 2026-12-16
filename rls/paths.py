@@ -93,6 +93,7 @@ from sqlalchemy.sql import elements
 from sqlalchemy.sql import operators
 from sqlalchemy.sql import sqltypes
 from sqlalchemy.sql import util as sql_util
+from sqlalchemy.sql import visitors
 
 from rls import policy
 
@@ -501,6 +502,17 @@ _FUNCTION_KINDS = {
     "now": "timestamptz",
     **dict.fromkeys(_TEXT_FUNCTIONS, "text"),
 }
+# Functions that take no arguments.
+_NO_ARGUMENT_FUNCTIONS = frozenset(
+    {
+        "current_date",
+        "current_time",
+        "current_timestamp",
+        "localtime",
+        "localtimestamp",
+        "now",
+    }
+)
 # Text functions that Postgres also has for bytea (btrim(bytea, bytea)
 # returns bytea): their arguments must be text.
 _TEXT_ARGUMENT_FUNCTIONS = _TEXT_FUNCTIONS - {"concat"}
@@ -913,6 +925,16 @@ class _Where:
                 self.boolean(element)
             elif element.operator in _PATTERN_TESTS:
                 self.operand(element.left)
+                for part in visitors.iterate(element):
+                    type_ = getattr(part, "type", None)
+                    if getattr(type_, "collation", None):
+                        # A nondeterministic collation makes ILIKE (and
+                        # LIKE before Postgres 18) raise on every value
+                        # but NULL.
+                        self.reject(
+                            element,
+                            f"a LIKE of {type_!r}, which has a collation",
+                        )
                 if self.kind(element.left) not in ("text", None):
                     # bytea LIKE decodes the pattern's escapes first, so
                     # the check of its trailing escape would not hold.
@@ -965,9 +987,12 @@ class _Where:
                 # A quoted_name compiles as a quoted identifier ("TRIM"),
                 # which names some other function than the built-in.
                 self.reject(element, f"a call to a quoted {element.name}()")
+            name = element.name.lower()
+            if name in _NO_ARGUMENT_FUNCTIONS and element.clauses.clauses:
+                # The built-ins take none: another overload could be anything.
+                self.reject(element, f"{name}() with arguments")
             for argument in element.clauses.clauses:
                 self.operand(argument)
-            name = element.name.lower()
             arguments = list(element.clauses.clauses)
             if name in _UNIFYING_FUNCTIONS:
                 self.unify(element, arguments)
