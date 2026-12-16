@@ -336,6 +336,60 @@ def _check_arity(function: typing.Callable[..., typing.Any], count: int, what: s
         )
 
 
+def _with_check(
+    with_check: typing.Any,
+    cmd: Command,
+    allow_bypass_rls: bool,
+) -> tuple[typing.Any, ...]:
+    """Validate the ``with_check`` argument of a path policy: the path
+    policy declarations whose conditions, all of which must hold, are its
+    ``WITH CHECK`` expression."""
+    from rls import paths
+
+    if with_check is None:
+        return ()
+    checks = (
+        (with_check,) if isinstance(with_check, DeferredPolicy) else tuple(with_check)
+    )
+    if not checks:
+        raise TypeError("with_check must not be empty; omit it instead")
+    if cmd not in (Command.all, Command.update):
+        raise TypeError(
+            f"{cmd.value} policies cannot have with_check; only UPDATE and ALL "
+            "policies have both USING and WITH CHECK (an INSERT policy's "
+            "condition already is its check)"
+        )
+    for check in checks:
+        if not isinstance(check, paths._PathPolicy):
+            raise TypeError(
+                "with_check must be policies declared with Policy.from_column, "
+                "Policy.from_row or Policy.delegated_access"
+            )
+        ignored = [
+            what
+            for what, set_ in (
+                ("cmd", check.cmd is not Command.all),
+                ("policy_type", check.policy_type is not PolicyType.permissive),
+                ("roles", check.roles is not None),
+                ("name", check.base_name is not None),
+                ("with_check", bool(check.with_check)),
+                ("link_policies", bool(getattr(check, "link_policies", False))),
+            )
+            if set_
+        ]
+        if ignored:
+            raise TypeError(
+                "a with_check policy only gives a path and its condition: "
+                f"declare it without {', '.join(ignored)}"
+            )
+        if check.allow_bypass_rls != allow_bypass_rls:
+            raise TypeError(
+                "a with_check policy must have the same allow_bypass_rls as "
+                "the policy it checks"
+            )
+    return checks
+
+
 def _split_path(
     items: abc.Sequence[str | Step], what: str
 ) -> tuple[tuple[str, ...], tuple[tuple[Step, ...], ...]]:
@@ -591,6 +645,7 @@ class Policy(pydantic.BaseModel):
         policy_type: PolicyType = PolicyType.permissive,
         roles: abc.Sequence[str] | None = None,
         strategy: str = "auto",
+        with_check: DeferredPolicy | abc.Sequence[DeferredPolicy] | None = None,
     ) -> DeferredPolicy:
         """Declare a policy that grants a row when a path of relationships
         leads from it to a row whose column equals a context value.
@@ -613,6 +668,29 @@ class Policy(pydantic.BaseModel):
         cheapest equivalent it can prove from the declarations; see
         ``rls.paths``.  ``strategy="inline"`` always writes the subquery.
 
+        ``with_check`` gives an ``UPDATE`` or ``ALL`` policy a different
+        condition for the rows it writes (``WITH CHECK``): one policy
+        declared with ``from_column``, ``from_row`` or ``delegated_access``,
+        or a sequence of them that must all hold, evaluated on the new row
+        instead of the path itself.  They only give a path and its
+        condition: they must keep the defaults of ``cmd``, ``policy_type``,
+        ``roles`` and ``name``, and have the same ``allow_bypass_rls``::
+
+            # Providers can update the notes of their practices' patients,
+            # but only leave them on patients of approved practices.
+            Policy.from_column(
+                "patient", "practice", "providers", "id",
+                condition_arg=provider_id,
+                with_check=Policy.from_column(
+                    "patient",
+                    Step("practice", where=lambda Practice: Practice.approved),
+                    "providers", "id",
+                    condition_arg=provider_id,
+                ),
+            )
+
+        The new row is checked with ``with_check`` only, not with the path.
+
         The remaining arguments behave as in ``from_sqla``; ``name``
         defaults to ``<policy_type>_<path>_<column>_<comparator name>_<cmd>``.
         """
@@ -623,6 +701,7 @@ class Policy(pydantic.BaseModel):
         if isinstance(roles, str):
             raise TypeError("roles must be a sequence of role names, not a string")
         path, filters = _split_path(path_to_column[:-1], "from_column")
+        checks = _with_check(with_check, cmd, allow_bypass_rls)
         return paths.ColumnPolicy(
             path=path,
             filters=filters,
@@ -634,6 +713,7 @@ class Policy(pydantic.BaseModel):
             policy_type=policy_type,
             roles=tuple(roles) if roles is not None else None,
             strategy=paths.Strategy(strategy),
+            with_check=checks,
         )
 
     @classmethod
@@ -648,6 +728,7 @@ class Policy(pydantic.BaseModel):
         policy_type: PolicyType = PolicyType.permissive,
         roles: abc.Sequence[str] | None = None,
         strategy: str = "auto",
+        with_check: DeferredPolicy | abc.Sequence[DeferredPolicy] | None = None,
     ) -> DeferredPolicy:
         """Declare a policy that grants a row when a path of relationships
         leads from it to a row for which ``where`` holds.
@@ -678,13 +759,15 @@ class Policy(pydantic.BaseModel):
         ``from_row(*path, where=lambda Model, arg: Model.column == arg,
         condition_args=[arg])``, and is written the same way.
 
-        The remaining arguments behave as in ``from_column``; ``name``
-        defaults to ``<policy_type>_<path>_where_<condition_args>_<cmd>``.
+        The remaining arguments, ``with_check`` included, behave as in
+        ``from_column``; ``name`` defaults to
+        ``<policy_type>_<path>_where_<condition_args>_<cmd>``.
         """
         from rls import paths
 
         if isinstance(roles, str):
             raise TypeError("roles must be a sequence of role names, not a string")
+        checks = _with_check(with_check, cmd, allow_bypass_rls)
         end = Step(where=where, condition_args=condition_args)
         names, filters = _split_path(path, "from_row")
         filters = filters or tuple(() for _ in range(len(names) + 1))
@@ -698,6 +781,7 @@ class Policy(pydantic.BaseModel):
             policy_type=policy_type,
             roles=tuple(roles) if roles is not None else None,
             strategy=paths.Strategy(strategy),
+            with_check=checks,
         )
 
     @classmethod
@@ -712,6 +796,7 @@ class Policy(pydantic.BaseModel):
         roles: abc.Sequence[str] | None = None,
         link_policies: bool = False,
         strategy: str = "auto",
+        with_check: DeferredPolicy | abc.Sequence[DeferredPolicy] | None = None,
     ) -> DeferredPolicy:
         """Declare a policy that grants a row when a path of relationships
         leads from it to a row the session can see.
@@ -740,8 +825,8 @@ class Policy(pydantic.BaseModel):
         rows it connects are), or declare them with
         ``rls.register.table_policies``.
 
-        The remaining arguments behave as in ``from_column``; ``name``
-        defaults to ``<policy_type>_<path>_<cmd>``.
+        The remaining arguments, ``with_check`` included, behave as in
+        ``from_column``; ``name`` defaults to ``<policy_type>_<path>_<cmd>``.
         """
         from rls import paths
 
@@ -759,6 +844,7 @@ class Policy(pydantic.BaseModel):
             raise ValueError("link_policies cannot be combined with via")
         if filters and link_policies:
             raise ValueError("link_policies cannot be combined with Step conditions")
+        checks = _with_check(with_check, cmd, allow_bypass_rls)
         return paths.DelegatedPolicy(
             path=path,
             filters=filters,
@@ -770,6 +856,7 @@ class Policy(pydantic.BaseModel):
             roles=tuple(roles) if roles is not None else None,
             link_policies=link_policies,
             strategy=paths.Strategy(strategy),
+            with_check=checks,
         )
 
     def render_policy(
@@ -980,8 +1067,14 @@ class DeferredPolicy(pydantic.BaseModel):
         return self.resolve(mapper), ()
 
     def referenced_tables(self, mapper: orm.Mapper) -> frozenset[str]:
-        """Names of the tables the policy reads under their own policies."""
+        """Names of the tables the policy's ``USING`` reads under their own
+        policies."""
         raise NotImplementedError
+
+    def check_referenced_tables(self, mapper: orm.Mapper) -> frozenset[str]:
+        """Names of the tables the policy's separate ``WITH CHECK``, if it
+        has one, reads under their own policies."""
+        return frozenset()
 
 
 class _RelationshipClause(DeferredPolicy):
@@ -1211,9 +1304,13 @@ def _check_no_recursion(
     other's tables in a cycle, which Postgres rejects when the tables are
     queried.
 
-    Only ``SELECT`` and ``ALL`` policies apply to the rows a policy's
-    subquery reads, so only those can form a cycle.  ``link_reads`` are the
-    tables read by the generated ``SELECT`` policies of association tables.
+    Only the ``USING`` of ``SELECT`` and ``ALL`` policies applies to the
+    rows a policy's subquery reads, so only those can form a cycle.  A
+    separate ``WITH CHECK`` is only evaluated on the rows written to its own
+    table, but Postgres rejects it too if a table it reads reads that table
+    back: so its reads start a path through the ``USING`` reads, which
+    must not lead back to its table.  ``link_reads`` are the tables read by
+    the generated ``SELECT`` policies of association tables.
     """
     reads: dict[str, set[str]] = {
         table_name: set(tables) for table_name, tables in (link_reads or {}).items()
@@ -1246,6 +1343,27 @@ def _check_no_recursion(
 
     for table_name in sorted(reads):
         visit(table_name, ())
+
+    for table_name, entries in relationship_policies.items():
+        checked: set[str] = set()
+        for relationship_policy, mapper in entries:
+            checked |= relationship_policy.check_referenced_tables(mapper)
+        reached: set[str] = set()
+        pending = sorted(checked)
+        while pending:
+            other = pending.pop()
+            if other == table_name:
+                raise ValueError(
+                    f"An RLS with_check policy of {table_name!r} reads "
+                    f"{sorted(checked)}, whose policies read {table_name!r} "
+                    "back, which Postgres rejects as infinite recursion when "
+                    f"rows of {table_name!r} are written. Derive the policies "
+                    "in one direction only, e.g. from the child to its parent."
+                )
+            if other in reached:
+                continue
+            reached.add(other)
+            pending.extend(sorted(reads.get(other, ())))
 
 
 def has_resolved_state(metadata: sqlalchemy.MetaData, table_name: str) -> bool:
