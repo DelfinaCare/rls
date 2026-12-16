@@ -6,6 +6,7 @@ import unittest
 
 import pydantic
 import sqlalchemy
+import sqlalchemy.dialects.postgresql
 from sqlalchemy import orm
 from sqlalchemy import sql
 
@@ -275,6 +276,222 @@ class TestValidation(unittest.TestCase):
 
     def test_not_boolean(self) -> None:
         self._assert_raises("boolean expression", lambda Book: Book.id)
+
+
+class TestExpressions(unittest.TestCase):
+    """The SQL a ``where`` may use beyond comparisons: each reads only the
+    row and the session, and none raises on a row's values."""
+
+    def _expr(self, where: typing.Any, args: typing.Any = ()) -> str:
+        Base = test_paths._library(
+            [],
+            author_policies=[
+                policy.Policy.from_row(where=where, condition_args=list(args))
+            ],
+        )
+        exprs, _ = test_paths._resolve(Base)
+        (expr,) = exprs["authors"]
+        return expr
+
+    def _assert_raises(
+        self, regex: str, where: typing.Any, args: typing.Any = ()
+    ) -> None:
+        with self.assertRaisesRegex(ValueError, regex):
+            self._expr(where, args)
+
+    def test_distinct_from(self) -> None:
+        self.assertEqual(
+            self._expr(
+                lambda Author, role: Author.role.is_distinct_from(role), [_ROLE]
+            ),
+            f"authors.role IS DISTINCT FROM {_ROLE_SETTING}",
+        )
+        self.assertEqual(
+            self._expr(lambda Author: Author.role.is_not_distinct_from("admin")),
+            "authors.role IS NOT DISTINCT FROM 'admin'",
+        )
+
+    def test_like(self) -> None:
+        cases = {
+            "authors.role LIKE 'a%'": lambda Author: Author.role.like("a%"),
+            "authors.role NOT LIKE 'a%'": lambda Author: Author.role.not_like("a%"),
+            "authors.role ILIKE 'a%' ESCAPE '/'": lambda Author: Author.role.ilike(
+                "a%", escape="/"
+            ),
+            "authors.role NOT ILIKE 'a%'": lambda Author: ~Author.role.ilike("a%"),
+            "(authors.role LIKE 'a' || '%')": lambda Author: Author.role.startswith(
+                "a"
+            ),
+            "(authors.role LIKE '%' || 'a')": lambda Author: Author.role.endswith("a"),
+            "(authors.role LIKE '%' || 'a' || '%')": lambda Author: (
+                Author.role.contains("a")
+            ),
+            "(authors.role ILIKE 'a' || '%')": lambda Author: Author.role.istartswith(
+                "a"
+            ),
+            "(authors.role LIKE '50/%' || '%' ESCAPE '/')": lambda Author: (
+                Author.role.startswith("50%", autoescape=True)
+            ),
+        }
+        for expected, where in cases.items():
+            with self.subTest(expected):
+                self.assertEqual(self._expr(where), expected)
+
+    def test_like_a_condition_arg(self) -> None:
+        self.assertEqual(
+            self._expr(lambda Author, role: Author.role.like(role), [_ROLE]),
+            f"authors.role LIKE {_ROLE_SETTING}",
+        )
+
+    def test_regular_expressions(self) -> None:
+        self.assertEqual(
+            self._expr(lambda Author: Author.role.regexp_match("^a")),
+            "authors.role ~ '^a'",
+        )
+        self.assertEqual(
+            self._expr(lambda Author: Author.role.regexp_match("^a", "i")),
+            "authors.role ~* '^a'",
+        )
+        self.assertEqual(
+            self._expr(lambda Author: ~Author.role.regexp_match("^a")),
+            "authors.role !~ '^a'",
+        )
+
+    def test_pattern_cannot_read_the_row(self) -> None:
+        """Postgres raises on some patterns (a LIKE pattern ending in its
+        escape character, an invalid regular expression): a pattern read
+        from the row would let a session probe rows it cannot see through
+        errors."""
+        for where in (
+            lambda Author: Author.role.like(Author.role),
+            lambda Author: Author.role.like(sql.func.lower(Author.role)),
+            lambda Author: sqlalchemy.literal("x").like(Author.role),
+            lambda Author: Author.role.regexp_match(Author.role),
+            lambda Author: Author.role.contains(Author.role),
+        ):
+            with self.subTest():
+                self._assert_raises("a pattern that reads the row", where)
+
+    def test_regular_expression_flags(self) -> None:
+        self._assert_raises(
+            "flags that are not letters",
+            lambda Author: Author.role.regexp_match("^a", "i') OR (true"),
+        )
+
+    def test_any_and_all(self) -> None:
+        ids = policy.ConditionArg(
+            comparator_name="ids",
+            type=sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Integer),
+        )
+        setting = (
+            "CAST((SELECT CAST(nullif(current_setting('rls.ids', true), '') "
+            "AS INTEGER[])) AS INTEGER[])"
+        )
+        self.assertEqual(
+            self._expr(lambda Author, ids: Author.id == sqlalchemy.any_(ids), [ids]),
+            f"authors.id = ANY ({setting})",
+        )
+        self.assertEqual(
+            self._expr(lambda Author, ids: Author.id != sqlalchemy.all_(ids), [ids]),
+            f"authors.id != ALL ({setting})",
+        )
+        self._assert_raises(
+            "ANY or ALL of something other than a column or condition_arg",
+            lambda Author: (
+                Author.id
+                == sqlalchemy.any_(
+                    sqlalchemy.literal(
+                        [1, 2], sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Integer)
+                    )
+                )
+            ),
+        )
+
+    def test_between(self) -> None:
+        self.assertEqual(
+            self._expr(lambda Author: Author.id.between(1, 5)),
+            "authors.id BETWEEN 1 AND 5",
+        )
+        self.assertEqual(
+            self._expr(lambda Author: ~Author.id.between(1, 5, symmetric=True)),
+            "authors.id NOT BETWEEN SYMMETRIC 1 AND 5",
+        )
+        self.assertEqual(
+            self._expr(
+                lambda Author, owner: Author.id.between(Author.owner_id, owner),
+                [test_paths._OWNER],
+            ),
+            f"authors.id BETWEEN authors.owner_id AND {test_paths._SETTING}",
+        )
+
+    def test_in_operands(self) -> None:
+        self.assertEqual(
+            self._expr(
+                lambda Author, owner: owner.in_([Author.id, Author.owner_id]),
+                [test_paths._OWNER],
+            ),
+            f"{test_paths._SETTING} IN (authors.id, authors.owner_id)",
+        )
+        self._assert_raises(
+            r"ColumnClause \(id\)",
+            lambda Author: Author.id.in_([Author.owner_id, sql.column("id")]),
+        )
+
+    def test_concatenation_and_functions(self) -> None:
+        self.assertEqual(
+            self._expr(
+                lambda Author, role: (
+                    sql.func.trim(Author.role) + "_" + sql.func.lower(role) == "a_b"
+                ),
+                [_ROLE],
+            ),
+            f"(trim(authors.role) || '_' || lower({_ROLE_SETTING})) = 'a_b'",
+        )
+        self.assertEqual(
+            self._expr(
+                lambda Author: (
+                    sql.func.greatest(Author.id, Author.owner_id)
+                    > sql.func.char_length(sql.func.nullif(Author.role, ""))
+                )
+            ),
+            "char_length(nullif(authors.role, '')) < "
+            "greatest(authors.id, authors.owner_id)",
+        )
+
+    def test_current_time(self) -> None:
+        self.assertEqual(
+            self._expr(lambda Author: sql.func.now() > sql.func.current_date()),
+            "now() > CURRENT_DATE",
+        )
+
+    def test_rejected(self) -> None:
+        """Arithmetic and casts can raise on a row's values (overflow,
+        division by zero, an invalid input), and other functions are not
+        known to be safe."""
+        cases = {
+            r"BinaryExpression \(authors.id \+": lambda Author: Author.id + 1 > 2,
+            r"BinaryExpression \(:id_1 /": lambda Author: 1 / Author.id > 2,
+            "Cast": lambda Author: sqlalchemy.cast(Author.role, sqlalchemy.Integer) > 1,
+            r"call to abs\(\)": lambda Author: sql.func.abs(Author.id) > 1,
+            r"call to sum\(\)": lambda Author: sql.func.sum(Author.id) > 1,
+            r"call to now\(\)": lambda Author: sql.func.app.now() > 1,
+        }
+        for regex, where in cases.items():
+            with self.subTest(regex):
+                self._assert_raises(regex, where)
+
+    def test_generic_function_named_like_an_allowed_one(self) -> None:
+        """A GenericFunction registered under an allowed name is whatever
+        it is registered as, not the builtin."""
+
+        class trim(sql.functions.GenericFunction):  # noqa: N801
+            type = sqlalchemy.String()
+            name = "trim"
+            _register = False
+
+        self._assert_raises(
+            r"call to trim\(\)", lambda Author: trim(Author.role) == "a"
+        )
 
 
 class TestFromRow(unittest.TestCase):

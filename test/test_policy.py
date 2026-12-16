@@ -70,6 +70,16 @@ class TestCompileSqlaExpr(unittest.TestCase):
         self.assertIsInstance(result, str)
         self.assertIn("id", result)
 
+    def test_percent_in_a_literal_is_kept(self):
+        """Policies are executed as text, which escapes "%" by itself for
+        drivers with a "%" paramstyle: the compiled SQL must not escape it
+        too, or Postgres would store "50%%"."""
+        users = sqlalchemy.table("users", sqlalchemy.column("name"))
+        compiled = policy.compile_sqla_expr(
+            lambda: users.c.name.like("50%"), [], allow_bypass_rls=False
+        )
+        self.assertEqual(compiled, "users.name LIKE '50%'")
+
     def test_bypass_is_checked_first_and_settings_are_read_once(self):
         # Postgres stops at the first true argument of an OR, so a session
         # with bypass_rls does not evaluate the expression.  Each setting is

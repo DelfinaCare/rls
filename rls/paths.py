@@ -92,6 +92,7 @@ from sqlalchemy.sql import elements
 from sqlalchemy.sql import operators
 from sqlalchemy.sql import sqltypes
 from sqlalchemy.sql import util as sql_util
+from sqlalchemy.sql import visitors
 
 from rls import policy
 
@@ -400,11 +401,51 @@ def _value(condition_arg: policy.ConditionArg) -> elements.ColumnElement:
 # outside the plan (``<conjunct> AND <plan>``), so views stay shared.  The
 # others are written where their table is read, or on the policy's own row.
 
-# SQL functions a condition may call: built in, immutable, and reading only
-# their arguments.
 # What a ``where`` may contain (see ``_Where``): anything else raises, and
 # the policy can be written with ``from_sqla``.
-_FUNCTIONS = frozenset({"coalesce", "length", "lower", "upper"})
+#
+# SQL functions a where may call, by name (as ``func.<name>``): built in,
+# reading only their arguments (and, for the current date and time, the
+# transaction), and never raising on a row's values.
+_FUNCTIONS = frozenset(
+    {
+        "btrim",
+        "char_length",
+        "coalesce",
+        "concat",
+        "current_date",
+        "current_time",
+        "current_timestamp",
+        "greatest",
+        "least",
+        "length",
+        "localtime",
+        "localtimestamp",
+        "lower",
+        "ltrim",
+        "now",
+        "nullif",
+        "rtrim",
+        "trim",
+        "upper",
+    }
+)
+# The classes ``func.<name>`` builds for them: SQLAlchemy's own, so that a
+# GenericFunction registered under one of these names is rejected.
+_FUNCTION_CLASSES = frozenset(
+    {
+        sql.functions.Function,
+        sql.functions.char_length,
+        sql.functions.coalesce,
+        sql.functions.concat,
+        sql.functions.current_date,
+        sql.functions.current_time,
+        sql.functions.current_timestamp,
+        sql.functions.localtime,
+        sql.functions.localtimestamp,
+        sql.functions.now,
+    }
+)
 _COMPARISONS = frozenset(
     {
         operators.eq,
@@ -416,7 +457,38 @@ _COMPARISONS = frozenset(
     }
 )
 _NULL_TESTS = frozenset({operators.is_, operators.is_not})
+_DISTINCT_TESTS = frozenset(
+    {operators.is_distinct_from, operators.is_not_distinct_from}
+)
 _SET_TESTS = frozenset({operators.in_op, operators.not_in_op})
+# Operators whose right side is a pattern: Postgres raises on some
+# patterns (a LIKE pattern ending in its escape character, an invalid
+# regular expression), so the pattern may not read the row, whose rows a
+# session could otherwise probe through errors.
+_PATTERN_TESTS = frozenset(
+    {
+        operators.like_op,
+        operators.not_like_op,
+        operators.ilike_op,
+        operators.not_ilike_op,
+        operators.startswith_op,
+        operators.not_startswith_op,
+        operators.endswith_op,
+        operators.not_endswith_op,
+        operators.contains_op,
+        operators.not_contains_op,
+        operators.icontains_op,
+        operators.not_icontains_op,
+        operators.istartswith_op,
+        operators.not_istartswith_op,
+        operators.iendswith_op,
+        operators.not_iendswith_op,
+        operators.regexp_match_op,
+        operators.not_regexp_match_op,
+    }
+)
+_RANGE_TESTS = frozenset({operators.between_op, operators.not_between_op})
+_REGEXP_FLAGS = re.compile(r"[a-z]*")
 _LITERAL_TYPES = (
     str,
     int,
@@ -579,18 +651,28 @@ class _Where:
     """Checks a ``where`` against what it may contain:
 
     - conditions: ``&``, ``|`` and ``~`` of conditions, a comparison
-      (``==``, ``!=``, ``<``, ``<=``, ``>``, ``>=``) of two operands, an
-      operand ``IS [NOT] NULL`` (``TRUE``, ``FALSE``), an operand ``[NOT]
-      IN`` literals, a boolean column of the table, ``true()`` and
-      ``false()``, and a boolean function call (``coalesce(flag, false)``);
-    - operands: a column of the table, one of the ``condition_args``, a literal of a
-      plain Python type (``str``, ``int``, ``Decimal``, ``date``, an
-      ``Enum`` member, ...) whose type does not wrap binds in SQL, ``NULL``,
-      and ``lower``, ``upper``, ``length`` and ``coalesce`` of operands.
+      (``==``, ``!=``, ``<``, ``<=``, ``>``, ``>=``, ``IS [NOT] DISTINCT
+      FROM``) of two operands, an operand ``IS [NOT] NULL`` (``TRUE``,
+      ``FALSE``), a comparison of an operand with ``ANY`` or ``ALL`` of an
+      array column or condition_arg (``any_(Model.ids)``), an operand
+      ``[NOT] IN`` literals or operands, an operand
+      ``[NOT] BETWEEN [SYMMETRIC]`` two operands, an operand ``[NOT]
+      [I]LIKE`` (``startswith``, ``endswith``, ``contains`` and their
+      ``i`` forms) or matching a regular expression (``regexp_match``) a
+      pattern that does not read the row, a boolean column of the table,
+      ``true()`` and ``false()``, and a boolean function call
+      (``coalesce(flag, false)``);
+    - operands: a column of the table, one of the ``condition_args``, a
+      literal of a plain Python type (``str``, ``int``, ``Decimal``,
+      ``date``, an ``Enum`` member, ...) whose type does not wrap binds in
+      SQL, ``NULL``, the ``||`` of two operands, and the functions in
+      ``_FUNCTIONS`` of operands.
 
     Every piece of it is SQL whose meaning is known, which reads only the
     row and the session (a view may evaluate it without row level
-    security)."""
+    security), and none of it raises on a row's values, which a session
+    could otherwise use to learn about rows it cannot see: arithmetic and
+    casts, which can, are left out, and patterns may not read the row."""
 
     table: sqlalchemy.Table
     args: dict[int, policy.ConditionArg]
@@ -601,8 +683,11 @@ class _Where:
         raise self.error(
             f"its where contains {what} ({element}); a where may only compare "
             f"columns of {self.table.fullname!r}, condition_args and literals (with "
-            f"==, !=, <, <=, >, >=, is_, in_ and {sorted(_FUNCTIONS)}), "
-            "combined with &, | and ~; write other policies with from_sqla"
+            "==, !=, <, <=, >, >=, is_, is_distinct_from, any_, all_, in_, "
+            "between, like, "
+            "ilike, startswith, endswith, contains, regexp_match, || and "
+            f"{sorted(_FUNCTIONS)}), combined with &, | and ~; write other "
+            "policies with from_sqla"
         )
 
     def condition(self, element: typing.Any) -> None:
@@ -634,7 +719,13 @@ class _Where:
             if not isinstance(element.type, sqltypes.Boolean):
                 self.reject(element, "a column that is not boolean as a condition")
         elif isinstance(element, elements.BinaryExpression):
-            if element.operator in _COMPARISONS:
+            if element.operator in _COMPARISONS and isinstance(
+                element.right, elements.CollectionAggregate
+            ):
+                # x = ANY (array), x <> ALL (array)
+                self.operand(element.left)
+                self.array(element.right)
+            elif element.operator in _COMPARISONS | _DISTINCT_TESTS:
                 self.operand(element.left)
                 self.operand(element.right)
             elif element.operator in _NULL_TESTS:
@@ -645,7 +736,23 @@ class _Where:
                     self.reject(element, "IS with something other than NULL")
             elif element.operator in _SET_TESTS:
                 self.operand(element.left)
-                self.literals(element.right)
+                self.members(element.right)
+            elif element.operator in _RANGE_TESTS:
+                self.operand(element.left)
+                bounds = element.right
+                if (
+                    not isinstance(bounds, elements.ExpressionClauseList)
+                    or bounds.operator is not operators.and_
+                    or len(bounds.clauses) != 2
+                ):
+                    self.reject(element, "BETWEEN without two bounds")
+                for bound in bounds.clauses:
+                    self.operand(bound)
+                self.boolean(element)
+            elif element.operator in _PATTERN_TESTS:
+                self.operand(element.left)
+                self.pattern(element)
+                self.boolean(element)
             else:
                 self.reject(
                     element,
@@ -665,10 +772,23 @@ class _Where:
             self.literals(element)
         elif isinstance(element, (elements.Null, elements.True_, elements.False_)):
             pass
+        elif (
+            isinstance(element, elements.BinaryExpression)
+            and element.operator is operators.concat_op
+        ):
+            self.operand(element.left)
+            self.operand(element.right)
+        elif (
+            isinstance(element, elements.ExpressionClauseList)
+            and element.operator is operators.concat_op
+        ):
+            # a || b || c
+            for part in element.clauses:
+                self.operand(part)
         elif isinstance(element, sql.functions.FunctionElement):
             # A schema-qualified name (func.app.lower) may be any function.
             if (
-                type(element) not in (sql.functions.Function, sql.functions.coalesce)
+                type(element) not in _FUNCTION_CLASSES
                 or getattr(element, "packagenames", None)
                 or element.name.lower() not in _FUNCTIONS
             ):
@@ -677,6 +797,63 @@ class _Where:
                 self.operand(argument)
         else:
             self.reject(element, type(element).__name__)
+
+    @staticmethod
+    def boolean(element: elements.BinaryExpression) -> None:
+        # SQLAlchemy leaves BETWEEN and regular expression matches untyped,
+        # and a policy must be a boolean expression.
+        if isinstance(element.type, sqltypes.NullType):
+            element.type = sqltypes.BOOLEANTYPE
+
+    def array(self, element: elements.CollectionAggregate) -> None:
+        """``ANY`` or ``ALL`` of an array column of the table or of one of
+        the ``condition_args``."""
+        if element.operator not in (operators.any_op, operators.all_op) or (
+            element.modifier is not None
+        ):
+            self.reject(element, "an aggregate other than ANY and ALL")
+        array: typing.Any = element.element
+        while isinstance(array, elements.Grouping):
+            array = array.element
+        if id(array) in self.args:
+            self.used.add(id(array))
+        elif isinstance(array, sqlalchemy.Column):
+            self.column(array)
+        else:
+            self.reject(
+                element, "ANY or ALL of something other than a column or condition_arg"
+            )
+
+    def members(self, element: typing.Any) -> None:
+        """The right side of ``IN``: literals, or a list of operands."""
+        if isinstance(element, elements.Grouping) and isinstance(
+            element.element, elements.ClauseList
+        ):
+            if element.element.operator is not operators.comma_op:
+                self.reject(element, "IN without a list")
+            for member in element.element.clauses:
+                self.operand(member)
+        else:
+            self.literals(element)
+
+    def pattern(self, element: elements.BinaryExpression) -> None:
+        """The pattern of ``LIKE`` or a regular expression match, and its
+        options: an operand that does not read the row."""
+        self.operand(element.right)
+        if _reads_columns(element.right):
+            self.reject(
+                element,
+                "a pattern that reads the row (Postgres raises on some "
+                "patterns, so it may only use literals and condition_args)",
+            )
+        escape = element.modifiers.get("escape")
+        if escape is not None and not isinstance(escape, str):
+            self.reject(element, "an escape that is not a string")
+        flags = element.modifiers.get("flags")
+        if flags is not None and not (
+            isinstance(flags, str) and _REGEXP_FLAGS.fullmatch(flags)
+        ):
+            self.reject(element, "regular expression flags that are not letters")
 
     def column(self, element: sqlalchemy.Column) -> None:
         if element.table is not self.table:
@@ -705,6 +882,10 @@ class _Where:
                 self.reject(element, f"a literal of Python type {type(value)}")
 
 
+def _reads_columns(element: typing.Any) -> bool:
+    return any(isinstance(e, sqlalchemy.Column) for e in visitors.iterate(element))
+
+
 def _compile_where(
     step: policy.Step,
     mapper: orm.Mapper,
@@ -731,8 +912,13 @@ def _compile_where(
         )
     if hasattr(result, "__clause_element__"):
         result = result.__clause_element__()
-    if not isinstance(result, elements.ColumnElement) or not isinstance(
-        result.type, sqltypes.Boolean
+    if not isinstance(result, elements.ColumnElement) or not (
+        isinstance(result.type, sqltypes.Boolean)
+        # SQLAlchemy does not type BETWEEN and regular expression matches.
+        or (
+            isinstance(result, elements.BinaryExpression)
+            and result.operator in _RANGE_TESTS | _PATTERN_TESTS
+        )
     ):
         raise error("its where must return a SQLAlchemy boolean expression")
     used: set[int] = set()

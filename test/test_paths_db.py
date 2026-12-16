@@ -18,6 +18,7 @@ from alembic.operations import ops as alembic_ops_module
 from sqlalchemy import exc
 from sqlalchemy import orm
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.sql import func as sql_func
 
 from rls import alembic_ops
 from rls import create_policies
@@ -559,6 +560,163 @@ class KeyTypeTests(unittest.TestCase):
         self.assertEqual(seen["inline", "alice@example.com"], [])
         for value in values:
             self.assertEqual(seen["auto", value], seen["inline", value], value)
+
+
+class WhereExpressionTests(unittest.TestCase):
+    """Each kind of SQL a ``where`` may use, as stored by Postgres, grants
+    the rows the same expression selects when queried directly."""
+
+    _ROLES = ("admin", "50%", "50x", "a_b", "A_b", "aXb", "abc", "", "x\\", None)
+    _SESSIONS = ("admin", "50%", "a_b", "a%", "x\\")
+    _ROLE = policy.ConditionArg(comparator_name="role", type=sqlalchemy.String)
+
+    _WHERES: typing.ClassVar[dict[str, typing.Any]] = {
+        "equals a literal with %": lambda Author, role: (
+            (Author.role == "50%") & (role == role)
+        ),
+        "equals the session": lambda Author, role: Author.role == role,
+        "like the session": lambda Author, role: Author.role.like(role),
+        "like a literal": lambda Author, role: Author.role.like("50%") & (role == role),
+        "startswith, escaped": lambda Author, role: (
+            Author.role.startswith("50%", autoescape=True) & (role == role)
+        ),
+        "ilike with an escape": lambda Author, role: (
+            Author.role.ilike("A\\_b") & (role == role)
+        ),
+        "contains the session": lambda Author, role: Author.role.contains(role),
+        "distinct from the session": lambda Author, role: Author.role.is_distinct_from(
+            role
+        ),
+        "not distinct from the session": lambda Author, role: (
+            Author.role.is_not_distinct_from(role)
+        ),
+        "regular expression": lambda Author, role: (
+            Author.role.regexp_match("^a", "i") & (role == role)
+        ),
+        "not a regular expression": lambda Author, role: (
+            ~Author.role.regexp_match("b$") & (role == role)
+        ),
+        "between": lambda Author, role: Author.id.between(2, 4) & (role == role),
+        "in operands": lambda Author, role: role.in_(
+            [Author.role, sql_func.upper(Author.role)]
+        ),
+        "concatenation": lambda Author, role: (
+            sql_func.trim(Author.role) + "!" == role + "!"
+        ),
+        "functions": lambda Author, role: (
+            sql_func.coalesce(sql_func.nullif(Author.role, ""), "none")
+            == sql_func.lower(role)
+        ),
+    }
+
+    def test_policies_grant_what_the_expression_selects(self) -> None:
+        admin, app = _new_database()
+        self.addCleanup(admin.dispose)
+        self.addCleanup(app.dispose)
+        Base = test_paths._library([])
+        authors = Base.metadata.tables["authors"]
+        with admin.begin() as connection:
+            Base.metadata.create_all(connection)
+            connection.execute(
+                authors.insert(),
+                [{"id": i, "role": r} for i, r in enumerate(self._ROLES, 1)],
+            )
+            connection.execute(
+                sqlalchemy.text(
+                    "ALTER TABLE authors ENABLE ROW LEVEL SECURITY;"
+                    f"GRANT SELECT ON authors TO {_APP}"
+                )
+            )
+        roles = policy.ConditionArg(
+            comparator_name="roles", type=postgresql.ARRAY(sqlalchemy.String)
+        )
+        cases = [
+            (label, where, self._ROLE, [(role, role) for role in self._SESSIONS])
+            for label, where in self._WHERES.items()
+        ]
+        cases.append(
+            (
+                "any of the session's",
+                lambda Author, roles: Author.role == sqlalchemy.any_(roles),
+                roles,
+                [("{admin,50%}", ["admin", "50%"]), ("{}", [])],
+            )
+        )
+        cases.append(
+            (
+                "none of the session's",
+                lambda Author, roles: Author.role != sqlalchemy.all_(roles),
+                roles,
+                [("{admin,50%}", ["admin", "50%"]), ("{}", [])],
+            )
+        )
+        for label, where, arg, sessions in cases:
+            Base = test_paths._library(
+                [],
+                author_policies=[
+                    policy.Policy.from_row(where=where, condition_args=[arg])
+                ],
+            )
+            Author = Base.models[1]
+            (author_policy,) = policy.resolved_policies(Base.metadata)["authors"]
+            with admin.begin() as connection:
+                connection.execute(
+                    sqlalchemy.text(
+                        "DO $$ DECLARE p record; BEGIN FOR p IN SELECT policyname "
+                        "FROM pg_policies WHERE tablename = 'authors' LOOP "
+                        "EXECUTE format('DROP POLICY %I ON authors', p.policyname); "
+                        "END LOOP; END $$"
+                    )
+                )
+                connection.execute(author_policy.render_policy("authors"))
+            for setting, value in sessions:
+                with self.subTest(label, setting=setting):
+                    self.assertEqual(
+                        self._seen(app, arg, setting),
+                        self._selected(
+                            admin, Author, where, sqlalchemy.literal(value, arg.type)
+                        ),
+                    )
+
+    @staticmethod
+    def _selected(
+        admin: sqlalchemy.Engine,
+        Author: typing.Any,
+        where: typing.Any,
+        value: typing.Any,
+    ) -> list[int] | str:
+        """The rows the expression selects, or the error it raises (a LIKE
+        pattern from the session that ends in its escape character, which
+        raises whatever the rows)."""
+        with admin.connect() as connection:
+            try:
+                return sorted(
+                    connection.execute(
+                        sqlalchemy.select(Author.__table__.c.id).where(
+                            where(Author, value)
+                        )
+                    ).scalars()
+                )
+            except exc.DBAPIError as error:
+                return type(error.orig).__name__
+
+    @staticmethod
+    def _seen(
+        app: sqlalchemy.Engine, arg: policy.ConditionArg, setting: str
+    ) -> list[int] | str:
+        with app.connect() as connection:
+            connection.execute(
+                sqlalchemy.text("SELECT set_config(:name, :setting, false)"),
+                {"name": f"rls.{arg.comparator_name}", "setting": setting},
+            )
+            try:
+                return sorted(
+                    connection.execute(
+                        sqlalchemy.text("SELECT id FROM authors")
+                    ).scalars()
+                )
+            except exc.DBAPIError as error:
+                return type(error.orig).__name__
 
 
 class PrivilegeTests(unittest.TestCase):
