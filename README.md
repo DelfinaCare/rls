@@ -295,8 +295,12 @@ class Provider(Base):
         Policy.from_column("id", condition_arg=provider_id),
         # Colleagues: provider_practice is read twice.
         Policy.from_column(
-            "memberships", "practice", "memberships", "provider_id",
-            condition_arg=provider_id, cmd=Command.select,
+            "memberships",
+            "practice",
+            "memberships",
+            "provider_id",
+            condition_arg=provider_id,
+            cmd=Command.select,
         ),
     ]
 
