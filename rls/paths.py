@@ -6,7 +6,7 @@ Three declarations say what a policy means:
   is accessible when the relationships lead from it to a row whose
   ``column`` equals a context value (an **identity** path).  Without
   relationships it compares a column of the row itself.
-- ``Policy.from_row(*relationships, where=..., where_args=...)``: a row is
+- ``Policy.from_row(*relationships, where=..., condition_args=...)``: a row is
   accessible when the relationships lead from it to a row for which
   ``where`` holds (a **row** path).
 - ``Policy.delegated_access(*relationships, via=None)``: a row is
@@ -20,7 +20,7 @@ condition is split at its top-level ``AND`` into conjuncts: those that read
 no column depend only on the session and are written outside the path,
 those on the policy's own row are written on the row, and the others are
 written where their table is read.  A row path whose last row has a
-conjunct ``column == where_arg`` is the identity path to that column.
+conjunct ``column == arg`` (``arg`` one of the ``condition_args``) is the identity path to that column.
 
 Each is reduced to **terms**: identity or delegation paths from the
 model.  ``via`` joins its paths onto the declared one, and full delegation
@@ -583,7 +583,7 @@ class _Where:
       operand ``IS [NOT] NULL`` (``TRUE``, ``FALSE``), an operand ``[NOT]
       IN`` literals, a boolean column of the table, ``true()`` and
       ``false()``, and a boolean function call (``coalesce(flag, false)``);
-    - operands: a column of the table, a ``where_arg``, a literal of a
+    - operands: a column of the table, one of the ``condition_args``, a literal of a
       plain Python type (``str``, ``int``, ``Decimal``, ``date``, an
       ``Enum`` member, ...) whose type does not wrap binds in SQL, ``NULL``,
       and ``lower``, ``upper``, ``length`` and ``coalesce`` of operands.
@@ -600,7 +600,7 @@ class _Where:
     def reject(self, element: typing.Any, what: str) -> typing.NoReturn:
         raise self.error(
             f"its where contains {what} ({element}); a where may only compare "
-            f"columns of {self.table.fullname!r}, where_args and literals (with "
+            f"columns of {self.table.fullname!r}, condition_args and literals (with "
             f"==, !=, <, <=, >, >=, is_, in_ and {sorted(_FUNCTIONS)}), "
             "combined with &, | and ~; write other policies with from_sqla"
         )
@@ -713,8 +713,10 @@ def _compile_where(
     """The conjuncts of ``step.where`` on the rows of ``mapper``'s table."""
     assert step.where is not None
     table = typing.cast(sqlalchemy.Table, mapper.local_table)
-    values = [_value(arg) for arg in step.where_args]
-    args = {id(value): arg for value, arg in zip(values, step.where_args, strict=True)}
+    values = [_value(arg) for arg in step.condition_args]
+    args = {
+        id(value): arg for value, arg in zip(values, step.condition_args, strict=True)
+    }
     token = _TESTING_WHERE.set(True)
     try:
         result = step.where(mapper.class_, *values)
@@ -737,7 +739,7 @@ def _compile_where(
     _Where(table, args, used, error).condition(result)
     unused = [arg.comparator_name for value, arg in args.items() if value not in used]
     if unused:
-        raise error(f"its where does not use where_args {unused}")
+        raise error(f"its where does not use condition_args {unused}")
     conjuncts = []
     for part in _flatten_and(result):
         identity = None
@@ -874,9 +876,12 @@ class _Term:
             self.row,
         )
 
-    def where_args(self) -> list[policy.ConditionArg]:
+    def condition_args(self) -> list[policy.ConditionArg]:
         return [
-            arg for steps in self.filters for step in steps for arg in step.where_args
+            arg
+            for steps in self.filters
+            for step in steps
+            for arg in step.condition_args
         ]
 
 
@@ -1820,7 +1825,9 @@ class _PathPolicy(policy.DeferredPolicy):
     @property
     def comparator_names(self) -> tuple[str, ...]:
         names = [] if self.condition_arg is None else [self.condition_arg]
-        names += [arg for steps in self.filters for s in steps for arg in s.where_args]
+        names += [
+            arg for steps in self.filters for s in steps for arg in s.condition_args
+        ]
         via = getattr(self, "via", None)
         return tuple(
             dict.fromkeys(
@@ -1912,7 +1919,7 @@ class _PathPolicy(policy.DeferredPolicy):
                 for plan in plans
                 for arg in (
                     *([plan.term.condition_arg] if plan.term.condition_arg else []),
-                    *plan.term.where_args(),
+                    *plan.term.condition_args(),
                 )
             )
         )
@@ -1997,7 +2004,11 @@ class RowPolicy(_PathPolicy):
 
     def _default_name(self, mapper: orm.Mapper) -> list[str]:
         end = self.filters[-1][-1]
-        return [*self.path, "where", *(arg.comparator_name for arg in end.where_args)]
+        return [
+            *self.path,
+            "where",
+            *(arg.comparator_name for arg in end.condition_args),
+        ]
 
 
 class DelegatedPolicy(_PathPolicy):
