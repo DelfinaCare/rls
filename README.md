@@ -274,12 +274,16 @@ An `UPDATE` or `ALL` policy checks the rows it writes with its `USING` expressio
 class Note(Base):
     __rls_policies__ = [
         Policy.from_column(
-            "patient", "practice", "providers", "id",
+            "patient",
+            "practice",
+            "providers",
+            "id",
             condition_arg=provider_id,
             with_check=Policy.from_column(
                 "patient",
                 Step("practice", where=lambda Practice: Practice.approved),
-                "providers", "id",
+                "providers",
+                "id",
                 condition_arg=provider_id,
             ),
         ),
