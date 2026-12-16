@@ -462,10 +462,9 @@ def any_condition_arg_set(
     """Whether the session sets at least one of ``condition_args`` (to
     something other than ``NULL``), or None without any.
 
-    The semantic policies (``from_column``, ``from_row`` and
-    ``delegated_access``) put it in front of each of their terms that reads
-    context values, so a session that sets none of them skips the term,
-    and the subqueries in it, for every row.  It is one scalar subquery,
+    Path policies put it in front of a one-step ``EXISTS`` that compares
+    its end with a context value (see ``rls.paths``), so a session without
+    the value skips the subquery for every row.  It is one scalar subquery,
     evaluated once per statement, whatever the number of values; it reads
     the settings as text, so it never casts them.
     """
@@ -725,11 +724,6 @@ class Policy(pydantic.BaseModel):
 
         The new row is checked with ``with_check`` only, not with the path.
 
-        A context value that is not set is assumed to grant nothing: each
-        path is skipped, before its subqueries, when the session sets none
-        of the context values it reads.  ``from_row`` and
-        ``delegated_access`` do the same.
-
         The remaining arguments behave as in ``from_sqla``; ``name``
         defaults to ``<policy_type>_<path>_<column>_<comparator name>_<cmd>``.
         """
@@ -797,11 +791,6 @@ class Policy(pydantic.BaseModel):
         ``from_column(*path, "column", condition_arg=arg)`` is the same as
         ``from_row(*path, where=lambda Model, arg: Model.column == arg,
         condition_args=[arg])``, and is written the same way.
-
-        When the session sets none of ``condition_args``, the policy
-        grants nothing, whatever ``where`` says: a ``where`` that holds
-        for a ``NULL`` value (``region.is_(None)``) must be written with
-        ``from_sqla``.
 
         The remaining arguments, ``with_check`` included, behave as in
         ``from_column``; ``name`` defaults to

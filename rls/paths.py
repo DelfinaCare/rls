@@ -81,13 +81,11 @@ privileges of the role running the statement, so the policy (and the view)
 calls a function that raises the error the inline subquery would (see
 ``PrivilegeCheck``).
 
-Whatever the strategy, a term that reads context values is written behind
-a check that the session sets at least one of them
-(``policy.any_condition_arg_set``), after its privilege checks, unless it
-is a comparison with the value, which needs none: a context
-value that is not set is assumed to grant nothing, so a session without it
-skips the term and its subqueries.  This changes the meaning of a ``where``
-that holds for a ``NULL`` value (see the README).
+A one-step ``EXISTS`` that ends at a context value is written behind a
+check that the session sets one of the term's values
+(``policy.any_condition_arg_set``), after its privilege checks: without
+the value it grants nothing, so a session that does not set it skips the
+subquery instead of running it for every row.
 """
 
 import contextvars
@@ -2356,21 +2354,18 @@ def _expression(
     checks = [
         check.call(table, columns) for table, columns in _read_columns(plan.unread)
     ]
-    # A term that reads context values grants nothing when the session sets
-    # none of them (null context values are assumed to grant nothing; see
-    # the README), so it is skipped before its conditions and subqueries.
-    # It comes after the privilege checks, which raise whatever the context.
-    # A comparison with the value has nothing to skip, and grants nothing
-    # without the value anyway: the guard would only add to its plan.
+    # A one-step EXISTS runs its subquery for every row, even when the
+    # session does not set the value its end is compared with, which can
+    # then match nothing.  Checking first that the session sets one of the
+    # term's values skips it (the load tests measure this; on comparisons,
+    # views and inline subqueries the check gains nothing or costs more to
+    # plan than it saves).  Only identity terms get it, which grant nothing
+    # without their value, so the check changes no result.  It comes after
+    # the privilege checks, which raise whatever the context.
     guard = (
-        None
-        if plan.kind is _Kind.compare and condition_arg is not None
-        else policy.any_condition_arg_set(
-            [
-                *([plan.term.condition_arg] if plan.term.condition_arg else []),
-                *plan.term.condition_args(),
-            ]
-        )
+        policy.any_condition_arg_set([condition_arg, *plan.term.condition_args()])
+        if plan.kind is _Kind.exists and condition_arg is not None
+        else None
     )
     parts = [
         *checks,
