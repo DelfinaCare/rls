@@ -27,6 +27,7 @@ from rls import policy
 from rls import register
 from rls import session
 from test import path_models
+from test import test_conditions
 from test import test_paths
 
 _APP = "path_app"
@@ -765,6 +766,48 @@ def _uses(value: typing.Any) -> typing.Any:
     """A condition that always holds, so that a where that does not need its
     condition arg still uses it."""
     return value.is_(None) | value.is_not(None)
+
+
+class ExtremeValueTests(unittest.TestCase):
+    """The comparisons and functions a where may mix types with evaluate
+    without error on values at the ends of their types' ranges, which
+    conversions between the types would overflow on."""
+
+    def test_no_errors(self) -> None:
+        f = sql_func
+        wheres = [
+            lambda Event: Event.day > f.now(),
+            lambda Event: Event.at.between(Event.day, Event.at_tz),
+            lambda Event: f.coalesce(Event.day, f.current_date()) > Event.at,
+            lambda Event: Event.day.in_([f.now(), Event.at]),
+            lambda Event: f.nullif(Event.day, f.now()).is_(None),
+            lambda Event: Event.day.is_distinct_from(f.localtimestamp()),
+            lambda Event: Event.amount == Event.id,
+            lambda Event: f.greatest(Event.amount, Event.id) > 0,
+            lambda Event: f.greatest(Event.score, Event.id) > 0,
+        ]
+        admin, _ = _new_database()
+        self.addCleanup(admin.dispose)
+        with admin.begin() as connection:
+            connection.execute(
+                sqlalchemy.text(
+                    "CREATE TABLE events (id int, day date, at timestamp, "
+                    "at_tz timestamptz, amount numeric, score float8, name text, "
+                    "payload bytea);"
+                    "INSERT INTO events VALUES (1, '400000-01-01', "
+                    "'294276-12-31 23:00', '294276-12-30 23:00+00', "
+                    "1e300::numeric * 1e300, 1e308, 'a', 'xx')"
+                )
+            )
+        for where in wheres:
+            Base = test_conditions._events(where)
+            (resolved,) = policy.resolved_policies(Base.metadata)["events"]
+            assert isinstance(resolved, policy.Policy)
+            expr = test_paths._expr(resolved)
+            with self.subTest(expr=expr), admin.connect() as connection:
+                connection.execute(
+                    sqlalchemy.text(f"SELECT count(*) FROM events WHERE {expr}")
+                ).scalar()
 
 
 class WhereExpressionTests(unittest.TestCase):

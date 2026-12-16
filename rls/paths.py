@@ -491,6 +491,28 @@ _RANGE_TESTS = frozenset({operators.between_op, operators.not_between_op})
 _TEXT_FUNCTIONS = frozenset(
     {"btrim", "concat", "lower", "ltrim", "rtrim", "trim", "upper"}
 )
+# What the other functions return, as kinds (see ``_Where.kind``).
+_FUNCTION_KINDS = {
+    "char_length": "integer",
+    "current_date": "date",
+    "current_time": "timetz",
+    "current_timestamp": "timestamptz",
+    "length": "integer",
+    "localtime": "time",
+    "localtimestamp": "timestamp",
+    "now": "timestamptz",
+    **dict.fromkeys(_TEXT_FUNCTIONS, "text"),
+}
+# Functions whose arguments Postgres converts to one type.
+_UNIFYING_FUNCTIONS = frozenset({"coalesce", "greatest", "least"})
+# Kinds that one such function may mix: converting an integer to numeric or
+# float never fails.  Other conversions can, for some values (numeric to
+# float overflows, as does a date or timestamp to a timestamp with time
+# zone near the end of their ranges), so they may not be mixed.
+_UNIFIABLE_KINDS = (
+    frozenset({"integer", "numeric"}),
+    frozenset({"integer", "float"}),
+)
 _LITERAL_TYPES = (
     str,
     int,
@@ -648,6 +670,33 @@ def _constant_values(
     return left.name, literals
 
 
+def _type_kind(type_: typing.Any) -> str | None:
+    """The kind of a SQLAlchemy type (see ``_Where.kind``)."""
+    while isinstance(type_, sqltypes.TypeDecorator):
+        type_ = type_.impl_instance
+    if isinstance(type_, sqltypes.NullType):
+        return None
+    if isinstance(type_, sqltypes.Boolean):
+        return "boolean"
+    if isinstance(type_, sqltypes.Integer):
+        return "integer"
+    if isinstance(type_, sqltypes.Float):
+        return "float"
+    if isinstance(type_, sqltypes.Numeric):
+        return "numeric"
+    if isinstance(type_, sqltypes.Enum) and type_.native_enum:
+        return f"enum {type_.name}"
+    if isinstance(type_, sqltypes.String):
+        return "text"
+    if isinstance(type_, sqltypes.DateTime):
+        return "timestamptz" if type_.timezone else "timestamp"
+    if isinstance(type_, sqltypes.Date):
+        return "date"
+    if isinstance(type_, sqltypes.Time):
+        return "timetz" if type_.timezone else "time"
+    return type(type_).__name__
+
+
 @dataclasses.dataclass
 class _Where:
     """Checks a ``where`` against what it may contain:
@@ -729,9 +778,18 @@ class _Where:
                 # x = ANY (array), x <> ALL (array)
                 self.operand(element.left)
                 self.array(element.right)
+                array: typing.Any = element.right.element
+                while isinstance(array, elements.Grouping):
+                    array = array.element
+                self.compared_kinds(
+                    element,
+                    self.kind(element.left),
+                    _type_kind(array.type.item_type),
+                )
             elif element.operator in _COMPARISONS | _DISTINCT_TESTS:
                 self.operand(element.left)
                 self.operand(element.right)
+                self.compared(element, element.left, element.right)
             elif element.operator in _NULL_TESTS:
                 self.operand(element.left)
                 if not isinstance(
@@ -741,6 +799,12 @@ class _Where:
             elif element.operator in _SET_TESTS:
                 self.operand(element.left)
                 self.members(element.right)
+                right = element.right
+                if isinstance(right, elements.Grouping) and isinstance(
+                    right.element, elements.ClauseList
+                ):
+                    for member in right.element.clauses:
+                        self.compared(element, element.left, member)
             elif element.operator in _RANGE_TESTS:
                 self.operand(element.left)
                 bounds = element.right
@@ -752,9 +816,16 @@ class _Where:
                     self.reject(element, "BETWEEN without two bounds")
                 for bound in bounds.clauses:
                     self.operand(bound)
+                    self.compared(element, element.left, bound)
                 self.boolean(element)
             elif element.operator in _PATTERN_TESTS:
                 self.operand(element.left)
+                if self.kind(element.left) not in ("text", None):
+                    # bytea LIKE decodes the pattern's escapes first, so
+                    # the check of its trailing escape would not hold.
+                    self.reject(
+                        element, f"LIKE on {element.left.type!r}, which is not text"
+                    )
                 self.pattern(element)
                 self.boolean(element)
             else:
@@ -799,8 +870,79 @@ class _Where:
                 self.reject(element, f"a call to {element.name}()")
             for argument in element.clauses.clauses:
                 self.operand(argument)
+            name = element.name.lower()
+            arguments = list(element.clauses.clauses)
+            if name in _UNIFYING_FUNCTIONS:
+                self.unify(element, arguments)
+            elif name == "nullif" and len(arguments) == 2:
+                self.compared(element, arguments[0], arguments[1])
         else:
             self.reject(element, type(element).__name__)
+
+    def kind(self, element: typing.Any) -> str | None:
+        """What Postgres sees an operand as, by the conversions that can
+        fail on it, or None for a literal or NULL, whose type Postgres takes
+        from the other side (a conversion of a literal fails or not for
+        every row alike)."""
+        while isinstance(element, elements.Grouping):
+            element = element.element
+        if (
+            isinstance(element, (elements.BindParameter, elements.Null))
+            and id(element) not in self.args
+        ):
+            return None
+        if isinstance(element, (elements.True_, elements.False_)):
+            return "boolean"
+        if isinstance(
+            element, (elements.BinaryExpression, elements.ExpressionClauseList)
+        ) and (element.operator is operators.concat_op):
+            return "text"
+        if isinstance(element, sql.functions.FunctionElement):
+            name = element.name.lower()
+            if name in _FUNCTION_KINDS:
+                return _FUNCTION_KINDS[name]
+            kinds = {self.kind(a) for a in element.clauses.clauses} - {None}
+            if name == "nullif":
+                return self.kind(next(iter(element.clauses.clauses)))
+            if kinds == {"integer", "numeric"}:
+                return "numeric"
+            if kinds == {"integer", "float"}:
+                return "float"
+            return next(iter(kinds)) if len(kinds) == 1 else None
+        return _type_kind(element.type)
+
+    def unify(self, element: typing.Any, arguments: list[typing.Any]) -> None:
+        """The arguments of coalesce, greatest or least, which Postgres
+        converts to one type: only conversions that never fail."""
+        kinds = {
+            kind for argument in arguments if (kind := self.kind(argument)) is not None
+        }
+        if len(kinds) > 1 and not any(kinds <= ok for ok in _UNIFIABLE_KINDS):
+            self.reject(
+                element,
+                f"arguments of {sorted(kinds)}, which Postgres converts to one "
+                "type, a conversion that fails for some values (a date beyond "
+                "the timestamp range, a numeric beyond the float range)",
+            )
+
+    def compared(
+        self, element: typing.Any, left: typing.Any, right: typing.Any
+    ) -> None:
+        """Two operands of a comparison.  Postgres compares the integer
+        types, and dates and timestamps, with each other without converting
+        them, but converts a numeric compared with a float to float, which
+        overflows for some values."""
+        self.compared_kinds(element, self.kind(left), self.kind(right))
+
+    def compared_kinds(
+        self, element: typing.Any, left: str | None, right: str | None
+    ) -> None:
+        if {left, right} == {"numeric", "float"}:
+            self.reject(
+                element,
+                "a comparison of a numeric with a float, which Postgres "
+                "converts to float, overflowing for some values",
+            )
 
     @staticmethod
     def boolean(element: elements.BinaryExpression) -> None:

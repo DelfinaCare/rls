@@ -1065,5 +1065,101 @@ class TestSharedSessionPolicies(unittest.TestCase):
         self.assertIn(f"{_ROLE_SETTING} = 'admin' AND (EXISTS", exprs["books"][0])
 
 
+def _events(where: typing.Any, args: typing.Any = ()) -> typing.Any:
+    class Base(orm.DeclarativeBase):
+        pass
+
+    register.base_wrapper(Base)
+
+    class Event(Base):
+        __tablename__ = "events"
+        id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+        day = sqlalchemy.Column(sqlalchemy.Date)
+        at = sqlalchemy.Column(sqlalchemy.DateTime)
+        at_tz = sqlalchemy.Column(sqlalchemy.DateTime(timezone=True))
+        amount = sqlalchemy.Column(sqlalchemy.Numeric)
+        score = sqlalchemy.Column(sqlalchemy.Float)
+        name = sqlalchemy.Column(sqlalchemy.String)
+        payload = sqlalchemy.Column(sqlalchemy.LargeBinary)
+        __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+            policy.Policy.from_row(where=where, condition_args=list(args))
+        ]
+
+    Base.models = (Event,)  # type: ignore[attr-defined]
+    return Base
+
+
+class TestConversions(unittest.TestCase):
+    """Postgres converts an operand to the other's type where it has no
+    operator for both, and some conversions fail for some values: a where
+    may not need them."""
+
+    _SCORES = policy.ConditionArg(
+        comparator_name="scores",
+        type=sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Float),
+    )
+
+    def test_rejected(self) -> None:
+        f = sql.func
+        for where, args in [
+            # A date beyond the timestamp range (400000-01-01) overflows.
+            (lambda Event: f.greatest(Event.day, f.now()) > f.now(), ()),
+            (lambda Event: f.least(Event.day, f.now()) < f.now(), ()),
+            (lambda Event: f.coalesce(Event.day, f.localtimestamp()) > f.now(), ()),
+            (lambda Event: f.coalesce(Event.at, f.now()) > f.now(), ()),
+            # A numeric beyond the float range overflows.
+            (lambda Event: Event.amount == Event.score, ()),
+            (lambda Event: Event.score < Event.amount, ()),
+            (lambda Event: Event.amount.in_([Event.score, Event.id]), ()),
+            (lambda Event: Event.score.between(Event.amount, 1), ()),
+            (lambda Event: f.nullif(Event.amount, Event.score).is_(None), ()),
+            (lambda Event: f.greatest(Event.amount, Event.score) > 0, ()),
+            (
+                lambda Event, scores: Event.amount == sqlalchemy.any_(scores),
+                [self._SCORES],
+            ),
+        ]:
+            with self.subTest():
+                Base = _events(where, args)
+                with self.assertRaisesRegex(ValueError, "fails|overflowing"):
+                    policy.resolved_policies(Base.metadata)
+
+    def test_like_is_on_text(self) -> None:
+        # bytea LIKE decodes the pattern's escapes: 'x\\\\' ends in one.
+        Base = _events(lambda Event: Event.payload.like("x\\\\"))
+        with self.assertRaisesRegex(ValueError, "which is not text"):
+            policy.resolved_policies(Base.metadata)
+
+    def test_allowed(self) -> None:
+        f = sql.func
+        for where, expected in [
+            # Postgres compares dates and timestamps without converting.
+            (lambda Event: Event.day > f.now(), "events.day > now()"),
+            (
+                lambda Event: Event.at.between(Event.day, Event.at_tz),
+                "events.at BETWEEN events.day AND events.at_tz",
+            ),
+            (
+                lambda Event: f.coalesce(Event.day, f.current_date()) > Event.at,
+                "coalesce(events.day, CURRENT_DATE) > events.at",
+            ),
+            # Integers convert to numeric or float without failing.
+            (lambda Event: Event.amount == Event.id, "events.amount = events.id"),
+            (
+                lambda Event: f.greatest(Event.score, Event.id) > 0,
+                "greatest(events.score, events.id) > 0",
+            ),
+            # A literal takes the other operand's type.
+            (lambda Event: Event.score == 1.5, "events.score = 1.5"),
+            (
+                lambda Event: f.coalesce(Event.name, "none") == "x",
+                "coalesce(events.name, 'none') = 'x'",
+            ),
+        ]:
+            with self.subTest(expected=expected):
+                exprs, _ = test_paths._resolve(_events(where))
+                self.assertEqual(exprs["events"], [expected])
+
+
 if __name__ == "__main__":
     unittest.main()
