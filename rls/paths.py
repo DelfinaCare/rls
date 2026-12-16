@@ -15,6 +15,15 @@ Three declarations say what a policy means:
   ``from_column`` or ``delegated_access`` policies, only that policy's path
   counts: the paths are joined into one.
 
+``with_check`` gives any of them a different ``WITH CHECK`` expression:
+the paths of other declarations, planned the same way, all of which must
+hold on the new row.  Only what Postgres evaluates counts: a table that a
+path reads applies its policies' ``USING``, never their ``WITH CHECK``, so
+proofs, delegation and ``via=`` ignore checks; and a session-only policy
+of the policy's own table counts by the expression being written, its
+``USING`` for a ``USING`` and its ``WITH CHECK`` for a ``WITH CHECK``
+(see ``_writer``).
+
 ``Step`` adds a condition on a position of any of their paths.  Each
 condition is split at its top-level ``AND`` into conjuncts: those that read
 no column depend only on the session and are written outside the path,
@@ -1064,7 +1073,8 @@ class _Writer:
     ``allow_bypass_rls`` is False when it, or a policy on the way, has no
     bypass clause: a related table whose policies allow ``bypass_rls`` then
     grants more than the path.  ``shared`` lists the session-only
-    ``from_row`` policies of its table that apply to its command, by the
+    ``from_row`` policies of its table that grant every row of the
+    expression being written (see ``_writer``), by the
     keys of their conditions, with whether they allow ``bypass_rls``: when
     one of them holds, the table grants every row, so the same policy of a
     table the path reads grants nothing more (an admin policy that every
@@ -1098,7 +1108,9 @@ class _Writer:
 
 def _session_only(p: typing.Any, mapper: orm.Mapper) -> frozenset[str] | None:
     """The keys of the conditions of ``p`` if it is a permissive
-    ``from_row`` policy for every role that depends only on the session."""
+    ``from_row`` policy for every role whose ``USING`` depends only on the
+    session.  Its ``with_check``, if any, is not looked at: see
+    ``_writer``."""
     if (
         not isinstance(p, RowPolicy)
         or p.path
@@ -1121,7 +1133,21 @@ def _session_only(p: typing.Any, mapper: orm.Mapper) -> frozenset[str] | None:
     return frozenset(c.key for c in goal.session)
 
 
-def _writer(p: typing.Any, mapper: orm.Mapper) -> _Writer:
+def _writer(p: typing.Any, mapper: orm.Mapper, *, check: bool | None = None) -> _Writer:
+    """The writer of ``p``'s expression: its ``WITH CHECK`` expression if
+    ``check``, else its own, which is a ``WITH CHECK`` too for ``INSERT``
+    and, without ``with_check``, for ``UPDATE`` and ``ALL``.
+
+    Only what Postgres evaluates counts: a table the path reads applies
+    its policies' ``USING`` (see ``_Writer.exempts``), and the policy's own
+    table grants a session every row of a ``USING`` when a session-only
+    policy holds, but of a ``WITH CHECK`` only when that policy has no
+    ``with_check`` of its own."""
+    if check is None:
+        check = p.cmd is policy.Command.insert or (
+            p.cmd in (policy.Command.update, policy.Command.all)
+            and not getattr(p, "with_check", None)
+        )
     if p.policy_type is not policy.PolicyType.permissive:
         # A restrictive policy must hold on its own: that its table's
         # permissive admin policy grants the row does not make it hold.
@@ -1134,6 +1160,8 @@ def _writer(p: typing.Any, mapper: orm.Mapper) -> _Writer:
             if isinstance(q, policy.ExternalPolicy):
                 continue
             if q.cmd is not policy.Command.all and q.cmd is not p.cmd:
+                continue
+            if check and getattr(q, "with_check", None):
                 continue
             keys = _session_only(q, declared[0])
             if keys is not None:
@@ -1155,7 +1183,7 @@ def _policy_terms(
     The terms of full delegation depend on the policy being written (see
     ``_Writer``)."""
     if isinstance(p, ColumnPolicy):
-        return [_Term(p.path, p._column(mapper), p.condition_arg, p.filters)]
+        return [_Term(p.path, p.column, p.condition_arg, p.filters)]
     if isinstance(p, RowPolicy):
         return [_Term(p.path, filters=p.filters, row=True)]
     if isinstance(p, DelegatedPolicy):
@@ -1888,6 +1916,10 @@ class _PathPolicy(policy.DeferredPolicy):
     # The ``Step`` conditions on each position of the path (see ``_Term``).
     filters: tuple[tuple[policy.Step, ...], ...] = ()
     strategy: Strategy = Strategy.auto
+    # The policies whose conditions, all of which must hold, are the
+    # ``WITH CHECK`` expression; without them, Postgres checks new rows
+    # with the path itself.
+    with_check: tuple[_PathPolicy, ...] = ()
 
     @property
     def comparator_names(self) -> tuple[str, ...]:
@@ -1900,6 +1932,7 @@ class _PathPolicy(policy.DeferredPolicy):
             dict.fromkeys(
                 [arg.comparator_name for arg in names]
                 + list(via.comparator_names if via is not None else ())
+                + [name for check in self.with_check for name in check.comparator_names]
             )
         )
 
@@ -1920,9 +1953,11 @@ class _PathPolicy(policy.DeferredPolicy):
     def _validate(self, mapper: orm.Mapper) -> None:
         """Raise ``ValueError`` for declarations that cannot be resolved."""
 
-    def _plans(self, mapper: orm.Mapper) -> list[_Plan]:
+    def _plans(self, mapper: orm.Mapper, writer: _Writer | None = None) -> list[_Plan]:
+        """The plans of the policy's terms.  ``writer`` is the policy being
+        written, when this one is one of its ``with_check`` policies."""
         self._validate(mapper)
-        writer = _writer(self, mapper)
+        writer = _writer(self, mapper) if writer is None else writer
         terms = _policy_terms(self, mapper, writer=writer)
         assert terms is not None
         return [self._plan_term(mapper, term, writer) for term in terms]
@@ -1991,15 +2026,36 @@ class _PathPolicy(policy.DeferredPolicy):
             )
         return plans
 
+    def _check_plans(self, mapper: orm.Mapper) -> list[list[_Plan]]:
+        """The plans of each ``with_check`` policy.  They are written for
+        the same command and table as this policy, so they see the writer
+        of its ``WITH CHECK``: a session-only policy of the table without a
+        ``with_check`` of its own (see ``_writer``) lets the session write
+        any row, so the same policy of a table a check reads grants nothing
+        more.  They apply to this policy's roles, so
+        they are planned with them (a ``via=`` of a check must apply to
+        those roles)."""
+        if not self.with_check:
+            return []
+        writer = _writer(self, mapper, check=True)
+        return [
+            check.model_copy(update={"roles": self.roles})._plans(mapper, writer)
+            for check in self.with_check
+        ]
+
     def resolve_with_views(
         self, mapper: orm.Mapper
     ) -> tuple[policy.Policy, tuple[PathView | PrivilegeCheck, ...]]:
         plans = self._checked_plans(mapper)
+        check_plans = self._check_plans(mapper)
+        all_plans = [*plans, *(plan for group in check_plans for plan in group)]
         check = PrivilegeCheck.in_schema(
             typing.cast(sqlalchemy.Table, mapper.local_table).schema
         )
         unproven = {
-            table: reason for plan in plans for table, reason in plan.unproven.items()
+            table: reason
+            for plan in all_plans
+            for table, reason in plan.unproven.items()
         }
         if unproven:
             details = "; ".join(
@@ -2024,12 +2080,26 @@ class _PathPolicy(policy.DeferredPolicy):
             name=name,
             allow_bypass_rls=self.allow_bypass_rls,
             policy_type=self.policy_type,
+            check_expr=(
+                (
+                    lambda: sqlalchemy.and_(
+                        *(
+                            sqlalchemy.or_(
+                                *(_expression(plan, mapper, check) for plan in group)
+                            )
+                            for group in check_plans
+                        )
+                    )
+                )
+                if check_plans
+                else None
+            ),
             roles=self.roles,
         )
         comparator_names = tuple(
             dict.fromkeys(
                 arg.comparator_name
-                for plan in plans
+                for plan in all_plans
                 for arg in (
                     *([plan.term.condition_arg] if plan.term.condition_arg else []),
                     *plan.term.condition_args(),
@@ -2038,7 +2108,7 @@ class _PathPolicy(policy.DeferredPolicy):
         )
         resolved = resolved.model_copy(update={"comparator_names": comparator_names})
         needed: dict[str, PathView | PrivilegeCheck] = {}
-        for plan in plans:
+        for plan in all_plans:
             if plan.unread:
                 needed[check.qualified_name] = check
             if plan.view is not None:
@@ -2054,8 +2124,16 @@ class _PathPolicy(policy.DeferredPolicy):
         # A view only reads tables under their policies if its owner does
         # not bypass them, and then Postgres rejects a cycle when the tables
         # are queried, so only the tables read directly count.
+        return self._read_tables(mapper, self._checked_plans(mapper))
+
+    def check_referenced_tables(self, mapper: orm.Mapper) -> frozenset[str]:
+        return self._read_tables(
+            mapper, [plan for group in self._check_plans(mapper) for plan in group]
+        )
+
+    def _read_tables(self, mapper: orm.Mapper, plans: list[_Plan]) -> frozenset[str]:
         tables: set[str] = set()
-        for plan in self._checked_plans(mapper):
+        for plan in plans:
             if plan.kind is _Kind.relationship:
                 clause = policy._RelationshipClause(relationship=plan.term.path[0])
                 tables |= clause.referenced_tables(mapper)
@@ -2065,41 +2143,22 @@ class _PathPolicy(policy.DeferredPolicy):
 
 
 class ColumnPolicy(_PathPolicy):
-    """A policy declared with ``Policy.from_column`` (or
-    ``Policy.from_primary_key``, whose ``column`` is None: the primary key
-    of the model, known once it is mapped)."""
+    """A policy declared with ``Policy.from_column``."""
 
-    column: str | None
+    column: str
     condition_arg: policy.ConditionArg
 
     @property
     def label(self) -> str:
-        if self.column is None:
-            return "for the primary key"
         return f"for column {[*self.path, self.column]!r}"
-
-    def _column(self, mapper: orm.Mapper) -> str:
-        if self.column is not None:
-            return self.column
-        table = typing.cast(sqlalchemy.Table, mapper.local_table)
-        keys = list(table.primary_key.columns)
-        if len(keys) != 1:
-            raise self._error(
-                mapper,
-                f"{table.fullname!r} has no single-column primary key; name "
-                "the column with from_column",
-            )
-        return keys[0].key
 
     def _terms(
         self, mapper: orm.Mapper, memo: _Memo, writer: _Writer = _NO_WRITER
     ) -> list[_Term]:
-        return [
-            _Term(self.path, self._column(mapper), self.condition_arg, self.filters)
-        ]
+        return [_Term(self.path, self.column, self.condition_arg, self.filters)]
 
     def _default_name(self, mapper: orm.Mapper) -> list[str]:
-        return [*self.path, self._column(mapper), self.condition_arg.comparator_name]
+        return [*self.path, self.column, self.condition_arg.comparator_name]
 
 
 class RowPolicy(_PathPolicy):
@@ -2143,17 +2202,17 @@ class DelegatedPolicy(_PathPolicy):
             *self.via._default_name(self._end_mapper(mapper)),
         ]
 
-    def _plans(self, mapper: orm.Mapper) -> list[_Plan]:
+    def _plans(self, mapper: orm.Mapper, writer: _Writer | None = None) -> list[_Plan]:
         # Full delegation is expanded only when that pays: if a term would
         # read a table that is not proven under its policies, one EXISTS
         # over the path, reading the related table under its own policies,
         # grows linearly instead.  Inline writes that EXISTS too, which is
         # what the policy means.
         if self.via is not None:
-            return super()._plans(mapper)
+            return super()._plans(mapper, writer)
         opaque = _Term(self.path, filters=self.filters)
         if self.strategy is Strategy.auto:
-            plans = super()._plans(mapper)
+            plans = super()._plans(mapper, writer)
             expanded = not (
                 len(plans) == 1
                 and plans[0].term.delegated
@@ -2163,7 +2222,8 @@ class DelegatedPolicy(_PathPolicy):
                 return plans
         else:
             self._validate(mapper)
-        return [self._plan_term(mapper, opaque, _writer(self, mapper))]
+        writer = _writer(self, mapper) if writer is None else writer
+        return [self._plan_term(mapper, opaque, writer)]
 
     def _end_mapper(self, mapper: orm.Mapper) -> orm.Mapper:
         current = mapper
