@@ -456,6 +456,33 @@ def _wrap_rls_value_setting(
     return sql.literal_column(subquery, type_=value.type)
 
 
+def any_condition_arg_set(
+    condition_args: abc.Iterable[ConditionArg],
+) -> elements.ColumnElement | None:
+    """Whether the session sets at least one of ``condition_args`` (to
+    something other than ``NULL``), or None without any.
+
+    Path policies put it in front of a one-step ``EXISTS`` that compares
+    its end with a context value (see ``rls.paths``), so a session without
+    the value skips the subquery for every row.  It is one scalar subquery,
+    evaluated once per statement, whatever the number of values; it reads
+    the settings as text, so it never casts them.
+    """
+    names = list(dict.fromkeys(arg.comparator_name for arg in condition_args))
+    if not names:
+        return None
+    checks = [
+        sql.func.nullif(
+            sql.func.current_setting(f"{_CONDITION_ARGS_PREFIX}.{name}", True), ""
+        ).is_not(None)
+        for name in names
+    ]
+    compiled = sql.or_(*checks).compile(
+        dialect=_POSTGRES_DIALECT, compile_kwargs={"literal_binds": True}
+    )
+    return sql.literal_column(f"(SELECT {compiled})", type_=sqlalchemy.Boolean)
+
+
 def compile_sqla_expr(
     expr: typing.Callable[..., elements.ColumnElement],
     condition_args: list[ConditionArg] | None,

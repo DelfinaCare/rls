@@ -36,9 +36,28 @@ def _checks(sql_text: str) -> list[tuple[str, list[str]]]:
     ]
 
 
+# The check, in front of each term that reads context values, that the
+# session sets at least one of them.
+_GUARD = re.compile(
+    r"\(SELECT nullif\(current_setting\('rls\.\w+', true\), ''\) IS NOT NULL"
+    r"(?: OR nullif\(current_setting\('rls\.\w+', true\), ''\) IS NOT NULL)*\)"
+    r"( AND )?"
+)
+
+
+def _guards(sql_text: str) -> list[list[str]]:
+    """The context values each guard in ``sql_text`` reads, in order."""
+    return [
+        re.findall(r"'rls\.(\w+)'", match.group(0))
+        for match in _GUARD.finditer(" ".join(sql_text.split()))
+    ]
+
+
 def _unchecked(sql_text: str) -> str:
-    """``sql_text`` without the privilege checks, whitespace normalised."""
-    return _CHECK.sub("", " ".join(sql_text.split())).removesuffix(" AND ")
+    """``sql_text`` without the privilege checks or the guards on the
+    context values, whitespace normalised."""
+    text = _GUARD.sub("", " ".join(sql_text.split()))
+    return _CHECK.sub("", text).removesuffix(" AND ")
 
 
 def _expr(p: typing.Any) -> str:
@@ -1364,3 +1383,155 @@ class TestDelegation(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+_BYPASS = (
+    "(SELECT CAST(nullif(current_setting('rls.bypass_rls', true), '') AS BOOLEAN))"
+)
+_OWNER_SET = "(SELECT nullif(current_setting('rls.owner_id', true), '') IS NOT NULL)"
+_REGION = policy.ConditionArg(comparator_name="region", type=sqlalchemy.String)
+_RESTRICTED_AUTHORS = [
+    policy.Policy.from_column("owner", "id", condition_arg=_OWNER),
+    policy.Policy.from_sqla(
+        expr=lambda: sql.true(),
+        condition_args=[],
+        cmd=policy.Command.select,
+        policy_type=policy.PolicyType.restrictive,
+    ),
+]
+
+
+class TestContextGuard(unittest.TestCase):
+    """A one-step EXISTS that ends at a context value is skipped when the
+    session sets none of the term's values; no other term is guarded."""
+
+    def _books(self, book_policies: list[typing.Any], **kw: typing.Any) -> list[str]:
+        Base = _library(book_policies, **kw)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", paths.PathPolicyWarning)
+            resolved = policy.resolved_policies(Base.metadata)["books"]
+        return [
+            " ".join(p.expr.split()) for p in resolved if isinstance(p, policy.Policy)
+        ]
+
+    def test_one_step_exists(self) -> None:
+        (expr,) = self._books([_BOOK_PATH], author_policies=_RESTRICTED_AUTHORS)
+        self.assertEqual(_guards(expr), [["owner_id"]])
+        self.assertEqual(
+            _unchecked(expr),
+            f"{_BYPASS} OR (EXISTS (SELECT 1 FROM authors "
+            "WHERE authors.id = books.author_id))",
+        )
+        # After the privilege checks, before the subquery.
+        self.assertTrue(_checks(expr))
+        guard = expr.index(_OWNER_SET)
+        self.assertGreater(guard, expr.rindex("rls_require_select_"))
+        self.assertLess(guard, expr.index("EXISTS"))
+
+    def test_one_step_reads_every_value_of_the_term(self) -> None:
+        (expr,) = self._books(
+            [
+                policy.Policy.from_column(
+                    policy.Step(
+                        where=lambda Book, region: Book.published | (region == "x"),
+                        condition_args=[_REGION],
+                    ),
+                    "author",
+                    "owner",
+                    "id",
+                    condition_arg=_OWNER,
+                )
+            ],
+            author_policies=_RESTRICTED_AUTHORS,
+        )
+        self.assertEqual(_guards(expr), [["owner_id", "region"]])
+        self.assertIn("EXISTS (SELECT 1 FROM authors", expr)
+
+    def test_without_bypass(self) -> None:
+        (expr,) = self._books(
+            [
+                policy.Policy.from_column(
+                    "author",
+                    "owner",
+                    "id",
+                    condition_arg=_OWNER,
+                    allow_bypass_rls=False,
+                )
+            ],
+            author_policies=[
+                p.model_copy(update={"allow_bypass_rls": False})
+                if isinstance(p, paths.ColumnPolicy)
+                else p
+                for p in _RESTRICTED_AUTHORS
+            ],
+        )
+        self.assertEqual(_guards(expr), [["owner_id"]])
+        self.assertTrue(_CHECK.sub("", expr).startswith(_OWNER_SET))
+
+    def test_with_check(self) -> None:
+        Base = _library(
+            [
+                policy.Policy.from_column(
+                    "author_id",
+                    condition_arg=_OWNER,
+                    with_check=_BOOK_PATH,
+                )
+            ],
+            author_policies=_RESTRICTED_AUTHORS,
+        )
+        (resolved,) = policy.resolved_policies(Base.metadata)["books"]
+        assert isinstance(resolved, policy.Policy)
+        assert resolved.check_expr is not None
+        self.assertEqual(_guards(resolved.expr), [])
+        self.assertEqual(_guards(resolved.check_expr), [["owner_id"]])
+
+    def test_no_guard_elsewhere(self) -> None:
+        """Comparisons, views, inline subqueries, delegation, session-only
+        conditions and from_sqla are written as before."""
+        cases: list[tuple[str, list[typing.Any], typing.Any]] = [
+            (
+                "comparison",
+                [policy.Policy.from_column("author_id", condition_arg=_OWNER)],
+                None,
+            ),
+            ("view", [_BOOK_PATH], None),
+            (
+                "inline",
+                [
+                    policy.Policy.from_column(
+                        "author", "owner", "id", condition_arg=_OWNER, strategy="inline"
+                    )
+                ],
+                _RESTRICTED_AUTHORS,
+            ),
+            (
+                "delegation",
+                [policy.Policy.delegated_access("author")],
+                [_AUTHOR_OWNER, _ANY_AUTHOR],
+            ),
+            (
+                "session only",
+                [
+                    policy.Policy.from_row(
+                        where=lambda _, region: region.is_(None),
+                        condition_args=[_REGION],
+                    )
+                ],
+                None,
+            ),
+            (
+                "from_sqla",
+                [
+                    policy.Policy.from_sqla(
+                        expr=lambda owner: sql.column("author_id") == owner,
+                        condition_args=[_OWNER],
+                        cmd=policy.Command.all,
+                    )
+                ],
+                None,
+            ),
+        ]
+        for label, book_policies, author_policies in cases:
+            with self.subTest(label):
+                (expr,) = self._books(book_policies, author_policies=author_policies)
+                self.assertNotIn("IS NOT NULL", expr)

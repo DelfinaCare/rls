@@ -138,15 +138,20 @@ def _replace_policies(
 
 
 class Timer:
-    """Runs statements as the non-owner role, as one account."""
+    """Runs statements as the non-owner role, as one account (or, with
+    ``account`` None, as a session that sets no account)."""
 
     def __init__(
-        self, engine: sqlalchemy.Engine, account: int, repeats: int, jit: bool
+        self, engine: sqlalchemy.Engine, account: int | None, repeats: int, jit: bool
     ) -> None:
         self._engine = engine
         self._account = account
         self._repeats = repeats
         self._jit = jit
+
+    @property
+    def _setting(self) -> str:
+        return "" if self._account is None else str(self._account)
 
     def scalar(self, statement: str) -> typing.Any:
         """The result of ``statement``, as the account."""
@@ -154,7 +159,7 @@ class Timer:
             _execute(connection, f"SET jit = {'on' if self._jit else 'off'}")
             connection.execute(
                 sqlalchemy.text("SELECT set_config('rls.account_id', :value, false)"),
-                {"value": str(self._account)},
+                {"value": self._setting},
             )
             return connection.execute(sqlalchemy.text(statement)).scalar_one()
 
@@ -164,7 +169,7 @@ class Timer:
         with self._engine.connect() as connection:
             _execute(connection, f"SET jit = {'on' if self._jit else 'off'}")
             for name, value in (
-                ("account_id", str(self._account)),
+                ("account_id", self._setting),
                 ("bypass_rls", "true" if bypass else ""),
             ):
                 connection.execute(
@@ -689,6 +694,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--accounts", type=int, default=1_000)
     parser.add_argument("--account", type=int, default=1, help="the account to run as")
     parser.add_argument(
+        "--no-account",
+        action="store_true",
+        help="run as a session that sets no account (it sees no rows)",
+    )
+    parser.add_argument(
         "--policies", type=int, nargs="+", default=[1, 2, 5, 10, 20, 50], metavar="N"
     )
     parser.add_argument(
@@ -710,7 +720,9 @@ def main(argv: list[str] | None = None) -> None:
                 sqlalchemy.text("SHOW server_version")
             ).scalar_one()
         user = sqlalchemy.create_engine(url.set(username=ROLE, password=ROLE))
-        timer = Timer(user, args.account, args.repeats, args.jit)
+        timer = Timer(
+            user, None if args.no_account else args.account, args.repeats, args.jit
+        )
         print(f"PostgreSQL {version}, JIT {'on' if args.jit else 'off'}.\n")
         if "policies" in args.parts:
             run_policies(admin, timer, args)

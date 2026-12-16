@@ -80,6 +80,12 @@ The tables a policy no longer reads itself are not checked for the
 privileges of the role running the statement, so the policy (and the view)
 calls a function that raises the error the inline subquery would (see
 ``PrivilegeCheck``).
+
+A one-step ``EXISTS`` that ends at a context value is written behind a
+check that the session sets one of the term's values
+(``policy.any_condition_arg_set``), after its privilege checks: without
+the value it grants nothing, so a session that does not set it skips the
+subquery instead of running it for every row.
 """
 
 import contextvars
@@ -2348,7 +2354,25 @@ def _expression(
     checks = [
         check.call(table, columns) for table, columns in _read_columns(plan.unread)
     ]
-    parts = [*checks, *outer, *([expression] if expression is not None else [])]
+    # A one-step EXISTS runs its subquery for every row, even when the
+    # session does not set the value its end is compared with, which can
+    # then match nothing.  Checking first that the session sets one of the
+    # term's values skips it (the load tests measure this; on comparisons,
+    # views and inline subqueries the check gains nothing or costs more to
+    # plan than it saves).  Only identity terms get it, which grant nothing
+    # without their value, so the check changes no result.  It comes after
+    # the privilege checks, which raise whatever the context.
+    guard = (
+        policy.any_condition_arg_set([condition_arg, *plan.term.condition_args()])
+        if plan.kind is _Kind.exists and condition_arg is not None
+        else None
+    )
+    parts = [
+        *checks,
+        *([guard] if guard is not None else []),
+        *outer,
+        *([expression] if expression is not None else []),
+    ]
     assert parts, "a plan writes at least one condition"
     if len(parts) == 1:
         return parts[0]

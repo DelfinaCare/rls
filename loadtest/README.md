@@ -6,6 +6,8 @@ the same rule), the [number of policies](#number-of-policies) (how the
 cost grows with the number of policies, chain depth and tables) and
 [path policies](#path-policies) (`Policy.from_column` and
 `Policy.delegated_access` written inline or with `strategy="auto"`).
+[Unset context values](#unset-context-values) uses the number of policies
+to measure the check in front of a one-step `EXISTS`.
 
 # Relationship policies
 
@@ -999,3 +1001,50 @@ Median planning time in ms.
   the article's check from the account's tags rather than from the
   article's links, afresh for each call after each write's `VACUUM`.
   Reads are unaffected.
+
+# Unset context values
+
+A one-step `EXISTS` that ends at a context value is written behind a check
+that the session sets one of the term's values (see the
+[README](../README.md#how-they-are-written)), so a session without the value
+skips the subquery instead of running it for every row.
+`policy_count.py --no-account` runs the chain as a session that sets no
+account; `path_policies.py` has a `no context` session too.
+
+```bash
+python -m loadtest.policy_count --parts chain --no-account
+python -m loadtest.policy_count --parts chain
+```
+
+## Results
+
+PostgreSQL 18.7, 4 vCPUs in a cloud container, JIT off. Each command ran
+twice on `main` and twice with the check, interleaved; the tables give the
+mean of the two runs in ms, `before → after`. Only `restricted_auto` has a
+one-step `EXISTS`: the other styles write the same SQL as on `main`, so
+their columns show the noise of this machine (up to 20% on counts).
+
+| depth | count, no account: restricted_auto | count, no account: path_auto | count, no account: path_inline | count, account 1: restricted_auto | count, account 1: path_auto | point, account 1: restricted_auto | point, planning, account 1: restricted_auto |
+|---|---|---|---|---|---|---|---|
+| 2 | 8.30 → 8.44 | 8.86 → 8.77 | 7.62 → 7.86 | 17.43 → 23.34 | 21.41 → 19.11 | 0.08 → 0.09 | 0.36 → 0.43 |
+| 4 | 28.14 → 8.09 | 9.32 → 9.46 | 8.06 → 7.86 | 59.30 → 67.47 | 20.62 → 19.23 | 0.21 → 0.22 | 1.33 → 1.21 |
+| 6 | 48.58 → 9.69 | 11.80 → 11.27 | 15.11 → 14.46 | 102 → 104 | 23.21 → 22.91 | 0.68 → 0.73 | 5.03 → 5.38 |
+| 8 | 72.08 → 14.45 | 11.01 → 11.85 | 168 → 180 | 159 → 161 | 24.36 → 24.26 | 3.19 → 3.49 | 23.38 → 24.21 |
+
+## Findings
+
+- **A session without the value skips the one-step `EXISTS`**: counting
+  `level_8` takes 14 ms instead of 72 ms, and `level_4` 8 ms instead of
+  28 ms. Without the check, the `EXISTS` ran for every row and found
+  nothing.
+- **Sessions that set the value pay nothing measurable**: the check is one
+  scalar subquery, evaluated once per statement.
+- **Only one-step `EXISTS` terms get the check.** A first version checked
+  every term that reads context values. With an account set it changed
+  nothing measurable for `auto`, and without one it gained nothing
+  measurable on comparisons and views (already an index probe that finds
+  no key). For `inline` it cost more than it saved: every policy Postgres
+  expands under an inline subquery carried its own check, and planning a
+  point read at depth 8 took 490 ms instead of 442 ms (mean of two
+  interleaved runs; the `path_policies.py` cells were 6–10% slower for
+  `inline` and within 4% for the `auto` variants).
