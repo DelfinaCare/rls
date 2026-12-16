@@ -1177,9 +1177,57 @@ class TestConversions(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "bytea"):
                     policy.resolved_policies(Base.metadata)
 
+    def test_like_pattern_is_plain(self) -> None:
+        """A pattern's type could change it when rendered."""
+
+        class Backslashed(sqlalchemy.types.TypeDecorator[str]):
+            impl = sqlalchemy.String
+            cache_ok = True
+
+            def process_bind_param(
+                self, value: typing.Any, dialect: typing.Any
+            ) -> typing.Any:
+                return value + "\\"
+
+            def process_literal_param(
+                self, value: typing.Any, dialect: typing.Any
+            ) -> typing.Any:
+                return value + "\\"
+
+        for where in (
+            lambda Event: Event.name.like(sqlalchemy.literal("x", Backslashed())),
+            lambda Event: Event.name.like(
+                sqlalchemy.literal(
+                    "x", sqlalchemy.String().with_variant(Backslashed(), "postgresql")
+                )
+            ),
+        ):
+            with self.subTest():
+                Base = _events(where)
+                with self.assertRaisesRegex(ValueError, "may change it"):
+                    policy.resolved_policies(Base.metadata)
+        exprs, _ = test_paths._resolve(
+            _events(
+                lambda Event: Event.name.like(
+                    sqlalchemy.literal("x%", sqlalchemy.Text())
+                )
+            )
+        )
+        self.assertEqual(exprs["events"], ["events.name LIKE 'x%'"])
+
     def test_allowed(self) -> None:
         f = sql.func
         for where, expected in [
+            # Members without columns become an array of one type, but the
+            # left operand is compared with it, not converted.
+            (
+                lambda Event: Event.day.in_([f.now(), f.current_timestamp()]),
+                "events.day IN (now(), CURRENT_TIMESTAMP)",
+            ),
+            (
+                lambda Event: Event.day.in_([Event.day, "2020-01-01"]),
+                "events.day IN (events.day, '2020-01-01')",
+            ),
             # Postgres compares dates and timestamps without converting.
             (lambda Event: Event.day > f.now(), "events.day > now()"),
             (

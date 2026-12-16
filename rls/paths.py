@@ -523,6 +523,21 @@ _COMPARABLE_KINDS = (
     frozenset({"time", "timetz"}),
 )
 _POSTGRES = postgresql.dialect()
+# The types a LIKE pattern may be of, which render a string unchanged.
+_PLAIN_STRING_TYPES = frozenset(
+    {
+        sqltypes.NullType,
+        sqltypes.String,
+        sqltypes.Text,
+        sqltypes.Unicode,
+        sqltypes.UnicodeText,
+        sqltypes.VARCHAR,
+        sqltypes.CHAR,
+        sqltypes.NVARCHAR,
+        sqltypes.NCHAR,
+        sqltypes.TEXT,
+    }
+)
 _LITERAL_TYPES = (
     str,
     int,
@@ -857,6 +872,10 @@ class _Where:
                 if isinstance(right, elements.Grouping) and isinstance(
                     right.element, elements.ClauseList
                 ):
+                    # Postgres compares members that read the row pairwise
+                    # (an OR of comparisons), and converts the others (no
+                    # column) to one type for = ANY, which fails, if it
+                    # does, on every row alike.
                     for member in right.element.clauses:
                         self.compared(element, element.left, member)
             elif element.operator in _RANGE_TESTS:
@@ -1064,6 +1083,18 @@ class _Where:
                 "the row matched, so only a literal can be checked)",
             )
         self.literals(pattern)
+        if type(pattern.type) not in _PLAIN_STRING_TYPES or getattr(
+            pattern.type, "_variant_mapping", None
+        ):
+            # Another type may change the literal when it is rendered (a
+            # TypeDecorator's process_bind_param, a literal processor), so
+            # the pattern checked would not be the pattern Postgres sees.
+            self.reject(
+                element,
+                f"a LIKE pattern of {pattern.type!r}, which may change it "
+                "when it is rendered (use sqlalchemy.literal(pattern, "
+                "sqlalchemy.String))",
+            )
         escape = element.modifiers.get("escape")
         if escape is None:
             escape = "\\"
