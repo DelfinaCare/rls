@@ -447,6 +447,26 @@ class WithCheckEquivalenceTests(_Equivalence):
         self.assertEqual(self.auto["provider 2"]["note update"], [(4,)])
 
 
+class AdminCheckEquivalenceTests(_Equivalence):
+    """Admin policies whose check holds for no row: shared for what the
+    tables read, not for what they write."""
+
+    options = path_models.Options(notes="with_check", admin_row=True, admin_check=True)
+    expected_views = 4
+
+    def test_admins_write_nothing(self) -> None:
+        self.assertEqual(len(self.auto["admin"]["note read"]), 9)
+        self.assertEqual(self.auto["admin"]["note update"], "rejected")
+
+
+class AdminCheckDelegationEquivalenceTests(_Equivalence):
+    """The delegation to patient also checks the rows written, so notes'
+    admin policy, which lets admins write no row, is not shared with it."""
+
+    options = path_models.Options(notes="delegated", admin_row=True, admin_check=True)
+    expected_views = 4
+
+
 class WithCheckTests(unittest.TestCase):
     """Updates that move a row are checked with ``with_check``, not with the
     path the row was read with."""

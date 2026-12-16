@@ -6,9 +6,11 @@ import typing
 import unittest
 
 import sqlalchemy
+from sqlalchemy import orm
 
 from rls import paths
 from rls import policy
+from rls import register
 from test import test_conditions
 from test import test_paths
 
@@ -161,7 +163,8 @@ class TestSql(unittest.TestCase):
         Base = test_paths._library([declared])
         test_paths._resolve(Base)
         mapper = Base.models[2].__mapper__
-        self.assertEqual(declared.referenced_tables(mapper), {"authors", "users"})
+        self.assertEqual(declared.referenced_tables(mapper), set())
+        self.assertEqual(declared.check_referenced_tables(mapper), {"authors", "users"})
 
     def test_a_check_via_a_role_scoped_policy(self) -> None:
         """A check applies to the outer policy's roles, so delegating
@@ -201,6 +204,107 @@ class TestSql(unittest.TestCase):
         )
         self.assertEqual(warned, [])
         self.assertIn(f"{test_conditions._ROLE_SETTING} = 'admin'", exprs["books"][0])
+
+    def test_a_session_policy_with_a_check_is_shared_for_reads(self) -> None:
+        """For SELECT, books' admin policy grants admins every book, whatever
+        its check: authors' admin policy grants nothing more."""
+        delegate = policy.Policy.delegated_access("author", cmd=policy.Command.select)
+        admin = policy.Policy.from_row(
+            where=lambda _, role: role == "admin",
+            condition_args=[_ROLE],
+            name="admin",
+            with_check=policy.Policy.from_row(where=lambda Book: Book.published),
+        )
+        exprs, warned = test_paths._resolve(
+            test_paths._library(
+                [delegate, admin],
+                [test_conditions._AUTHOR_OWNER, test_conditions._admin()],
+            )
+        )
+        self.assertEqual(warned, [])
+        self.assertNotIn(
+            f"{test_conditions._ROLE_SETTING} = 'admin'", exprs["books"][0]
+        )
+
+    def test_a_check_of_a_read_table_is_ignored(self) -> None:
+        """Authors are read with their policies' USING only, so their admin
+        policy's check does not keep it from being shared."""
+        delegate = policy.Policy.delegated_access("author")
+        author_admin = policy.Policy.from_row(
+            where=lambda _, role: role == "admin",
+            condition_args=[_ROLE],
+            name="admin",
+            with_check=policy.Policy.from_row(
+                where=lambda Author: Author.role == "editor"
+            ),
+        )
+        exprs, warned = test_paths._resolve(
+            test_paths._library(
+                [delegate, test_conditions._admin()],
+                [test_conditions._AUTHOR_OWNER, author_admin],
+            )
+        )
+        self.assertEqual(warned, [])
+        self.assertNotIn(
+            f"{test_conditions._ROLE_SETTING} = 'admin'", exprs["books"][0]
+        )
+
+
+def _owned(
+    author_policies: list[typing.Any], book_policies: list[typing.Any]
+) -> typing.Any:
+    """Authors and books each have an owner, and refer to each other."""
+
+    class Base(orm.DeclarativeBase):
+        pass
+
+    register.base_wrapper(Base)
+
+    class Author(Base):
+        __tablename__ = "authors"
+        id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+        owner_id = sqlalchemy.Column(sqlalchemy.Integer)
+        books = orm.relationship("Book", viewonly=True)
+        __rls_policies__ = author_policies
+
+    class Book(Base):
+        __tablename__ = "books"
+        id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+        author_id = sqlalchemy.Column(
+            sqlalchemy.Integer, sqlalchemy.ForeignKey("authors.id")
+        )
+        owner_id = sqlalchemy.Column(sqlalchemy.Integer)
+        author = orm.relationship(Author, viewonly=True)
+        __rls_policies__ = book_policies
+
+    Base.models = (Author, Book)  # type: ignore[attr-defined]
+    return Base
+
+
+def _owner(*path: str, **kw: typing.Any) -> typing.Any:
+    return policy.Policy.from_column(
+        *path, "owner_id", condition_arg=_OWNER, strategy="inline", **kw
+    )
+
+
+class TestRecursion(unittest.TestCase):
+    """Postgres evaluates a WITH CHECK only on the rows written to its own
+    table: the tables it reads apply their USING."""
+
+    def test_checks_that_read_each_other(self) -> None:
+        Base = _owned(
+            [_owner(with_check=_owner("books"))],
+            [_owner(with_check=_owner("author"))],
+        )
+        resolved = policy.resolved_policies(Base.metadata)
+        (author_policy,) = resolved["authors"]
+        assert isinstance(author_policy, policy.Policy)
+        self.assertIn("FROM books", _check(author_policy))
+
+    def test_a_check_read_back_by_using(self) -> None:
+        Base = _owned([_owner(with_check=_owner("books"))], [_owner("author")])
+        with self.assertRaisesRegex(ValueError, "with_check.*'authors'.*back"):
+            test_paths._resolve(Base)
 
 
 class TestValidation(unittest.TestCase):

@@ -1101,8 +1101,14 @@ class DeferredPolicy(pydantic.BaseModel):
         return self.resolve(mapper), ()
 
     def referenced_tables(self, mapper: orm.Mapper) -> frozenset[str]:
-        """Names of the tables the policy reads under their own policies."""
+        """Names of the tables the policy's ``USING`` reads under their own
+        policies."""
         raise NotImplementedError
+
+    def check_referenced_tables(self, mapper: orm.Mapper) -> frozenset[str]:
+        """Names of the tables the policy's separate ``WITH CHECK``, if it
+        has one, reads under their own policies."""
+        return frozenset()
 
 
 class _RelationshipClause(DeferredPolicy):
@@ -1332,9 +1338,13 @@ def _check_no_recursion(
     other's tables in a cycle, which Postgres rejects when the tables are
     queried.
 
-    Only ``SELECT`` and ``ALL`` policies apply to the rows a policy's
-    subquery reads, so only those can form a cycle.  ``link_reads`` are the
-    tables read by the generated ``SELECT`` policies of association tables.
+    Only the ``USING`` of ``SELECT`` and ``ALL`` policies applies to the
+    rows a policy's subquery reads, so only those can form a cycle.  A
+    separate ``WITH CHECK`` is only evaluated on the rows written to its own
+    table, but Postgres rejects it too if a table it reads reads that table
+    back: so its reads start a path through the ``USING`` reads, which
+    must not lead back to its table.  ``link_reads`` are the tables read by
+    the generated ``SELECT`` policies of association tables.
     """
     reads: dict[str, set[str]] = {
         table_name: set(tables) for table_name, tables in (link_reads or {}).items()
@@ -1367,6 +1377,27 @@ def _check_no_recursion(
 
     for table_name in sorted(reads):
         visit(table_name, ())
+
+    for table_name, entries in relationship_policies.items():
+        checked: set[str] = set()
+        for relationship_policy, mapper in entries:
+            checked |= relationship_policy.check_referenced_tables(mapper)
+        reached: set[str] = set()
+        pending = sorted(checked)
+        while pending:
+            other = pending.pop()
+            if other == table_name:
+                raise ValueError(
+                    f"An RLS with_check policy of {table_name!r} reads "
+                    f"{sorted(checked)}, whose policies read {table_name!r} "
+                    "back, which Postgres rejects as infinite recursion when "
+                    f"rows of {table_name!r} are written. Derive the policies "
+                    "in one direction only, e.g. from the child to its parent."
+                )
+            if other in reached:
+                continue
+            reached.add(other)
+            pending.extend(sorted(reads.get(other, ())))
 
 
 def has_resolved_state(metadata: sqlalchemy.MetaData, table_name: str) -> bool:

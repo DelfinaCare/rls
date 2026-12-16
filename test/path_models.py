@@ -61,6 +61,9 @@ class Options:
     # knows that they depend on the session only, and apply to every
     # command, like the policies that read the tables they are on.
     admin_row: bool = False
+    # The from_row admin policies have a with_check that holds for no row:
+    # admins can read and delete every row, but write none through them.
+    admin_check: bool = False
 
 
 EXTERNAL_PRACTICE_POLICY = "practice_hidden"
@@ -75,7 +78,9 @@ TABLES = (
 
 
 def _admin(
-    cmd: policy.Command = policy.Command.select, row: bool = False
+    cmd: policy.Command = policy.Command.select,
+    row: bool = False,
+    check: bool = False,
 ) -> typing.Any:
     """Admins can read everything: a permissive policy that is not a path,
     which does not keep a table from being proven.  Written with from_row,
@@ -88,6 +93,11 @@ def _admin(
             condition_args=[PROVIDER_TYPE],
             cmd=policy.Command.all,
             name="admin",
+            with_check=(
+                policy.Policy.from_row(where=lambda _: sqlalchemy.false())
+                if check
+                else ()
+            ),
         )
     return policy.Policy.from_sqla(
         expr=lambda provider_type: provider_type == "admin",
@@ -110,7 +120,11 @@ def build(options: Options = Options()) -> typing.Any:
         return policy.Policy.delegated_access(*names, strategy=options.strategy, **kw)
 
     def admin() -> list[typing.Any]:
-        return [_admin(row=options.admin_row)] if options.admin else []
+        return (
+            [_admin(row=options.admin_row, check=options.admin_check)]
+            if options.admin
+            else []
+        )
 
     class Provider(Base):
         __tablename__ = "provider"

@@ -17,8 +17,12 @@ Three declarations say what a policy means:
 
 ``with_check`` gives any of them a different ``WITH CHECK`` expression:
 the paths of other declarations, planned the same way, all of which must
-hold on the new row.  Reads only see ``USING``, so proofs and delegation
-ignore it.
+hold on the new row.  Only what Postgres evaluates counts: a table that a
+path reads applies its policies' ``USING``, never their ``WITH CHECK``, so
+proofs, delegation and ``via=`` ignore checks; and a session-only policy
+of the policy's own table counts by the expression being written, its
+``USING`` for a ``USING`` and its ``WITH CHECK`` for a ``WITH CHECK``
+(see ``_writer``).
 
 ``Step`` adds a condition on a position of any of their paths.  Each
 condition is split at its top-level ``AND`` into conjuncts: those that read
@@ -1060,7 +1064,8 @@ class _Writer:
     ``allow_bypass_rls`` is False when it, or a policy on the way, has no
     bypass clause: a related table whose policies allow ``bypass_rls`` then
     grants more than the path.  ``shared`` lists the session-only
-    ``from_row`` policies of its table that apply to its command, by the
+    ``from_row`` policies of its table that grant every row of the
+    expression being written (see ``_writer``), by the
     keys of their conditions, with whether they allow ``bypass_rls``: when
     one of them holds, the table grants every row, so the same policy of a
     table the path reads grants nothing more (an admin policy that every
@@ -1094,11 +1099,12 @@ class _Writer:
 
 def _session_only(p: typing.Any, mapper: orm.Mapper) -> frozenset[str] | None:
     """The keys of the conditions of ``p`` if it is a permissive
-    ``from_row`` policy for every role that depends only on the session."""
+    ``from_row`` policy for every role whose ``USING`` depends only on the
+    session.  Its ``with_check``, if any, is not looked at: see
+    ``_writer``."""
     if (
         not isinstance(p, RowPolicy)
         or p.path
-        or p.with_check
         or p.policy_type is not policy.PolicyType.permissive
         or not _applies_to_everyone(p.roles)
     ):
@@ -1118,7 +1124,21 @@ def _session_only(p: typing.Any, mapper: orm.Mapper) -> frozenset[str] | None:
     return frozenset(c.key for c in goal.session)
 
 
-def _writer(p: typing.Any, mapper: orm.Mapper) -> _Writer:
+def _writer(p: typing.Any, mapper: orm.Mapper, *, check: bool | None = None) -> _Writer:
+    """The writer of ``p``'s expression: its ``WITH CHECK`` expression if
+    ``check``, else its own, which is a ``WITH CHECK`` too for ``INSERT``
+    and, without ``with_check``, for ``UPDATE`` and ``ALL``.
+
+    Only what Postgres evaluates counts: a table the path reads applies
+    its policies' ``USING`` (see ``_Writer.exempts``), and the policy's own
+    table grants a session every row of a ``USING`` when a session-only
+    policy holds, but of a ``WITH CHECK`` only when that policy has no
+    ``with_check`` of its own."""
+    if check is None:
+        check = p.cmd is policy.Command.insert or (
+            p.cmd in (policy.Command.update, policy.Command.all)
+            and not getattr(p, "with_check", None)
+        )
     if p.policy_type is not policy.PolicyType.permissive:
         # A restrictive policy must hold on its own: that its table's
         # permissive admin policy grants the row does not make it hold.
@@ -1131,6 +1151,8 @@ def _writer(p: typing.Any, mapper: orm.Mapper) -> _Writer:
             if isinstance(q, policy.ExternalPolicy):
                 continue
             if q.cmd is not policy.Command.all and q.cmd is not p.cmd:
+                continue
+            if check and getattr(q, "with_check", None):
                 continue
             keys = _session_only(q, declared[0])
             if keys is not None:
@@ -1883,15 +1905,16 @@ class _PathPolicy(policy.DeferredPolicy):
 
     def _check_plans(self, mapper: orm.Mapper) -> list[list[_Plan]]:
         """The plans of each ``with_check`` policy.  They are written for
-        the same command and table as this policy, so they see the same
-        writer: a session-only policy of the table (see ``_Writer``) lets
-        the session write any row, so the same policy of a table a check
-        reads grants nothing more.  They apply to this policy's roles, so
+        the same command and table as this policy, so they see the writer
+        of its ``WITH CHECK``: a session-only policy of the table without a
+        ``with_check`` of its own (see ``_writer``) lets the session write
+        any row, so the same policy of a table a check reads grants nothing
+        more.  They apply to this policy's roles, so
         they are planned with them (a ``via=`` of a check must apply to
         those roles)."""
         if not self.with_check:
             return []
-        writer = _writer(self, mapper)
+        writer = _writer(self, mapper, check=True)
         return [
             check.model_copy(update={"roles": self.roles})._plans(mapper, writer)
             for check in self.with_check
@@ -1978,9 +2001,16 @@ class _PathPolicy(policy.DeferredPolicy):
         # A view only reads tables under their policies if its owner does
         # not bypass them, and then Postgres rejects a cycle when the tables
         # are queried, so only the tables read directly count.
+        return self._read_tables(mapper, self._plans(mapper))
+
+    def check_referenced_tables(self, mapper: orm.Mapper) -> frozenset[str]:
+        return self._read_tables(
+            mapper, [plan for group in self._check_plans(mapper) for plan in group]
+        )
+
+    def _read_tables(self, mapper: orm.Mapper, plans: list[_Plan]) -> frozenset[str]:
         tables: set[str] = set()
-        check_plans = [plan for group in self._check_plans(mapper) for plan in group]
-        for plan in [*self._plans(mapper), *check_plans]:
+        for plan in plans:
             if plan.kind is _Kind.relationship:
                 clause = policy._RelationshipClause(relationship=plan.term.path[0])
                 tables |= clause.referenced_tables(mapper)
