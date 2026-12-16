@@ -306,10 +306,65 @@ A policy means what the `EXISTS` subquery you would write by hand means: every t
 Notes on the relationships:
 
 - A row with no related row (e.g. a `NULL` foreign key) is only accessible with `bypass_rls()`.
-- A path that reads its own table or a table twice, a relationship to an inheriting class, an alias, or a join that is not a single column equality raises a `ValueError` (use `from_sqla`). The one exception is `delegated_access` with a single relationship that the engine cannot expand: it keeps the relationship's whole join condition (extra criteria included), and can follow a joined-table inheritance subclass. A relationship to a single table inheritance subclass always raises, since SQLAlchemy limits it with a criterion that is not part of the join condition.
+- A relationship to an inheriting class, an alias, or a join that is not a single column equality raises a `ValueError` (use `from_sqla`). The one exception is `delegated_access` with a single relationship that the engine cannot expand: it keeps the relationship's whole join condition (extra criteria included), and can follow a joined-table inheritance subclass. A relationship to a single table inheritance subclass always raises, since SQLAlchemy limits it with a criterion that is not part of the join condition.
+- A path may read a table more than once, and may reach the policy's own table: see [Peer paths](#peer-paths).
 - Policies that read each other's tables in a cycle (e.g. `Book` delegating to `author` while `Author` delegates to `books`) raise a `ValueError`, since Postgres rejects them as infinite recursion. Tables read through a view don't count (see [Cycles](#how-they-are-written)). The cycle check does not take `roles` into account.
 - The policy has to be declared on the model whose table holds the relationship's columns, which matters for joined-table inheritance.
 - A policy's subquery refers to the row being checked by its table's name (`note.patient_id`), which Postgres resolves to the innermost table of that name. So a table the subquery reads that has the policy's table's name, in another schema (`archive.note` in a policy of `note`), is read under an alias (`rls_1`, `rls_2`, ...). Policies created by earlier versions compared such a table with itself rather than with the row being checked, and could grant rows they should not; their SQL, and so their names, change, and Alembic autogenerate replaces them.
+
+##### Peer paths
+
+A path can read the same table more than once, or come back to the policy's own table: providers who see the other providers of their practices, and the memberships of those practices.
+
+```python
+class Provider(Base):
+    __tablename__ = "provider"
+    id = Column(Integer, primary_key=True)
+    memberships = relationship("ProviderPractice", viewonly=True)
+    __rls_policies__ = [
+        Policy.from_column("id", condition_arg=provider_id),
+        # Colleagues: provider_practice is read twice.
+        Policy.from_column(
+            "memberships",
+            "practice",
+            "memberships",
+            "provider_id",
+            condition_arg=provider_id,
+            cmd=Command.select,
+        ),
+    ]
+
+
+class Practice(Base):
+    __tablename__ = "practice"
+    id = Column(Integer, primary_key=True)
+    memberships = relationship("ProviderPractice", viewonly=True)
+    __rls_policies__ = [
+        Policy.from_column("memberships", "provider_id", condition_arg=provider_id)
+    ]
+
+
+class ProviderPractice(Base):
+    __tablename__ = "provider_practice"
+    provider_id = Column(ForeignKey("provider.id"), primary_key=True)
+    practice_id = Column(ForeignKey("practice.id"), primary_key=True)
+    practice = relationship(Practice, viewonly=True)
+    __rls_policies__ = [
+        # A provider's own memberships...
+        Policy.from_column("provider_id", condition_arg=provider_id),
+        # ...and those of the practices they belong to: the path reads
+        # provider_practice from its own policy.
+        Policy.from_column(
+            "practice", "memberships", "provider_id", condition_arg=provider_id
+        ),
+    ]
+```
+
+Each occurrence of a table read more than once is aliased (`rls_1`, `rls_2`, ...) in the SQL the policy and its view are written with, and so is a table named like the policy's own table: the policy refers to the row being checked by its table's name, which a table of the same name inside the subquery, in the same schema or another, would otherwise capture. Other tables keep their names.
+
+A policy that reads its own table under its policies is rejected by Postgres as infinite recursion, since a table's policies apply to every row a policy of it reads. So a path that reaches the policy's own table must not read it inline or in a one-step `EXISTS`: it can only be read through a [view](#how-they-are-written), which needs every table the path reads to be [proven](#how-they-are-written), or left out, or not reached, when a one-step `EXISTS` stops at an earlier table that grants exactly the rest of the path. Here, the last `provider_practice` is proven by its own row's policy (`from_column("provider_id", ...)`), and `practice` by its `memberships` policy, so the memberships policy becomes `EXISTS (SELECT 1 FROM rls_path_provider_practice_<hash> WHERE path_key = provider_practice.practice_id)`, and the colleagues' view reads `provider_practice AS rls_1 JOIN provider_practice AS rls_2 ON rls_1.practice_id = rls_2.practice_id` (`practice` is left out). Otherwise resolving the policy raises a `ValueError` that names the tables that are not proven; declare a permissive `SELECT` policy for every role that follows the rest of the path on each of them, or write the policy with `from_sqla`. `strategy="inline"` on such a path, and a `delegated_access` that delegates to the policy's own table, raise too. As with any view, its owner must bypass row level security on the tables it reads, or Postgres finds the cycle when the tables are queried (see [Cycles](#how-they-are-written)). A path that reads another table twice, without coming back to the policy's own table, can be written inline.
+
+Full delegation is not expanded into a path that reaches the delegating policy's own table: it stays one `EXISTS` over the related table.
 
 ##### Many-to-many and one-to-many relationships
 
@@ -424,7 +479,7 @@ Two things depend on a view's owner:
 
 - permissive policies that depend only on the session but are written with `from_sqla`, or that the table being written does not also have: they keep a table from granting exactly the rest of a path, so the one-step `EXISTS` does not apply there, and they keep full delegation from being expanded; declare them with `from_row` on every table (see [Conditions in proofs](#conditions-in-proofs));
 - conditions on a table in the middle of a path whose own policies have them: the table is proven only by a policy with conditions that the path's imply, and a view does not yet fold a table's own conditions in;
-- paths that read a table twice (peer paths, such as other providers of the same practice), which need `from_sqla` for now;
+- a peer path that reaches the policy's own table through a table that is not proven, and no earlier table that grants exactly the rest of the path: it raises instead of being written inline, since Postgres would reject that, where a proven part of the path could be read through a view;
 - tables whose proving policy is limited to some `roles`, or which have an `ExternalPolicy`;
 - tables without policies (row level security disabled), which are visible to every session but are not taken as proven;
 - a proven part of a path after an unproven one, which could be read through a view while the rest is read inline;
@@ -462,7 +517,6 @@ A permissive `from_row` policy without relationships whose `where` depends only 
 
 ##### Roadmap
 
-- **Peer paths**: a path that reads a table twice, such as the providers of the practices the session's provider belongs to.
 - **Folding**: a view that also applies the conditions of a table's own proving policy, so that a middle table with conditions does not need the path to repeat them.
 
 #### ExternalPolicy

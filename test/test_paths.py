@@ -1362,5 +1362,278 @@ class TestDelegation(unittest.TestCase):
         self.assertEqual(resolved.comparator_names, ("owner_id",))
 
 
+_PROVIDER = policy.ConditionArg(comparator_name="provider_id", type=sqlalchemy.Integer)
+_PROVIDER_SETTING = (
+    "(SELECT CAST(nullif(current_setting('rls.provider_id', true), '') AS INTEGER))"
+)
+_OWN_MEMBERSHIP = policy.Policy.from_column("provider_id", condition_arg=_PROVIDER)
+_COLLEAGUE_MEMBERSHIPS = policy.Policy.from_column(
+    "practice", "memberships", "provider_id", condition_arg=_PROVIDER
+)
+_PRACTICE_MEMBERS = policy.Policy.from_column(
+    "memberships", "provider_id", condition_arg=_PROVIDER
+)
+_COLLEAGUES = policy.Policy.from_column(
+    "memberships",
+    "practice",
+    "memberships",
+    "provider_id",
+    condition_arg=_PROVIDER,
+    cmd=policy.Command.select,
+)
+
+
+def _clinic(
+    provider_policies: list[typing.Any] | None = None,
+    practice_policies: list[typing.Any] | None = None,
+    membership_policies: list[typing.Any] | None = None,
+) -> typing.Any:
+    """Providers work at practices through memberships: the peer paths of
+    a real application, with its policies by default."""
+
+    class Base(orm.DeclarativeBase):
+        pass
+
+    register.base_wrapper(Base)
+
+    class Provider(Base):
+        __tablename__ = "provider"
+        id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+        memberships = orm.relationship("Membership", viewonly=True)
+        __rls_policies__: typing.ClassVar[list[typing.Any]] = (
+            [policy.Policy.from_column("id", condition_arg=_PROVIDER), _COLLEAGUES]
+            if provider_policies is None
+            else provider_policies
+        )
+
+    class Practice(Base):
+        __tablename__ = "practice"
+        id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+        memberships = orm.relationship("Membership", viewonly=True)
+        __rls_policies__: typing.ClassVar[list[typing.Any]] = (
+            [_PRACTICE_MEMBERS] if practice_policies is None else practice_policies
+        )
+
+    class Membership(Base):
+        __tablename__ = "provider_practice"
+        provider_id = sqlalchemy.Column(
+            sqlalchemy.Integer, sqlalchemy.ForeignKey("provider.id"), primary_key=True
+        )
+        practice_id = sqlalchemy.Column(
+            sqlalchemy.Integer, sqlalchemy.ForeignKey("practice.id"), primary_key=True
+        )
+        role = sqlalchemy.Column(sqlalchemy.String)
+        provider = orm.relationship(Provider, viewonly=True)
+        practice = orm.relationship(Practice, viewonly=True)
+        __rls_policies__: typing.ClassVar[list[typing.Any]] = (
+            [_OWN_MEMBERSHIP, _COLLEAGUE_MEMBERSHIPS]
+            if membership_policies is None
+            else membership_policies
+        )
+
+    Base.models = (Provider, Practice, Membership)
+    return Base
+
+
+def _view_sql(Base: typing.Any, name_part: str) -> list[str]:
+    return [
+        _unchecked(view.definition)
+        for view in paths.path_views(Base.metadata)
+        if name_part in view.name
+    ]
+
+
+class TestPeerPaths(unittest.TestCase):
+    """Paths that read a table more than once, or the policy's own table."""
+
+    def test_colleagues_read_the_memberships_twice_through_a_view(self) -> None:
+        Base = _clinic()
+        exprs, warned = _resolve(Base)
+        self.assertEqual(warned, [])
+        # Practice is left out: its memberships path proves it, and the
+        # memberships' foreign key guarantees its row.
+        [view] = [
+            v for v in _view_sql(Base, "rls_path_provider_practice_") if "JOIN" in v
+        ]
+        self.assertEqual(
+            view,
+            "SELECT rls_1.provider_id AS path_key FROM provider_practice AS rls_1 "
+            "JOIN provider_practice AS rls_2 ON rls_1.practice_id = "
+            f"rls_2.practice_id WHERE rls_2.provider_id = {_PROVIDER_SETTING}",
+        )
+        self.assertRegex(
+            exprs["provider"][1],
+            r"^\(EXISTS \(SELECT 1 FROM rls_path_provider_practice_[0-9a-f]{12} "
+            r"WHERE rls_path_provider_practice_[0-9a-f]{12}\.path_key = provider\.id\)\)$",
+        )
+
+    def test_own_table_is_read_through_a_view(self) -> None:
+        Base = _clinic()
+        exprs, warned = _resolve(Base)
+        self.assertEqual(warned, [])
+        self.assertEqual(
+            exprs["provider_practice"][0],
+            f"provider_practice.provider_id = {_PROVIDER_SETTING}",
+        )
+        self.assertRegex(
+            exprs["provider_practice"][1],
+            r"^\(EXISTS \(SELECT 1 FROM rls_path_provider_practice_[0-9a-f]{12} "
+            r"WHERE rls_path_provider_practice_[0-9a-f]{12}\.path_key = "
+            r"provider_practice\.practice_id\)\)$",
+        )
+        self.assertIn(
+            "SELECT provider_practice.practice_id AS path_key FROM provider_practice "
+            f"WHERE provider_practice.provider_id = {_PROVIDER_SETTING}",
+            _view_sql(Base, "rls_path_provider_practice_"),
+        )
+        # No table is read under its policies: no cycle.
+        self.assertEqual(
+            {
+                table: p.referenced_tables(mapper)
+                for table, (mapper, ps) in Base.metadata.info[
+                    policy.DECLARATIONS_KEY
+                ].items()
+                for p in ps
+                if isinstance(p, paths._PathPolicy)
+            }["provider_practice"],
+            frozenset(),
+        )
+
+    def test_conditions_on_an_aliased_occurrence(self) -> None:
+        leads = policy.Policy.from_column(
+            "memberships",
+            "practice",
+            policy.Step(
+                "memberships",
+                where=lambda Membership: Membership.role == "lead",
+            ),
+            "provider_id",
+            condition_arg=_PROVIDER,
+            cmd=policy.Command.select,
+        )
+        Base = _clinic(
+            provider_policies=[
+                policy.Policy.from_column("id", condition_arg=_PROVIDER),
+                leads,
+            ]
+        )
+        _, warned = _resolve(Base)
+        self.assertEqual(warned, [])
+        [view] = [
+            v for v in _view_sql(Base, "rls_path_provider_practice_") if "JOIN" in v
+        ]
+        self.assertIn(
+            f"WHERE rls_2.provider_id = {_PROVIDER_SETTING} AND rls_2.role = 'lead'",
+            view,
+        )
+
+    def test_inline_aliases_every_repeated_table(self) -> None:
+        """provider_practice is read three times, and practice twice."""
+        path = policy.Policy.from_column(
+            "memberships",
+            "practice",
+            "memberships",
+            "practice",
+            "memberships",
+            "provider_id",
+            condition_arg=_PROVIDER,
+            cmd=policy.Command.select,
+            strategy="inline",
+        )
+        Base = _clinic(
+            provider_policies=[
+                policy.Policy.from_column("id", condition_arg=_PROVIDER),
+                path,
+            ]
+        )
+        exprs, _ = _resolve(Base)
+        self.assertEqual(
+            exprs["provider"][1],
+            "(EXISTS (SELECT 1 FROM provider_practice AS rls_1 "
+            "JOIN practice AS rls_2 ON rls_1.practice_id = rls_2.id "
+            "JOIN provider_practice AS rls_3 ON rls_2.id = rls_3.practice_id "
+            "JOIN practice AS rls_4 ON rls_3.practice_id = rls_4.id "
+            "JOIN provider_practice AS rls_5 ON rls_4.id = rls_5.practice_id "
+            "WHERE rls_1.provider_id = provider.id "
+            f"AND rls_5.provider_id = {_PROVIDER_SETTING}))",
+        )
+
+    def _assert_raises(self, regex: str, **kw: typing.Any) -> None:
+        Base = _clinic(**kw)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", paths.PathPolicyWarning)
+            with self.assertRaisesRegex(ValueError, regex):
+                policy.resolved_policies(Base.metadata)
+
+    def test_own_table_unproven_raises(self) -> None:
+        """Without the own row's policy, the last occurrence is not proven,
+        and reading it under its policies would recurse."""
+        self._assert_raises(
+            r"of Membership: the path reads 'provider_practice', the policy's "
+            r"own table, under its policies, which Postgres rejects as "
+            r"infinite recursion: .*'provider_practice' has no permissive",
+            membership_policies=[_COLLEAGUE_MEMBERSHIPS],
+        )
+
+    def test_middle_table_unproven_raises(self) -> None:
+        self._assert_raises(
+            r"own table, under its policies.*'practice' has no permissive",
+            practice_policies=[
+                policy.Policy.from_sqla(
+                    expr=lambda: sql.true(),
+                    condition_args=[],
+                    cmd=policy.Command.select,
+                    name="everyone",
+                )
+            ],
+        )
+
+    def test_inline_own_table_raises(self) -> None:
+        self._assert_raises(
+            r"own table, under its policies.*strategy=\"inline\"",
+            membership_policies=[
+                _OWN_MEMBERSHIP,
+                policy.Policy.from_column(
+                    "practice",
+                    "memberships",
+                    "provider_id",
+                    condition_arg=_PROVIDER,
+                    strategy="inline",
+                ),
+            ],
+        )
+
+    def test_delegating_to_the_own_table_raises(self) -> None:
+        self._assert_raises(
+            r"own table, under its policies.*delegates to the policy's own table",
+            membership_policies=[
+                _OWN_MEMBERSHIP,
+                policy.Policy.delegated_access("practice", "memberships"),
+            ],
+        )
+
+    def test_a_check_reading_the_own_table_raises(self) -> None:
+        """A with_check that reads the policy's own table under its policies
+        raises too (as a check read back by the table's policies)."""
+        self._assert_raises(
+            r"with_check policy of 'provider_practice' reads .*infinite recursion",
+            membership_policies=[
+                _OWN_MEMBERSHIP,
+                policy.Policy.from_column(
+                    "provider_id",
+                    condition_arg=_PROVIDER,
+                    cmd=policy.Command.update,
+                    with_check=policy.Policy.from_column(
+                        "practice",
+                        "memberships",
+                        "provider_id",
+                        condition_arg=_PROVIDER,
+                        strategy="inline",
+                    ),
+                ),
+            ],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

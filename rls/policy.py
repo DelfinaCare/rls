@@ -662,6 +662,13 @@ class Policy(pydantic.BaseModel):
         on the row it leads to, and the path can start with a ``Step``
         without a relationship, a condition on the policy's own row.
 
+        The path may read a table more than once, or come back to the
+        policy's own table (a peer path, such as the other providers of a
+        provider's practices).  The policy's own table is never read under
+        its policies, which Postgres rejects as infinite recursion: it is
+        read through a view, which needs every table of the path to be
+        proven, and resolving the policy raises otherwise (see the README).
+
         It grants what the ``EXISTS`` subquery you would write by hand
         grants, reading every table on the way under its own policies.
         With the default ``strategy="auto"``, the library writes the

@@ -570,6 +570,114 @@ class PatientSideTests(unittest.TestCase):
             sess.execute(sqlalchemy.select(Base.metadata.tables["provider"])).all()
 
 
+def _peer_reference(
+    context: path_models.Context, bypass: bool
+) -> dict[str, list[tuple[typing.Any, ...]]]:
+    """What the peer paths of ``Options(peers=True)`` mean, computed from
+    ``ROWS``: they cannot be compared with ``inline``, which would read
+    provider_practice from its own policy."""
+    providers = [row["id"] for row in path_models.ROWS["provider"]]
+    memberships = [
+        (row["provider_id"], row["practice_id"])
+        for row in path_models.ROWS["provider_practice"]
+    ]
+    if bypass:
+        return {
+            "provider read": [(p,) for p in providers],
+            "provider update": [(p,) for p in providers],
+            "provider_practice read": sorted(memberships),
+            "provider_practice update": sorted(memberships),
+        }
+    me = context.provider_id
+    practices = {practice for provider, practice in memberships if provider == me}
+    own = [(p,) for p in providers if p == me]
+    colleagues = sorted(
+        {(p,) for p, practice in memberships if practice in practices} | set(own)
+    )
+    visible = sorted(
+        (p, practice) for p, practice in memberships if p == me or practice in practices
+    )
+    if context.provider_type == "admin":
+        # The admin policies are SELECT policies.
+        return {
+            "provider read": [(p,) for p in providers],
+            "provider update": own,
+            "provider_practice read": sorted(memberships),
+            "provider_practice update": visible,
+        }
+    return {
+        "provider read": colleagues,
+        "provider update": own,
+        "provider_practice read": visible,
+        "provider_practice update": visible,
+    }
+
+
+class PeerPathTests(unittest.TestCase):
+    """Providers see the providers and memberships of their practices:
+    paths that read provider_practice twice, or from its own policy, read
+    it through views."""
+
+    Base: typing.ClassVar[typing.Any]
+    observed: typing.ClassVar[dict[str, typing.Any]]
+    reference: typing.ClassVar[dict[str, typing.Any]]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.Base, admin, app = _setup(path_models.Options(peers=True))
+        cls.addClassCleanup(admin.dispose)
+        cls.addClassCleanup(app.dispose)
+        cls.observed = _observe(cls.Base, app)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", paths.PathPolicyWarning)
+            reference_base, reference_admin, reference_app = _setup(
+                path_models.Options(strategy="inline")
+            )
+        cls.addClassCleanup(reference_admin.dispose)
+        cls.addClassCleanup(reference_app.dispose)
+        cls.reference = _observe(reference_base, reference_app)
+
+    def test_peer_paths_grant_what_they_mean(self) -> None:
+        self.maxDiff = None
+        for label, context, bypass in path_models.SESSIONS:
+            with self.subTest(session=label):
+                expected = _peer_reference(context, bypass)
+                for key, rows in expected.items():
+                    self.assertEqual(self.observed[label][key], rows, key)
+
+    def test_expected_rows(self) -> None:
+        # Provider 1 works at practices 1 and 2, with provider 2 at 2.
+        self.assertEqual(self.observed["provider 1"]["provider read"], [(1,), (2,)])
+        self.assertEqual(
+            self.observed["provider 2"]["provider_practice read"], [(1, 2), (2, 2)]
+        )
+        self.assertEqual(self.observed["provider 4"]["provider read"], [(4,)])
+        self.assertEqual(self.observed["provider 4"]["provider_practice read"], [])
+
+    def test_other_tables_are_unchanged(self) -> None:
+        """The other tables grant what the inline policies grant without
+        the peer paths."""
+        for label, _, _ in path_models.SESSIONS:
+            for table in path_models.TABLES:
+                if table in ("provider", "provider_practice"):
+                    continue
+                for action in ("read", "update"):
+                    key = f"{table} {action}"
+                    with self.subTest(session=label, key=key):
+                        self.assertEqual(
+                            self.observed[label][key], self.reference[label][key]
+                        )
+            self.assertEqual(
+                self.observed[label]["note insert"],
+                self.reference[label]["note insert"],
+            )
+
+    def test_inline_raises(self) -> None:
+        Base = path_models.build(path_models.Options(peers=True, strategy="inline"))
+        with self.assertRaisesRegex(ValueError, "the policy's own table"):
+            policy.resolved_policies(Base.metadata)
+
+
 class SameNameTests(unittest.TestCase):
     """A table that a policy's subquery reads, named like the policy's
     table in another schema, is not taken for the row being checked.

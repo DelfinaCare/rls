@@ -76,6 +76,14 @@ The planner writes each term as the first of these that applies:
 4. **Inline** otherwise, with a ``PathPolicyWarning`` naming the tables
    that are read under their policies without being proven.
 
+A path may read a table more than once, or the policy's own table (a
+**peer** path).  Each occurrence that could be confused with another, or
+with the row being checked, is aliased (see ``_reads``).  Postgres rejects
+a policy that reads its own table under its policies as infinite
+recursion, so a plan that would is rejected (see
+``_PathPolicy._checked_plans``): the policy's own table can only be read
+through a view, left out, or not reached.
+
 The tables a policy no longer reads itself are not checked for the
 privileges of the role running the statement, so the policy (and the view)
 calls a function that raises the error the inline subquery would (see
@@ -88,6 +96,7 @@ import datetime
 import decimal
 import enum
 import hashlib
+import itertools
 import json
 import re
 import typing
@@ -1334,16 +1343,11 @@ def _chain(
             )
     steps[-1][2] = end(current_mapper, current_table)
     assert start is not None
-    read = [step[0] for step in steps]
-    if table in read:
-        raise error(
-            mapper,
-            "the path reads the policy's own table, which Postgres rejects "
-            "as infinite recursion; use from_sqla",
-        )
-    repeated = sorted({t.fullname for t in read if read.count(t) > 1})
-    if repeated:
-        raise error(mapper, f"the path reads {repeated} more than once; use from_sqla")
+    # A path may read a table more than once, and the policy's own table
+    # (peer paths): each occurrence is aliased where it could be confused
+    # with another (see ``_reads``), and a plan that would read the
+    # policy's own table under its policies is rejected (see
+    # ``_PathPolicy._checked_plans``).
     return _Chain(start, tuple(_Step(*step) for step in steps))
 
 
@@ -1610,21 +1614,22 @@ def _left_out(
 def _view(
     chain: _Chain, rest: tuple[_Step, ...], value: elements.ColumnElement | None
 ) -> PathView:
+    reads = _reads(chain.steps)
     # The key is projected as stored: a type's column_expression (e.g. a
     # TypeDecorator that lowercases it) would change which rows match.
-    key = sqlalchemy.type_coerce(chain.steps[0].in_col, sqltypes.NullType())
+    key = sqlalchemy.type_coerce(reads[0].in_col, sqltypes.NullType())
     check = PrivilegeCheck.in_schema(chain.steps[0].table.schema)
-    last = chain.steps[-1].out_col
+    last = reads[-1].out_col
     compared = []
     if value is not None:
         assert last is not None
         compared.append(last == value)
     query = (
         sqlalchemy.select(key.label("path_key"))
-        .select_from(_join(chain))
+        .select_from(_join(reads))
         .where(
             *compared,
-            *_conditions(chain.steps),
+            *(condition for read in reads for condition in read.conditions),
             *(check.call(table, columns) for table, columns in _read_columns(rest)),
         )
     )
@@ -1644,16 +1649,80 @@ def _view(
     return PathView(f"{prefix}_{digest}", schemaname, definition)
 
 
-def _conditions(steps: typing.Sequence[_Step]) -> list[elements.ColumnElement]:
-    return [conjunct.expr for step in steps for conjunct in step.conjuncts]
+@dataclasses.dataclass(frozen=True, eq=False)
+class _Read:
+    """A step as the SQL of a plan reads it: from its table, or from an
+    alias of it, with its columns and conditions on that."""
+
+    from_: sql.FromClause
+    in_col: elements.ColumnElement
+    out_col: elements.ColumnElement | None
+    conditions: tuple[elements.ColumnElement, ...]
 
 
-def _join(chain: _Chain) -> sql.FromClause:
-    from_: sql.FromClause = chain.steps[0].table
-    for before, step in zip(chain.steps, chain.steps[1:]):
-        from_ = from_.join(
-            step.table, typing.cast(sqlalchemy.Column, before.out_col) == step.in_col
+# As ``policy._policy_exists`` names them, so that a policy whose path
+# reads a table named like its own is named the same either way.
+_ALIAS_PREFIX = "rls_"
+
+
+def _reads(
+    steps: typing.Sequence[_Step], outer: sqlalchemy.Table | None = None
+) -> list[_Read]:
+    """``steps`` as read by one ``FROM`` clause, inside a policy of
+    ``outer`` (or a view, without one).
+
+    A table read more than once is aliased at every occurrence, so that the
+    joins and conditions of each refer to its own row.  So is a table named
+    like ``outer``: the policy refers to the row being checked by the name
+    of its table (see ``policy._policy_table_column``), which Postgres
+    would otherwise resolve to the closer occurrence, whether it is the
+    policy's own table or a table of the same name in another schema.
+    Other tables are read under their own names, as before."""
+    counts: dict[sqlalchemy.Table, int] = {}
+    for step in steps:
+        counts[step.table] = counts.get(step.table, 0) + 1
+    taken = {step.table.name for step in steps}
+    if outer is not None:
+        taken.add(outer.name)
+    names = (
+        name
+        for name in (
+            f"{_ALIAS_PREFIX}{i}" for i in range(1, len(steps) + len(taken) + 1)
         )
+        if name not in taken
+    )
+    reads = []
+    for step in steps:
+        if counts[step.table] > 1 or (
+            outer is not None and step.table.name == outer.name
+        ):
+            alias = step.table.alias(next(names))
+            adapter = sql_util.ClauseAdapter(alias)
+            reads.append(
+                _Read(
+                    alias,
+                    alias.c[step.in_col.key],
+                    alias.c[step.out_col.key] if step.out_col is not None else None,
+                    tuple(adapter.traverse(c.expr) for c in step.conjuncts),
+                )
+            )
+        else:
+            reads.append(
+                _Read(
+                    step.table,
+                    step.in_col,
+                    step.out_col,
+                    tuple(c.expr for c in step.conjuncts),
+                )
+            )
+    return reads
+
+
+def _join(reads: typing.Sequence[_Read]) -> sql.FromClause:
+    from_: sql.FromClause = reads[0].from_
+    for before, read in itertools.pairwise(reads):
+        assert before.out_col is not None
+        from_ = from_.join(read.from_, before.out_col == read.in_col)
     return from_
 
 
@@ -1808,15 +1877,23 @@ def _expression(
             # their conditions; the end is compared with the value when
             # inline, or when the EXISTS stops at it.
             assert start is not None
-            conditions = [steps[0].in_col == start, *_conditions(steps)]
+            reads = _reads(steps, table)
+            conditions = [
+                reads[0].in_col == start,
+                *(condition for read in reads for condition in read.conditions),
+            ]
             if condition_arg is not None and (
                 plan.kind is _Kind.inline or plan.compares_end
             ):
-                conditions.append(
-                    typing.cast(sqlalchemy.Column, steps[-1].out_col)
-                    == _value(condition_arg)
-                )
-            expression = policy._policy_exists(table, _join(plan.chain), *conditions)
+                last = reads[-1].out_col
+                assert last is not None
+                conditions.append(last == _value(condition_arg))
+            expression = (
+                sqlalchemy.select(sql.literal_column("1"))
+                .select_from(_join(reads))
+                .where(*conditions)
+                .exists()
+            )
     checks = [
         check.call(table, columns) for table, columns in _read_columns(plan.unread)
     ]
@@ -1903,6 +1980,52 @@ class _PathPolicy(policy.DeferredPolicy):
         goal = _goal(mapper, term, self._error)
         return _plan(mapper, term, goal, self.strategy, writer)
 
+    def _checked_plans(self, mapper: orm.Mapper) -> list[_Plan]:
+        """The plans, unless one reads the policy's own table under its
+        policies: Postgres rejects that as infinite recursion when the
+        table is queried, since the table's policies apply to every row a
+        policy of it reads.  A path that reaches the policy's own table
+        (a peer path) can only read it through a view, which needs every
+        table it reads to be proven, leave it out, or stop before it at a
+        table that grants exactly the rest of the path."""
+        plans = self._plans(mapper)
+        table = typing.cast(sqlalchemy.Table, mapper.local_table)
+        for plan in plans:
+            if table.fullname not in plan.read_under_policies:
+                continue
+            if self.strategy is Strategy.inline:
+                why = (
+                    'strategy="inline" reads every table of the path under '
+                    'its policies; use strategy="auto"'
+                )
+            elif (
+                plan.term.delegated
+                and plan.chain is not None
+                and (plan.chain.steps[-1].table is table)
+            ):
+                why = "it delegates to the policy's own table"
+            else:
+                reasons = "; ".join(
+                    f"{name!r} {reason}" for name, reason in plan.unproven.items()
+                )
+                why = (
+                    "it can only be read through a view, when every table the "
+                    "path reads is proven, left out, or not reached, when an "
+                    "earlier table grants exactly the rest of the path, and "
+                    + (reasons or "no table grants exactly the rest of the path")
+                    + ". Declare on each table a permissive SELECT policy "
+                    "for every role that follows the rest of the path from "
+                    "it, such as from_column(<column>, condition_arg=...) on "
+                    "the last one"
+                )
+            raise self._error(
+                mapper,
+                f"the path reads {table.fullname!r}, the policy's own table, "
+                "under its policies, which Postgres rejects as infinite "
+                f"recursion: {why}; or write the policy with from_sqla",
+            )
+        return plans
+
     def _check_plans(self, mapper: orm.Mapper) -> list[list[_Plan]]:
         """The plans of each ``with_check`` policy.  They are written for
         the same command and table as this policy, so they see the writer
@@ -1923,7 +2046,7 @@ class _PathPolicy(policy.DeferredPolicy):
     def resolve_with_views(
         self, mapper: orm.Mapper
     ) -> tuple[policy.Policy, tuple[PathView | PrivilegeCheck, ...]]:
-        plans = self._plans(mapper)
+        plans = self._checked_plans(mapper)
         check_plans = self._check_plans(mapper)
         all_plans = [*plans, *(plan for group in check_plans for plan in group)]
         check = PrivilegeCheck.in_schema(
@@ -2001,7 +2124,7 @@ class _PathPolicy(policy.DeferredPolicy):
         # A view only reads tables under their policies if its owner does
         # not bypass them, and then Postgres rejects a cycle when the tables
         # are queried, so only the tables read directly count.
-        return self._read_tables(mapper, self._plans(mapper))
+        return self._read_tables(mapper, self._checked_plans(mapper))
 
     def check_referenced_tables(self, mapper: orm.Mapper) -> frozenset[str]:
         return self._read_tables(
@@ -2209,9 +2332,14 @@ class DelegatedPolicy(_PathPolicy):
                 return opaque
         if not terms:
             return opaque
+        own = typing.cast(sqlalchemy.Table, mapper.local_table)
         try:
             for term in terms:
-                _goal(mapper, term, self._error)
+                goal = _goal(mapper, term, self._error)
+                # An expanded path that reaches the policy's own table is
+                # not written: the one EXISTS over the path means the same.
+                if any(step.table is own for step in goal.chain.steps):
+                    return opaque
         except ValueError:
             return opaque
         return terms
