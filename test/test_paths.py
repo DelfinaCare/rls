@@ -1452,7 +1452,7 @@ def _same_name_models() -> typing.Any:
 
     class Mirror(Base):
         __tablename__ = "practice"
-        __table_args__: typing.ClassVar[dict[str, str]] = {"schema": "other"}
+        __table_args__ = ({"schema": "other"},)
         id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
         owner_id = sqlalchemy.Column(sqlalchemy.Integer)
         mirror_id = sqlalchemy.Column(sqlalchemy.Integer)

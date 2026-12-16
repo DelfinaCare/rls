@@ -482,7 +482,7 @@ class PatientSideTests(unittest.TestCase):
 
 def _peer_reference(
     context: path_models.Context, bypass: bool
-) -> dict[str, list[tuple[int, ...]]]:
+) -> dict[str, list[tuple[typing.Any, ...]]]:
     """What the peer paths of ``Options(peers=True)`` mean, computed from
     ``ROWS``: they cannot be compared with ``inline``, which would read
     provider_practice from its own policy."""
@@ -527,6 +527,10 @@ class PeerPathTests(unittest.TestCase):
     """Providers see the providers and memberships of their practices:
     paths that read provider_practice twice, or from its own policy, read
     it through views."""
+
+    Base: typing.ClassVar[typing.Any]
+    observed: typing.ClassVar[dict[str, typing.Any]]
+    reference: typing.ClassVar[dict[str, typing.Any]]
 
     @classmethod
     def setUpClass(cls) -> None:
