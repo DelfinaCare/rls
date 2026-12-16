@@ -1,6 +1,7 @@
 """Conditions on the rows of a path (``Step``) and ``Policy.from_row``: how
 they are declared, validated, written and used in proofs."""
 
+import decimal
 import typing
 import unittest
 
@@ -1081,6 +1082,16 @@ def _events(where: typing.Any, args: typing.Any = ()) -> typing.Any:
         score = sqlalchemy.Column(sqlalchemy.Float)
         name = sqlalchemy.Column(sqlalchemy.String)
         payload = sqlalchemy.Column(sqlalchemy.LargeBinary)
+        # Text elsewhere, bytea on Postgres.
+        blob = sqlalchemy.Column(
+            sqlalchemy.String().with_variant(sqlalchemy.LargeBinary(), "postgresql")
+        )
+        amounts: sqlalchemy.Column[typing.Any] = sqlalchemy.Column(
+            sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Numeric)
+        )
+        scores: sqlalchemy.Column[typing.Any] = sqlalchemy.Column(
+            sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Float)
+        )
         __rls_policies__: typing.ClassVar[list[typing.Any]] = [
             policy.Policy.from_row(where=where, condition_args=list(args))
         ]
@@ -1118,6 +1129,22 @@ class TestConversions(unittest.TestCase):
                 lambda Event, scores: Event.amount == sqlalchemy.any_(scores),
                 [self._SCORES],
             ),
+            # Arrays convert element by element.
+            (lambda Event: f.greatest(Event.amounts, Event.scores).is_not(None), ()),
+            # nullif(integer, float) is a float, and a literal's type flows
+            # into the function results it is an argument of.
+            (
+                lambda Event: (
+                    f.coalesce(f.nullif(Event.id, Event.score), Event.amount) > 0
+                ),
+                (),
+            ),
+            (
+                lambda Event: (
+                    f.nullif(decimal.Decimal("1e600"), Event.amount) == Event.score
+                ),
+                (),
+            ),
         ]:
             with self.subTest():
                 Base = _events(where, args)
@@ -1126,9 +1153,18 @@ class TestConversions(unittest.TestCase):
 
     def test_like_is_on_text(self) -> None:
         # bytea LIKE decodes the pattern's escapes: 'x\\\\' ends in one.
-        Base = _events(lambda Event: Event.payload.like("x\\\\"))
-        with self.assertRaisesRegex(ValueError, "which is not text"):
-            policy.resolved_policies(Base.metadata)
+        for where in (
+            lambda Event: Event.payload.like("x\\\\"),
+            # The Postgres variant is bytea.
+            lambda Event: Event.blob.like("x\\\\"),
+            # btrim(bytea, bytea) is bytea.
+            lambda Event: sql.func.btrim(Event.payload, "z").like("x\\\\"),
+            lambda Event: Event.blob + "x" == "y",
+        ):
+            with self.subTest():
+                Base = _events(where)
+                with self.assertRaisesRegex(ValueError, "bytea"):
+                    policy.resolved_policies(Base.metadata)
 
     def test_allowed(self) -> None:
         f = sql.func
@@ -1151,6 +1187,10 @@ class TestConversions(unittest.TestCase):
             ),
             # A literal takes the other operand's type.
             (lambda Event: Event.score == 1.5, "events.score = 1.5"),
+            (
+                lambda Event: f.greatest(Event.score, 1.5) > 0,
+                "greatest(events.score, 1.5) > 0",
+            ),
             (
                 lambda Event: f.coalesce(Event.name, "none") == "x",
                 "coalesce(events.name, 'none') = 'x'",

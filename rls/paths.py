@@ -88,6 +88,7 @@ import warnings
 import sqlalchemy
 from sqlalchemy import orm
 from sqlalchemy import sql
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.sql import elements
 from sqlalchemy.sql import operators
 from sqlalchemy.sql import sqltypes
@@ -503,16 +504,28 @@ _FUNCTION_KINDS = {
     "now": "timestamptz",
     **dict.fromkeys(_TEXT_FUNCTIONS, "text"),
 }
+# Text functions that Postgres also has for bytea (btrim(bytea, bytea)
+# returns bytea): their arguments must be text.
+_TEXT_ARGUMENT_FUNCTIONS = _TEXT_FUNCTIONS - {"concat"}
 # Functions whose arguments Postgres converts to one type.
 _UNIFYING_FUNCTIONS = frozenset({"coalesce", "greatest", "least"})
-# Kinds that one such function may mix: converting an integer to numeric or
-# float never fails.  Other conversions can, for some values (numeric to
-# float overflows, as does a date or timestamp to a timestamp with time
-# zone near the end of their ranges), so they may not be mixed.
+# Kinds that may be converted to one type, or compared, without a
+# conversion that fails for some values: an integer converts to numeric or
+# float without failing.  Numeric to float overflows, as do a date or a
+# timestamp to a timestamp with time zone near the end of their ranges.
 _UNIFIABLE_KINDS = (
     frozenset({"integer", "numeric"}),
     frozenset({"integer", "float"}),
 )
+# Kinds that Postgres compares with each other: without converting them
+# (dates and timestamps, the integer types), or by a conversion that never
+# fails.
+_COMPARABLE_KINDS = (
+    *_UNIFIABLE_KINDS,
+    frozenset({"date", "timestamp", "timestamptz"}),
+    frozenset({"time", "timetz"}),
+)
+_POSTGRES = postgresql.dialect()
 _LITERAL_TYPES = (
     str,
     int,
@@ -671,11 +684,23 @@ def _constant_values(
 
 
 def _type_kind(type_: typing.Any) -> str | None:
-    """The kind of a SQLAlchemy type (see ``_Where.kind``)."""
-    while isinstance(type_, sqltypes.TypeDecorator):
-        type_ = type_.impl_instance
+    """The kind of a SQLAlchemy type as Postgres sees it (see
+    ``_Where.kind``): its Postgres variant, a TypeDecorator's
+    implementation, and an array's element kind."""
+    for _ in range(100):
+        variant = getattr(type_, "_variant_mapping", {}).get("postgresql")
+        if variant is not None:
+            type_ = variant
+        elif isinstance(type_, sqltypes.TypeDecorator):
+            type_ = type_.load_dialect_impl(_POSTGRES)
+        else:
+            break
     if isinstance(type_, sqltypes.NullType):
         return None
+    if isinstance(type_, sqltypes.ARRAY):
+        return f"array of {_type_kind(type_.item_type)}"
+    if isinstance(type_, sqltypes.LargeBinary):
+        return "bytea"
     if isinstance(type_, sqltypes.Boolean):
         return "boolean"
     if isinstance(type_, sqltypes.Integer):
@@ -694,7 +719,35 @@ def _type_kind(type_: typing.Any) -> str | None:
         return "date"
     if isinstance(type_, sqltypes.Time):
         return "timetz" if type_.timezone else "time"
+    if isinstance(type_, sqltypes.Uuid):
+        return "uuid"
+    if isinstance(type_, sqltypes.Interval):
+        return "interval"
     return type(type_).__name__
+
+
+def _literal_kind(value: typing.Any) -> str | None:
+    """The kind Postgres gives a literal: numbers are typed, while strings
+    (dates and enum members are written as strings) and NULL take the
+    other operand's type."""
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, (float, decimal.Decimal)):
+        return "numeric"
+    return None
+
+
+def _common_kind(kinds: set[str]) -> str | None:
+    """The kind Postgres converts ``kinds`` to, if none fails."""
+    if len(kinds) <= 1:
+        return next(iter(kinds), None)
+    if kinds <= {"integer", "numeric"}:
+        return "numeric"
+    if kinds <= {"integer", "float"}:
+        return "float"
+    return None
 
 
 @dataclasses.dataclass
@@ -824,7 +877,7 @@ class _Where:
                     # bytea LIKE decodes the pattern's escapes first, so
                     # the check of its trailing escape would not hold.
                     self.reject(
-                        element, f"LIKE on {element.left.type!r}, which is not text"
+                        element, f"LIKE on {self.kind(element.left)}, which is not text"
                     )
                 self.pattern(element)
                 self.boolean(element)
@@ -876,23 +929,30 @@ class _Where:
                 self.unify(element, arguments)
             elif name == "nullif" and len(arguments) == 2:
                 self.compared(element, arguments[0], arguments[1])
+            elif name in _TEXT_ARGUMENT_FUNCTIONS:
+                for argument in arguments:
+                    if self.kind(argument) not in ("text", None):
+                        self.reject(element, f"{name}() of {self.kind(argument)}")
         else:
             self.reject(element, type(element).__name__)
 
-    def kind(self, element: typing.Any) -> str | None:
-        """What Postgres sees an operand as, by the conversions that can
-        fail on it, or None for a literal or NULL, whose type Postgres takes
-        from the other side (a conversion of a literal fails or not for
-        every row alike)."""
+    def kind(self, element: typing.Any, *, literal: bool = False) -> str | None:
+        """What Postgres sees an operand as, for the conversions that can
+        fail on it.  A literal is None, unless ``literal``: Postgres
+        converts a literal once, when it plans the statement, so whether
+        that fails does not depend on the row; but a literal's type is the
+        type of the function results it flows into, which are converted
+        row by row (nullif(1e600, amount) = score)."""
         while isinstance(element, elements.Grouping):
             element = element.element
-        if (
-            isinstance(element, (elements.BindParameter, elements.Null))
-            and id(element) not in self.args
-        ):
+        if id(element) in self.args:
+            return _type_kind(element.type)
+        if isinstance(element, elements.BindParameter):
+            return _literal_kind(element.value) if literal else None
+        if isinstance(element, elements.Null):
             return None
         if isinstance(element, (elements.True_, elements.False_)):
-            return "boolean"
+            return "boolean" if literal else None
         if isinstance(
             element, (elements.BinaryExpression, elements.ExpressionClauseList)
         ) and (element.operator is operators.concat_op):
@@ -901,14 +961,20 @@ class _Where:
             name = element.name.lower()
             if name in _FUNCTION_KINDS:
                 return _FUNCTION_KINDS[name]
-            kinds = {self.kind(a) for a in element.clauses.clauses} - {None}
-            if name == "nullif":
-                return self.kind(next(iter(element.clauses.clauses)))
-            if kinds == {"integer", "numeric"}:
-                return "numeric"
-            if kinds == {"integer", "float"}:
-                return "float"
-            return next(iter(kinds)) if len(kinds) == 1 else None
+            kinds = [self.kind(a, literal=True) for a in element.clauses.clauses]
+            if name == "nullif" and len(kinds) == 2:
+                # Converted like the operands of =: an integer compared
+                # with a numeric or a float is converted to it.
+                first, second = kinds
+                if first is None or second is None:
+                    return first or second
+                both = {first, second}
+                return (
+                    _common_kind(both)
+                    if both <= {"integer", "numeric", "float"}
+                    else first
+                )
+            return _common_kind({k for k in kinds if k is not None})
         return _type_kind(element.type)
 
     def unify(self, element: typing.Any, arguments: list[typing.Any]) -> None:
@@ -928,20 +994,22 @@ class _Where:
     def compared(
         self, element: typing.Any, left: typing.Any, right: typing.Any
     ) -> None:
-        """Two operands of a comparison.  Postgres compares the integer
-        types, and dates and timestamps, with each other without converting
-        them, but converts a numeric compared with a float to float, which
-        overflows for some values."""
+        """Two operands of a comparison: of the same kind, or of kinds that
+        Postgres compares without a conversion that fails for some values
+        (a numeric compared with a float is converted to float)."""
         self.compared_kinds(element, self.kind(left), self.kind(right))
 
     def compared_kinds(
         self, element: typing.Any, left: str | None, right: str | None
     ) -> None:
-        if {left, right} == {"numeric", "float"}:
+        if left is None or right is None or left == right:
+            return
+        if not any({left, right} <= ok for ok in _COMPARABLE_KINDS):
             self.reject(
                 element,
-                "a comparison of a numeric with a float, which Postgres "
-                "converts to float, overflowing for some values",
+                f"a comparison of {left} with {right}, which Postgres converts "
+                "to one type, or cannot compare (a numeric compared with a "
+                "float is converted to float, overflowing for some values)",
             )
 
     @staticmethod
@@ -988,22 +1056,9 @@ class _Where:
         """An operand of ``||``, which must be text: Postgres concatenates
         arrays too, and raises on arrays of different shapes."""
         self.operand(element)
-        inner: typing.Any = element
-        while isinstance(inner, elements.Grouping):
-            inner = inner.element
-        if isinstance(inner.type, sqltypes.String):
-            return
-        if (
-            isinstance(inner, elements.BinaryExpression | elements.ExpressionClauseList)
-            and inner.operator is operators.concat_op
-        ):
-            return  # its parts were checked
-        if (
-            isinstance(inner, sql.functions.FunctionElement)
-            and inner.name.lower() in _TEXT_FUNCTIONS
-        ):
-            return
-        self.reject(element, f"|| of {inner.type!r}, which is not text")
+        kind = self.kind(element, literal=True)
+        if kind not in ("text", None):
+            self.reject(element, f"|| of {kind}, which is not text")
 
     def pattern(self, element: elements.BinaryExpression) -> None:
         """The pattern of ``LIKE``: a string literal that does not end in

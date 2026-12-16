@@ -785,6 +785,7 @@ class ExtremeValueTests(unittest.TestCase):
             lambda Event: Event.amount == Event.id,
             lambda Event: f.greatest(Event.amount, Event.id) > 0,
             lambda Event: f.greatest(Event.score, Event.id) > 0,
+            lambda Event: f.greatest(Event.score, 1.5) > 0,
         ]
         admin, _ = _new_database()
         self.addCleanup(admin.dispose)
@@ -792,11 +793,11 @@ class ExtremeValueTests(unittest.TestCase):
             connection.execute(
                 sqlalchemy.text(
                     "CREATE TABLE events (id int, day date, at timestamp, "
-                    "at_tz timestamptz, amount numeric, score float8, name text, "
-                    "payload bytea);"
+                    "at_tz timestamptz, amount numeric, score float8, name text, blob bytea, "
+                    "payload bytea, amounts numeric[], scores float8[]);"
                     "INSERT INTO events VALUES (1, '400000-01-01', "
                     "'294276-12-31 23:00', '294276-12-30 23:00+00', "
-                    "1e300::numeric * 1e300, 1e308, 'a', 'xx')"
+                    "1e300::numeric * 1e300, 1e308, 'a', 'xx', 'xx', NULL, NULL)"
                 )
             )
         for where in wheres:
