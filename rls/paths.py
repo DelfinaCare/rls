@@ -883,10 +883,30 @@ class _Where:
             escape = "\\"
         if not isinstance(escape, str) or len(escape) > 1:
             self.reject(element, "an escape that is not one character")
-        if escape:
-            trailing = len(pattern.value) - len(pattern.value.rstrip(escape))
-            if trailing % 2:
-                self.reject(element, "a LIKE pattern that ends in its escape character")
+        if not escape:
+            return
+        # The pattern as Postgres sees it: autoescape escapes the literal,
+        # and startswith, endswith and contains add '%' around it, which
+        # may be the escape character itself (escape="%").
+        value = pattern.value
+        if element.modifiers.get("autoescape"):
+            value = (
+                value.replace(escape, escape * 2)
+                .replace("%", escape + "%")
+                .replace("_", escape + "_")
+            )
+        name = element.operator.__name__
+        if "startswith" in name or "contains" in name:
+            value += "%"
+        if "endswith" in name or "contains" in name:
+            value = "%" + value
+        trailing = len(value) - len(value.rstrip(escape))
+        if trailing % 2:
+            self.reject(
+                element,
+                "a LIKE pattern that ends in its escape character (with the "
+                "'%' that startswith and contains add)",
+            )
 
     def column(self, element: sqlalchemy.Column) -> None:
         if element.table is not self.table:

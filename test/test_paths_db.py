@@ -793,6 +793,9 @@ class WhereExpressionTests(unittest.TestCase):
         "not ilike a literal": lambda Author, role: (
             ~Author.role.ilike("a%") & _uses(role)
         ),
+        "startswith with a non-default escape": lambda Author, role: (
+            Author.role.startswith("a#_", escape="#") & _uses(role)
+        ),
         "endswith a backslash, escaped": lambda Author, role: (
             Author.role.endswith("\\", autoescape=True) & _uses(role)
         ),
@@ -880,12 +883,13 @@ class WhereExpressionTests(unittest.TestCase):
                 connection.execute(author_policy.render_policy("authors"))
             for setting, value in sessions:
                 with self.subTest(label, setting=setting):
-                    self.assertEqual(
-                        self._seen(app, arg, setting),
-                        self._selected(
-                            admin, Author, where, sqlalchemy.literal(value, arg.type)
-                        ),
+                    selected = self._selected(
+                        admin, Author, where, sqlalchemy.literal(value, arg.type)
                     )
+                    # An allowed expression never raises, so the same error
+                    # on both sides would not do.
+                    self.assertIsInstance(selected, list)
+                    self.assertEqual(self._seen(app, arg, setting), selected)
 
     @staticmethod
     def _selected(

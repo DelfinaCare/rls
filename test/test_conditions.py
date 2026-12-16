@@ -362,6 +362,10 @@ class TestExpressions(unittest.TestCase):
             lambda Author: Author.role.ilike("x\\\\\\"),
             lambda Author: Author.role.endswith("x\\"),
             lambda Author: Author.role.like("x/", escape="/"),
+            # The '%' that startswith and contains add is the escape.
+            lambda Author: Author.role.startswith("x", escape="%"),
+            lambda Author: Author.role.contains("a", escape="%"),
+            lambda Author: Author.role.istartswith("", escape="%"),
         ):
             with self.subTest():
                 self._assert_raises("ends in its escape character", where)
@@ -377,6 +381,10 @@ class TestExpressions(unittest.TestCase):
         self.assertEqual(
             self._expr(lambda Author: Author.role.like("x\\", escape="")),
             "authors.role LIKE 'x\\' ESCAPE ''",
+        )
+        self.assertEqual(
+            self._expr(lambda Author: Author.role.startswith("x#_", escape="#")),
+            "(authors.role LIKE 'x#_' || '%' ESCAPE '#')",
         )
         self.assertEqual(
             self._expr(lambda Author: Author.role.endswith("x/", autoescape=True)),
