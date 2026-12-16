@@ -106,6 +106,9 @@ def sessions(patients: int) -> dict[str, dict[str, typing.Any]]:
         # at practice 3.
         "guide": {"settings": {"provider_id": 3}, "note": 1, "patient": 1},
         "bypass": {"settings": {"bypass_rls": "true"}, "note": 1, "patient": 1},
+        # Sets no context value, so it can access nothing: the path policies
+        # skip their terms without evaluating them.
+        "no context": {"settings": {}, "note": 1, "patient": 1, "denied": True},
     }
 
 
@@ -234,8 +237,11 @@ def main(argv: list[str]) -> None:
                         )
                         cells.append(f"{plan:.2f} + {run:.2f}")
                         results.append(rows)
-                    if query_name != "count notes" and not results[0]:
-                        raise AssertionError(f"{label} cannot {query_name}")
+                    denied = session.get("denied", False)
+                    if query_name != "count notes" and bool(results[0]) == denied:
+                        raise AssertionError(
+                            f"{label} {'can' if denied else 'cannot'} {query_name}"
+                        )
                     if any(result != results[0] for result in results):
                         raise AssertionError(
                             f"{label}, {query_name}: the variants return "

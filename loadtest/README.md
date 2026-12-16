@@ -6,6 +6,8 @@ the same rule), the [number of policies](#number-of-policies) (how the
 cost grows with the number of policies, chain depth and tables) and
 [path policies](#path-policies) (`Policy.from_column` and
 `Policy.delegated_access` written inline or with `strategy="auto"`).
+[Unset context values](#unset-context-values) uses the last two to measure
+the check in front of each term that reads context values.
 
 # Relationship policies
 
@@ -999,3 +1001,77 @@ Median planning time in ms.
   the article's check from the account's tags rather than from the
   article's links, afresh for each call after each write's `VACUUM`.
   Reads are unaffected.
+
+# Unset context values
+
+The terms of `from_column`, `from_row` and `delegated_access` policies that
+read context values are written behind a check that the session sets at
+least one of them (except plain comparisons with the value), so a session
+without them skips the term's subqueries (see the
+[README](../README.md#what-they-mean)). Two options measure it:
+`policy_count.py --no-account` runs the chain as a session that sets no
+account, and `path_policies.py` has a `no context` session.
+
+```bash
+python -m loadtest.policy_count --parts chain --no-account
+python -m loadtest.policy_count --parts chain
+python -m loadtest.path_policies --patients 1000 10000
+```
+
+## Results
+
+PostgreSQL 18.7, 4 vCPUs in a cloud container, JIT off. Each test was run
+twice for `main` before the check and twice with it, interleaved; the
+tables give the mean of the two runs, `before → after`. Runs of the same
+code differ by up to 15–30% on this machine, so smaller differences are
+noise.
+
+### Chain, as a session without an account
+
+Median ms. `count` is `SELECT count(*) FROM level_<depth>`; `point,
+planning` the planning time of a point read.
+
+| depth | count: path_auto | count: restricted_auto | count: path_inline | count: restricted_inline | point, planning: path_auto | point, planning: restricted_auto | point, planning: path_inline | point, planning: restricted_inline |
+|---|---|---|---|---|---|---|---|---|
+| 2 | 9.04 → 7.56 | 9.21 → 7.80 | 7.88 → 6.81 | 7.44 → 6.89 | 0.33 → 0.36 | 0.33 → 0.39 | 0.43 → 0.43 | 0.47 → 0.50 |
+| 4 | 9.21 → 10.16 | 26.02 → 8.50 | 8.68 → 7.26 | 7.98 → 7.79 | 0.93 → 0.95 | 1.08 → 1.22 | 4.29 → 4.42 | 3.83 → 4.45 |
+| 6 | 10.45 → 9.32 | 47.96 → 10.29 | 13.91 → 13.89 | 13.77 → 15.35 | 5.15 → 5.17 | 5.17 → 5.88 | 46.24 → 50.12 | 44.75 → 48.58 |
+| 8 | 10.74 → 9.96 | 73.06 → 12.98 | 165 → 192 | 154 → 203 | 53.33 → 53.69 | 22.12 → 25.85 | 446 → 524 | 437 → 498 |
+
+### Chain, as account 1
+
+| depth | count: path_auto | count: restricted_auto | count: path_inline | count: restricted_inline | point, planning: path_auto | point, planning: restricted_auto | point, planning: path_inline | point, planning: restricted_inline |
+|---|---|---|---|---|---|---|---|---|
+| 2 | 15.52 → 17.90 | 15.46 → 18.76 | 15.78 → 17.38 | 14.56 → 17.59 | 0.33 → 0.33 | 0.35 → 0.33 | 0.49 → 0.52 | 0.42 → 0.42 |
+| 4 | 19.35 → 21.95 | 54.69 → 63.53 | 23.16 → 22.99 | 21.56 → 22.54 | 0.84 → 1.00 | 1.07 → 1.46 | 4.28 → 4.78 | 4.22 → 5.28 |
+| 6 | 21.81 → 21.69 | 104 → 104 | 39.64 → 48.23 | 43.42 → 47.91 | 5.80 → 4.79 | 5.21 → 6.85 | 45.03 → 49.91 | 43.94 → 48.16 |
+| 8 | 22.01 → 25.43 | 150 → 158 | 341 → 431 | 334 → 444 | 56.17 → 52.30 | 23.36 → 22.59 | 442 → 490 | 441 → 490 |
+
+### Path policies
+
+Every cell of `path_policies.py` (planning + execution, every session and
+query, 1000 and 10000 patients), as the geometric mean of after / before:
+
+| patients | inline | auto | auto_via | auto_delegated | auto_delegated_row |
+|---|---|---|---|---|---|
+| 1000 | 1.10 | 0.96 | 1.02 | 0.97 | 0.99 |
+| 10000 | 1.06 | 1.01 | 1.00 | 1.04 | 0.99 |
+
+## Findings
+
+- **A session without the value skips the subqueries it cannot pass.**
+  Counting `level_8` with the one-step `EXISTS` (`restricted_auto`) takes
+  13 ms instead of 73 ms, and `level_4` 8.5 ms instead of 26 ms: the
+  `EXISTS` is no longer run for every row. Terms written through a view
+  were already cheap without the value (an index probe that finds no
+  key), and gain nothing measurable.
+- **Sessions that set the value pay nothing measurable with `auto`**: the
+  check is one scalar subquery, evaluated once per statement, and the
+  `auto` times are within the noise of `main`, for the chain and for every
+  path policy session.
+- **`inline` plans about 10% slower.** Each policy that Postgres expands
+  under an inline subquery carries its own check, so the tree it plans
+  grows: at depth 8 a point read plans in 490 ms instead of 442 ms.
+  Writing the check in front of plain comparisons too (`note.patient_id =
+  <patient_id>`, which have nothing to skip) cost twice that, so they have
+  none.

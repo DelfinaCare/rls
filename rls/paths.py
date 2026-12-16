@@ -80,6 +80,14 @@ The tables a policy no longer reads itself are not checked for the
 privileges of the role running the statement, so the policy (and the view)
 calls a function that raises the error the inline subquery would (see
 ``PrivilegeCheck``).
+
+Whatever the strategy, a term that reads context values is written behind
+a check that the session sets at least one of them
+(``policy.any_condition_arg_set``), after its privilege checks, unless it
+is a comparison with the value, which needs none: a context
+value that is not set is assumed to grant nothing, so a session without it
+skips the term and its subqueries.  This changes the meaning of a ``where``
+that holds for a ``NULL`` value (see the README).
 """
 
 import contextvars
@@ -2348,7 +2356,28 @@ def _expression(
     checks = [
         check.call(table, columns) for table, columns in _read_columns(plan.unread)
     ]
-    parts = [*checks, *outer, *([expression] if expression is not None else [])]
+    # A term that reads context values grants nothing when the session sets
+    # none of them (null context values are assumed to grant nothing; see
+    # the README), so it is skipped before its conditions and subqueries.
+    # It comes after the privilege checks, which raise whatever the context.
+    # A comparison with the value has nothing to skip, and grants nothing
+    # without the value anyway: the guard would only add to its plan.
+    guard = (
+        None
+        if plan.kind is _Kind.compare and condition_arg is not None
+        else policy.any_condition_arg_set(
+            [
+                *([plan.term.condition_arg] if plan.term.condition_arg else []),
+                *plan.term.condition_args(),
+            ]
+        )
+    )
+    parts = [
+        *checks,
+        *([guard] if guard is not None else []),
+        *outer,
+        *([expression] if expression is not None else []),
+    ]
     assert parts, "a plan writes at least one condition"
     if len(parts) == 1:
         return parts[0]
