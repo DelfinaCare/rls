@@ -550,6 +550,205 @@ class PatientSideTests(unittest.TestCase):
             sess.execute(sqlalchemy.select(Base.metadata.tables["provider"])).all()
 
 
+class SameNameTests(unittest.TestCase):
+    """A table that a policy's subquery reads, named like the policy's
+    table in another schema, is not taken for the row being checked.
+
+    Policies refer to that row as ``<table>.<column>``, which Postgres
+    resolves to the innermost table of that name, so each case below
+    granted every row (or none) before such tables were aliased."""
+
+    _OWNER = path_models.PROVIDER
+
+    def _visible(self, Base: typing.Any, rows: list[str], query: str) -> list[int]:
+        """The rows ``query`` returns to a session whose provider_id is 7."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", paths.PathPolicyWarning)
+            policy.resolved_policies(Base.metadata)
+        admin, app = _new_database()
+        self.addCleanup(admin.dispose)
+        self.addCleanup(app.dispose)
+        with admin.begin() as connection:
+            for schema in ("archive", "catalog"):
+                connection.execute(
+                    sqlalchemy.text(
+                        f"CREATE SCHEMA {schema}; GRANT USAGE ON SCHEMA {schema} "
+                        f"TO {_APP}"
+                    )
+                )
+            Base.metadata.create_all(connection)
+            create_policies.create_policies_no_commit(Base, connection)
+            for statement in rows:
+                connection.execute(sqlalchemy.text(statement))
+            connection.execute(
+                sqlalchemy.text(
+                    "GRANT SELECT ON ALL TABLES IN SCHEMA public, archive, catalog "
+                    f"TO {_APP}"
+                )
+            )
+        context = path_models.Context(provider_id=7)
+        with session.RlsSession(context=context, bind=app) as sess:
+            return list(sess.execute(sqlalchemy.text(query)).scalars())
+
+    def test_path(self) -> None:
+        for strategy in ("auto", "inline"):
+            with self.subTest(strategy=strategy):
+
+                class Base(orm.DeclarativeBase):
+                    pass
+
+                register.base_wrapper(Base, context_model=path_models.Context)
+
+                class Patient(Base):
+                    __tablename__ = "patient"
+                    id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+                    archived = orm.relationship("ArchivedNote", viewonly=True)
+                    # Not a path: patient is read under its policies.
+                    __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                        policy.Policy.from_sqla(
+                            expr=sqlalchemy.true,
+                            condition_args=[],
+                            cmd=policy.Command.select,
+                        )
+                    ]
+
+                class ArchivedNote(Base):
+                    __tablename__ = "note"
+                    __table_args__ = ({"schema": "archive"},)
+                    id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+                    patient_id = sqlalchemy.Column(
+                        sqlalchemy.Integer, sqlalchemy.ForeignKey("patient.id")
+                    )
+                    owner = sqlalchemy.Column(sqlalchemy.Integer)
+                    __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                        policy.Policy.from_column("owner", condition_arg=self._OWNER)
+                    ]
+
+                class Note(Base):
+                    __tablename__ = "note"
+                    id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+                    patient_id = sqlalchemy.Column(
+                        sqlalchemy.Integer, sqlalchemy.ForeignKey("patient.id")
+                    )
+                    patient = orm.relationship(Patient, viewonly=True)
+                    # The notes of patients with an archived note of the owner.
+                    __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                        policy.Policy.from_column(
+                            "patient",
+                            "archived",
+                            "owner",
+                            condition_arg=self._OWNER,
+                            strategy=strategy,
+                        )
+                    ]
+
+                Base.models = (Patient, ArchivedNote, Note)
+                visible = self._visible(
+                    Base,
+                    [
+                        "INSERT INTO patient VALUES (1), (2)",
+                        "INSERT INTO archive.note VALUES (1, 2, 7)",
+                        "INSERT INTO note VALUES (10, 1), (20, 2)",
+                    ],
+                    "SELECT id FROM note ORDER BY id",
+                )
+                self.assertEqual(visible, [20])
+
+    def test_relationship(self) -> None:
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base, context_model=path_models.Context)
+
+        class Note(Base):
+            __tablename__ = "note"
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            archived = orm.relationship("ArchivedNote", viewonly=True)
+            # One EXISTS over the relationship: the related table's policy is
+            # not a path, so the delegation is not expanded.
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                policy.Policy.delegated_access("archived")
+            ]
+
+        class ArchivedNote(Base):
+            __tablename__ = "note"
+            __table_args__ = ({"schema": "archive"},)
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            note_id = sqlalchemy.Column(
+                sqlalchemy.Integer, sqlalchemy.ForeignKey("note.id")
+            )
+            owner = sqlalchemy.Column(sqlalchemy.Integer)
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                policy.Policy.from_sqla(
+                    expr=lambda owner: sqlalchemy.column("owner") == owner,
+                    condition_args=[self._OWNER],
+                    cmd=policy.Command.all,
+                )
+            ]
+
+        Base.models = (Note, ArchivedNote)
+        visible = self._visible(
+            Base,
+            [
+                "INSERT INTO note VALUES (10), (20)",
+                # Its id equals its note_id, which is all the captured
+                # reference compared.
+                "INSERT INTO archive.note VALUES (20, 20, 7)",
+            ],
+            "SELECT id FROM note ORDER BY id",
+        )
+        self.assertEqual(visible, [20])
+
+    def test_link_policies(self) -> None:
+        class Base(orm.DeclarativeBase):
+            pass
+
+        register.base_wrapper(Base, context_model=path_models.Context)
+        links = sqlalchemy.Table(
+            "tags",
+            Base.metadata,
+            sqlalchemy.Column(
+                "book_id", sqlalchemy.ForeignKey("books.id"), primary_key=True
+            ),
+            sqlalchemy.Column(
+                "tag_id", sqlalchemy.ForeignKey("catalog.tags.id"), primary_key=True
+            ),
+        )
+
+        class Book(Base):
+            __tablename__ = "books"
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            tags = orm.relationship("Tag", secondary=links)
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                policy.Policy.delegated_access("tags", link_policies=True)
+            ]
+
+        class Tag(Base):
+            __tablename__ = "tags"
+            __table_args__ = ({"schema": "catalog"},)
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            # Named like the link's column, which the captured reference
+            # then reads.
+            tag_id = sqlalchemy.Column(sqlalchemy.Integer)
+            owner = sqlalchemy.Column(sqlalchemy.Integer)
+            __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                policy.Policy.from_column("owner", condition_arg=self._OWNER)
+            ]
+
+        Base.models = (Book, Tag)
+        visible = self._visible(
+            Base,
+            [
+                "INSERT INTO books VALUES (1), (2)",
+                "INSERT INTO catalog.tags VALUES (1, 1, 7), (2, 2, 8)",
+                "INSERT INTO tags VALUES (1, 1), (2, 2)",
+            ],
+            "SELECT book_id FROM tags ORDER BY book_id",
+        )
+        # Only the link to tag 1, which the session can see.
+        self.assertEqual(visible, [1])
+
+
 class CreatePoliciesTests(unittest.TestCase):
     def test_a_view_of_another_schema_on_the_search_path_is_not_used(self) -> None:
         with warnings.catch_warnings():

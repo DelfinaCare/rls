@@ -1780,12 +1780,7 @@ def _expression(
             view = sql.table(
                 plan.view.name, sql.column("path_key"), schema=plan.view.schemaname
             )
-            expression = (
-                sqlalchemy.select(sql.literal_column("1"))
-                .select_from(view)
-                .where(view.c.path_key == start)
-                .exists()
-            )
+            expression = policy._policy_exists(table, view, view.c.path_key == start)
         else:
             # A one-step EXISTS, or inline: the tables of the chain with
             # their conditions; the end is compared with the value when
@@ -1799,12 +1794,7 @@ def _expression(
                     typing.cast(sqlalchemy.Column, steps[-1].out_col)
                     == _value(condition_arg)
                 )
-            expression = (
-                sqlalchemy.select(sql.literal_column("1"))
-                .select_from(_join(plan.chain))
-                .where(*conditions)
-                .exists()
-            )
+            expression = policy._policy_exists(table, _join(plan.chain), *conditions)
     checks = [
         check.call(table, columns) for table, columns in _read_columns(plan.unread)
     ]
