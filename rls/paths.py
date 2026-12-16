@@ -502,17 +502,24 @@ _FUNCTION_KINDS = {
     "now": "timestamptz",
     **dict.fromkeys(_TEXT_FUNCTIONS, "text"),
 }
-# Functions that take no arguments.
-_NO_ARGUMENT_FUNCTIONS = frozenset(
-    {
-        "current_date",
-        "current_time",
-        "current_timestamp",
-        "localtime",
-        "localtimestamp",
-        "now",
-    }
-)
+# How many arguments each function's built-ins take (at least, at most):
+# with others, it would be an overload that could do anything.
+_ARITIES: dict[str, tuple[int, int | None]] = {
+    **dict.fromkeys(
+        (
+            "current_date",
+            "current_time",
+            "current_timestamp",
+            "localtime",
+            "localtimestamp",
+            "now",
+        ),
+        (0, 0),
+    ),
+    **dict.fromkeys(("char_length", "length", "lower", "upper"), (1, 1)),
+    **dict.fromkeys(("btrim", "ltrim", "rtrim", "trim"), (1, 2)),
+    **dict.fromkeys(("coalesce", "concat"), (1, None)),
+}
 # Text functions that Postgres also has for bytea (btrim(bytea, bytea)
 # returns bytea): their arguments must be text.
 _TEXT_ARGUMENT_FUNCTIONS = _TEXT_FUNCTIONS - {"concat"}
@@ -711,10 +718,11 @@ def _constant_values(
     return left.name, literals
 
 
-def _type_kind(type_: typing.Any) -> str | None:
-    """The kind of a SQLAlchemy type as Postgres sees it (see
-    ``_Where.kind``): its Postgres variant, a TypeDecorator's
-    implementation, and an array's element kind."""
+def _postgres_types(type_: typing.Any) -> list[typing.Any]:
+    """A SQLAlchemy type, then what it stands for on Postgres in turn: its
+    Postgres variant, a TypeDecorator's implementation, a domain's
+    underlying type.  The last is the type Postgres sees."""
+    types = [type_]
     for _ in range(100):
         variant = getattr(type_, "_variant_mapping", {}).get("postgresql")
         if variant is not None:
@@ -725,6 +733,15 @@ def _type_kind(type_: typing.Any) -> str | None:
             type_ = type_.data_type
         else:
             break
+        types.append(type_)
+    return types
+
+
+def _type_kind(type_: typing.Any) -> str | None:
+    """The kind of a SQLAlchemy type as Postgres sees it (see
+    ``_Where.kind``): see ``_postgres_types``, and an array's element
+    kind."""
+    type_ = _postgres_types(type_)[-1]
     if isinstance(type_, sqltypes.NullType):
         return None
     if isinstance(type_, sqltypes.ARRAY):
@@ -927,7 +944,9 @@ class _Where:
                 self.operand(element.left)
                 for part in visitors.iterate(element):
                     type_ = getattr(part, "type", None)
-                    if getattr(type_, "collation", None):
+                    if any(
+                        getattr(t, "collation", None) for t in _postgres_types(type_)
+                    ):
                         # A nondeterministic collation makes ILIKE (and
                         # LIKE before Postgres 18) raise on every value
                         # but NULL.
@@ -988,9 +1007,10 @@ class _Where:
                 # which names some other function than the built-in.
                 self.reject(element, f"a call to a quoted {element.name}()")
             name = element.name.lower()
-            if name in _NO_ARGUMENT_FUNCTIONS and element.clauses.clauses:
-                # The built-ins take none: another overload could be anything.
-                self.reject(element, f"{name}() with arguments")
+            least, most = _ARITIES[name]
+            count = len(element.clauses.clauses)
+            if count < least or (most is not None and count > most):
+                self.reject(element, f"{name}() with {count} arguments")
             for argument in element.clauses.clauses:
                 self.operand(argument)
             arguments = list(element.clauses.clauses)

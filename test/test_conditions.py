@@ -1098,6 +1098,11 @@ def _events(where: typing.Any, args: typing.Any = ()) -> typing.Any:
             )
         )
         name_ci = sqlalchemy.Column(sqlalchemy.String(collation="ci"))
+        name_ci_pg = sqlalchemy.Column(
+            sqlalchemy.String().with_variant(
+                sqlalchemy.String(collation="ci"), "postgresql"
+            )
+        )
         amount_d: sqlalchemy.Column[typing.Any] = sqlalchemy.Column(
             sqlalchemy.dialects.postgresql.DOMAIN("amount_d", sqlalchemy.Numeric)
         )
@@ -1178,6 +1183,13 @@ class TestConversions(unittest.TestCase):
             # The built-in now() takes no arguments.
             (lambda Event: f.now(Event.id) > Event.at, ()),
             (lambda Event: f.current_date(Event.id) > Event.day, ()),
+            # Nor do other built-ins take other argument counts.
+            (
+                lambda Event: f.btrim(Event.name, Event.name, Event.name) == "x",
+                (),
+            ),
+            (lambda Event: f.lower(Event.name, Event.name) == "x", ()),
+            (lambda Event: f.concat() == "x", ()),
             # Domains are of their underlying types.
             (lambda Event: Event.amount_d == Event.score_d, ()),
             # Types Postgres cannot match compare with nothing.
@@ -1190,7 +1202,7 @@ class TestConversions(unittest.TestCase):
             with self.subTest():
                 Base = _events(where, args)
                 with self.assertRaisesRegex(
-                    ValueError, "fails|overflowing|a call to|a mix of|with arguments"
+                    ValueError, "fails|overflowing|a call to|a mix of|arguments"
                 ):
                     policy.resolved_policies(Base.metadata)
 
@@ -1215,6 +1227,10 @@ class TestConversions(unittest.TestCase):
         for where in (
             lambda Event: Event.name_ci.ilike("a"),
             lambda Event: sql.func.lower(Event.name_ci).like("a"),
+            # The Postgres variant has the collation.
+            lambda Event: Event.name_ci_pg.ilike(
+                sqlalchemy.literal("a", sqlalchemy.String)
+            ),
             lambda Event: Event.name.like(
                 sqlalchemy.literal("a", sqlalchemy.String(collation="ci"))
             ),
