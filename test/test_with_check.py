@@ -163,6 +163,26 @@ class TestSql(unittest.TestCase):
         mapper = Base.models[2].__mapper__
         self.assertEqual(declared.referenced_tables(mapper), {"authors", "users"})
 
+    def test_a_check_via_a_role_scoped_policy(self) -> None:
+        """A check applies to the outer policy's roles, so delegating
+        through a policy of those roles resolves."""
+        author_policy = policy.Policy.from_column(
+            "owner", "id", condition_arg=_OWNER, roles=["app"]
+        )
+        declared = policy.Policy.from_column(
+            "author_id",
+            condition_arg=_OWNER,
+            roles=["app"],
+            with_check=policy.Policy.delegated_access("author", via=author_policy),
+        )
+        Base = test_paths._library([declared], [author_policy])
+        (resolved,) = [
+            p
+            for p in policy.resolved_policies(Base.metadata)["books"]
+            if isinstance(p, policy.Policy)
+        ]
+        self.assertIn("authors", _check(resolved))
+
     def test_a_session_policy_with_a_check_is_not_shared(self) -> None:
         """Books' admin policy only lets admins write published books, so
         authors' admin policy grants more: it stays in the expansion."""

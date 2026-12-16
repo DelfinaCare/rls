@@ -1896,11 +1896,16 @@ class _PathPolicy(policy.DeferredPolicy):
         the same command and table as this policy, so they see the same
         writer: a session-only policy of the table (see ``_Writer``) lets
         the session write any row, so the same policy of a table a check
-        reads grants nothing more."""
+        reads grants nothing more.  They apply to this policy's roles, so
+        they are planned with them (a ``via=`` of a check must apply to
+        those roles)."""
         if not self.with_check:
             return []
         writer = _writer(self, mapper)
-        return [check._plans(mapper, writer) for check in self.with_check]
+        return [
+            check.model_copy(update={"roles": self.roles})._plans(mapper, writer)
+            for check in self.with_check
+        ]
 
     def resolve_with_views(
         self, mapper: orm.Mapper
