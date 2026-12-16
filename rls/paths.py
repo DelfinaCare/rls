@@ -827,6 +827,8 @@ class _Where:
             self.reject(
                 element, "ANY or ALL of something other than a column or condition_arg"
             )
+        if not isinstance(array.type, sqltypes.ARRAY):
+            self.reject(element, f"ANY or ALL of {array.type!r}, which is not an array")
 
     def members(self, element: typing.Any) -> None:
         """The right side of ``IN``: literals, or a list of operands."""

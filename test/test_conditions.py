@@ -450,6 +450,16 @@ class TestExpressions(unittest.TestCase):
                 )
             ),
         )
+        # Postgres rejects ANY of a scalar when the policy is created.
+        self._assert_raises(
+            "which is not an array",
+            lambda Author: Author.id == sqlalchemy.any_(Author.id),
+        )
+        self._assert_raises(
+            "which is not an array",
+            lambda Author, owner: Author.id == sqlalchemy.any_(owner),
+            [test_paths._OWNER],
+        )
 
     def test_between(self) -> None:
         self.assertEqual(
