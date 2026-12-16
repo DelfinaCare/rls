@@ -9,6 +9,7 @@ policies of their own.
 """
 
 import dataclasses
+import functools
 import typing
 
 import pydantic
@@ -51,9 +52,14 @@ class Options:
     # proven, but may still grant exactly the rest of the path.
     restrict_practices: bool = False
     # How notes declare access through their patient: "paths" (a
-    # from_column path per rule), "delegated" (delegated_access to patient)
-    # or "via" (delegated_access through each of patient's provider rules).
+    # from_column path per rule), "delegated" (delegated_access to patient),
+    # "via" (delegated_access through each of patient's provider rules) or
+    # "conditions" (paths with Step and from_row conditions).
     notes: str = "paths"
+    # The admin policies are written with from_row, so that the engine
+    # knows that they depend on the session only, and apply to every
+    # command, like the policies that read the tables they are on.
+    admin_row: bool = False
 
 
 EXTERNAL_PRACTICE_POLICY = "practice_hidden"
@@ -67,9 +73,21 @@ TABLES = (
 )
 
 
-def _admin(cmd: policy.Command = policy.Command.select) -> policy.Policy:
+def _admin(
+    cmd: policy.Command = policy.Command.select, row: bool = False
+) -> typing.Any:
     """Admins can read everything: a permissive policy that is not a path,
-    which does not keep a table from being proven."""
+    which does not keep a table from being proven.  Written with from_row,
+    the engine knows it depends on the session only, so it does not keep a
+    table that every table shares it with from granting exactly the rest of
+    a path either."""
+    if row:
+        return policy.Policy.from_row(
+            where=lambda _, provider_type: provider_type == "admin",
+            where_args=[PROVIDER_TYPE],
+            cmd=policy.Command.all,
+            name="admin",
+        )
     return policy.Policy.from_sqla(
         expr=lambda provider_type: provider_type == "admin",
         condition_args=[PROVIDER_TYPE],
@@ -84,14 +102,14 @@ def build(options: Options = Options()) -> typing.Any:
 
     register.base_wrapper(Base, context_model=Context)
 
-    def path(*names: str, **kw: typing.Any) -> policy.DeferredPolicy:
+    def path(*names: str | policy.Step, **kw: typing.Any) -> policy.DeferredPolicy:
         return policy.Policy.from_column(*names, strategy=options.strategy, **kw)
 
-    def delegate(*names: str, **kw: typing.Any) -> policy.DeferredPolicy:
+    def delegate(*names: str | policy.Step, **kw: typing.Any) -> policy.DeferredPolicy:
         return policy.Policy.delegated_access(*names, strategy=options.strategy, **kw)
 
-    def admin() -> list[policy.Policy]:
-        return [_admin()] if options.admin else []
+    def admin() -> list[typing.Any]:
+        return [_admin(row=options.admin_row)] if options.admin else []
 
     class Provider(Base):
         __tablename__ = "provider"
@@ -121,9 +139,13 @@ def build(options: Options = Options()) -> typing.Any:
         __tablename__ = "practice"
         __rls_mode__ = options.mode
         id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+        approved = sqlalchemy.Column(
+            sqlalchemy.Boolean, nullable=False, server_default=sql.true()
+        )
         providers = orm.relationship(
             "Provider", secondary="provider_practice", viewonly=True
         )
+        memberships = orm.relationship("ProviderPractice", viewonly=True)
         patients = orm.relationship(
             "Patient", secondary="patient_practice", viewonly=True
         )
@@ -217,23 +239,44 @@ def build(options: Options = Options()) -> typing.Any:
         practice_id = sqlalchemy.Column(
             sqlalchemy.Integer, sqlalchemy.ForeignKey("practice.id"), primary_key=True
         )
+        role = sqlalchemy.Column(sqlalchemy.String)
         provider = orm.relationship(Provider, viewonly=True)
         practice = orm.relationship(Practice, viewonly=True)
-        __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-            path("provider", "id", condition_arg=PROVIDER),
-            *admin(),
-        ] + (
+        __rls_policies__: typing.ClassVar[list[typing.Any]] = (
             [
-                path(
-                    "practice",
-                    "patients",
-                    "id",
-                    condition_arg=PATIENT,
-                    cmd=policy.Command.select,
-                )
+                path("provider", "id", condition_arg=PROVIDER),
+                *admin(),
             ]
-            if options.patient_side
-            else []
+            + (
+                # The same rows, as a comparison of the row's own column, which
+                # proves the paths that end at provider_practice.
+                [
+                    policy.Policy.from_row(
+                        where=lambda ProviderPractice, provider_id: (
+                            ProviderPractice.provider_id == provider_id
+                        ),
+                        where_args=[PROVIDER],
+                        cmd=policy.Command.select,
+                        strategy=options.strategy,
+                        name="own",
+                    )
+                ]
+                if options.notes == "conditions"
+                else []
+            )
+            + (
+                [
+                    path(
+                        "practice",
+                        "patients",
+                        "id",
+                        condition_arg=PATIENT,
+                        cmd=policy.Command.select,
+                    )
+                ]
+                if options.patient_side
+                else []
+            )
         )
 
     class Note(Base):
@@ -243,9 +286,94 @@ def build(options: Options = Options()) -> typing.Any:
         patient_id = sqlalchemy.Column(
             sqlalchemy.Integer, sqlalchemy.ForeignKey("patient.id")
         )
+        kind = sqlalchemy.Column(sqlalchemy.String)
         patient = orm.relationship(Patient)
         __rls_policies__: typing.ClassVar[list[typing.Any]]
-        if options.notes == "delegated":
+        if options.notes == "conditions":
+            row = functools.partial(policy.Policy.from_row, strategy=options.strategy)
+            __rls_policies__ = [
+                path("patient", "id", condition_arg=PATIENT, name="owner"),
+                # Lead providers of the patient's practices: a condition
+                # on the membership, then the provider compared by from_row.
+                row(
+                    "patient",
+                    "practice",
+                    policy.Step(
+                        "memberships",
+                        where=lambda ProviderPractice: ProviderPractice.role == "lead",
+                    ),
+                    "provider",
+                    where=lambda Provider, provider_id: Provider.id == provider_id,
+                    where_args=[PROVIDER],
+                    name="lead",
+                ),
+                # Members with a role, through the same tables as "lead".
+                row(
+                    "patient",
+                    "practice",
+                    policy.Step(
+                        "memberships",
+                        where=lambda ProviderPractice: ProviderPractice.role.in_(
+                            ["lead", "assistant"]
+                        ),
+                    ),
+                    "provider",
+                    where=lambda Provider, provider_id: Provider.id == provider_id,
+                    where_args=[PROVIDER],
+                    name="member",
+                ),
+                # The patient's own notes, unless archived: the comparison
+                # and a condition on the same row.
+                row(
+                    "patient",
+                    where=lambda Patient, patient_id: (
+                        (Patient.id == patient_id) & ~Patient.archived
+                    ),
+                    where_args=[PATIENT],
+                    name="active",
+                ),
+                # Providers of type "provider" at the patient's practices:
+                # a condition on the session only, in the middle of a path.
+                path(
+                    "patient",
+                    policy.Step(
+                        "practice",
+                        where=lambda _, provider_type: provider_type == "provider",
+                        where_args=[PROVIDER_TYPE],
+                    ),
+                    "providers",
+                    "id",
+                    condition_arg=PROVIDER,
+                    name="typed",
+                ),
+                # Providers of approved practices.
+                path(
+                    "patient",
+                    policy.Step("practice", where=lambda Practice: Practice.approved),
+                    "providers",
+                    "id",
+                    condition_arg=PROVIDER,
+                    name="approved",
+                ),
+                # The guide sees shared notes: a condition on the row itself.
+                path(
+                    policy.Step(where=lambda Note: Note.kind == "shared"),
+                    "patient",
+                    "guide",
+                    "id",
+                    condition_arg=PROVIDER,
+                    name="guide",
+                ),
+                # And so do the patient's providers, through delegation.
+                delegate(
+                    policy.Step(where=lambda Note: Note.kind == "shared"),
+                    "patient",
+                    via=Patient.by_practice,
+                    name="shared",
+                ),
+                *admin(),
+            ]
+        elif options.notes == "delegated":
             __rls_policies__ = [delegate("patient"), *admin()]
         elif options.notes == "via":
             __rls_policies__ = [
@@ -289,7 +417,8 @@ def external_policy_sql() -> str:
 ROWS: dict[str, list[dict[str, typing.Any]]] = {
     # Provider 4 works at no practice.
     "provider": [{"id": i} for i in range(1, 5)],
-    "practice": [{"id": i} for i in range(1, 4)],
+    # Practice 3 is not approved.
+    "practice": [{"id": 1}, {"id": 2}, {"id": 3, "approved": False}],
     # Patient 5 is archived; patients 6 and 7 are at no practice.
     "patient": [
         {"id": 1, "guide_id": 3},
@@ -305,11 +434,16 @@ ROWS: dict[str, list[dict[str, typing.Any]]] = {
         for a, p in [(1, 1), (2, 1), (3, 2), (4, 3), (5, 1)]
     ],
     "provider_practice": [
-        {"provider_id": a, "practice_id": p}
-        for a, p in [(1, 1), (1, 2), (2, 2), (3, 3)]
+        {"provider_id": a, "practice_id": p, "role": role}
+        for a, p, role in [
+            (1, 1, "lead"),
+            (1, 2, None),
+            (2, 2, "assistant"),
+            (3, 3, "lead"),
+        ]
     ],
     "note": [
-        {"id": i + 1, "patient_id": a}
+        {"id": i + 1, "patient_id": a, "kind": "shared" if i % 2 else "private"}
         for i, a in enumerate([1, 1, 2, 3, 4, 5, 6, 7, None])
     ],
 }
@@ -320,5 +454,13 @@ SESSIONS: list[tuple[str, Context, bool]] = [
     ("admin", Context(provider_id=4, provider_type="admin"), False),
     *[(f"patient {i}", Context(patient_id=i), False) for i in (*range(1, 8), 99)],
     *[(f"provider {i}", Context(provider_id=i), False) for i in (*range(1, 5), 99)],
+    *[
+        (
+            f"provider {i} of type provider",
+            Context(provider_id=i, provider_type="provider"),
+            False,
+        )
+        for i in (1, 2)
+    ],
     ("provider 1 and patient 3", Context(provider_id=1, patient_id=3), False),
 ]

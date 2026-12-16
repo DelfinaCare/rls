@@ -615,6 +615,7 @@ and an admin policy (`provider_type = 'admin'`), as in gaia.
 | `auto` | the same, with the default `strategy="auto"`: proven tables left out or read through views |
 | `auto_via` | `Policy.delegated_access("patient", via=Patient.by_practice)` and `via=Patient.by_guide`: the patient's path policies joined to `patient`, written as in `auto` |
 | `auto_delegated` | `Policy.delegated_access("patient")`: patient's admin policy is not a path policy, so the delegation is not expanded and is written as one `EXISTS` over `patient`, read under its own policies |
+| `auto_delegated_row` | the same, with every table's admin policy written with `Policy.from_row` (for `ALL`) and row level security forced: the engine knows the admin policy depends only on the session and that `note` has it too, so the delegation is expanded into patient's path policies |
 
 Each patient has five notes; there is a practice per 100 patients, a
 provider per practice and one provider at every practice. The tables use
@@ -633,57 +634,57 @@ JIT off), Postgres 18 in a cloud container.
 
 ### 1000 patients (planning + execution ms)
 
-| session | query | inline | auto | auto_via | auto_delegated |
-|---|---|---|---|---|---|
-| provider at one practice | read one note | 26.11 + 14.79 | 0.26 + 0.09 | 0.30 + 0.09 | 0.40 + 0.09 |
-| provider at one practice | update one note | 98.09 + 208.20 | 0.86 + 0.25 | 0.87 + 0.25 | 1.35 + 0.32 |
-| provider at one practice | read one patient | 3.03 + 0.54 | 0.23 + 0.06 | 0.23 + 0.06 | 0.20 + 0.06 |
-| provider at one practice | count notes | 26.73 + 14.21 | 0.30 + 0.78 | 0.32 + 0.79 | 0.45 + 0.58 |
-| provider at every practice | read one note | 26.03 + 14.95 | 0.29 + 0.11 | 0.29 + 0.09 | 0.40 + 0.09 |
-| provider at every practice | update one note | 98.72 + 208.25 | 0.83 + 0.32 | 0.83 + 0.24 | 1.35 + 0.36 |
-| provider at every practice | read one patient | 2.91 + 0.52 | 0.22 + 0.06 | 0.20 + 0.06 | 0.23 + 0.06 |
-| provider at every practice | count notes | 25.72 + 17.54 | 0.28 + 0.76 | 0.30 + 0.74 | 0.42 + 0.93 |
-| patient | read one note | 26.39 + 15.26 | 0.27 + 0.09 | 0.27 + 0.10 | 0.43 + 0.10 |
-| patient | update one note | 98.34 + 201.77 | 0.89 + 0.29 | 0.81 + 0.32 | 1.73 + 0.44 |
-| patient | read one patient | 3.07 + 0.45 | 0.21 + 0.07 | 0.20 + 0.06 | 0.22 + 0.06 |
-| patient | count notes | 26.70 + 14.43 | 0.30 + 0.48 | 0.29 + 0.47 | 0.43 + 0.48 |
-| guide | read one note | 26.93 + 16.80 | 0.29 + 0.12 | 0.30 + 0.12 | 0.41 + 0.10 |
-| guide | update one note | 100.54 + 209.22 | 0.86 + 0.40 | 0.80 + 0.38 | 1.39 + 0.38 |
-| guide | read one patient | 2.86 + 0.50 | 0.22 + 0.07 | 0.24 + 0.07 | 0.22 + 0.07 |
-| guide | count notes | 25.80 + 13.77 | 0.28 + 0.75 | 0.28 + 0.77 | 0.42 + 0.61 |
-| bypass | read one note | 25.64 + 14.17 | 0.30 + 0.05 | 0.27 + 0.04 | 0.41 + 0.06 |
-| bypass | update one note | 99.26 + 201.31 | 0.82 + 0.15 | 0.80 + 0.18 | 1.31 + 0.20 |
-| bypass | read one patient | 2.84 + 0.44 | 0.21 + 0.04 | 0.21 + 0.04 | 0.24 + 0.04 |
-| bypass | count notes | 25.79 + 13.24 | 0.31 + 0.28 | 0.25 + 0.27 | 0.44 + 0.32 |
+| session | query | inline | auto | auto_via | auto_delegated | auto_delegated_row |
+|---|---|---|---|---|---|---|
+| provider at one practice | read one note | 41.47 + 13.28 | 0.48 + 0.14 | 0.47 + 0.17 | 0.66 + 0.16 | 0.45 + 0.18 |
+| provider at one practice | update one note | 162.21 + 73.43 | 1.52 + 0.43 | 1.46 + 0.41 | 2.19 + 0.58 | 0.71 + 0.27 |
+| provider at one practice | read one patient | 4.95 + 0.81 | 0.35 + 0.10 | 0.37 + 0.10 | 0.36 + 0.14 | 0.34 + 0.11 |
+| provider at one practice | count notes | 42.91 + 10.93 | 0.49 + 1.18 | 0.44 + 1.21 | 0.70 + 0.87 | 0.47 + 1.12 |
+| provider at every practice | read one note | 40.83 + 11.81 | 0.45 + 0.12 | 0.43 + 0.12 | 0.66 + 0.17 | 0.45 + 0.12 |
+| provider at every practice | update one note | 155.50 + 61.85 | 1.29 + 0.37 | 1.40 + 0.48 | 2.53 + 0.58 | 0.70 + 0.23 |
+| provider at every practice | read one patient | 4.42 + 0.77 | 0.40 + 0.11 | 0.37 + 0.11 | 0.35 + 0.12 | 0.39 + 0.10 |
+| provider at every practice | count notes | 41.14 + 20.43 | 0.43 + 1.27 | 0.49 + 1.12 | 0.71 + 1.56 | 0.52 + 1.27 |
+| patient | read one note | 41.74 + 11.70 | 0.44 + 0.15 | 0.45 + 0.17 | 0.68 + 0.17 | 0.46 + 0.09 |
+| patient | update one note | 155.78 + 57.59 | 1.43 + 0.38 | 1.39 + 0.49 | 2.25 + 0.52 | 0.87 + 0.21 |
+| patient | read one patient | 4.64 + 0.74 | 0.36 + 0.11 | 0.35 + 0.10 | 0.38 + 0.12 | 0.31 + 0.11 |
+| patient | count notes | 37.29 + 10.98 | 0.46 + 0.66 | 0.45 + 0.69 | 0.62 + 0.58 | 0.46 + 0.63 |
+| guide | read one note | 37.77 + 10.96 | 0.43 + 0.19 | 0.49 + 0.18 | 0.75 + 0.18 | 0.41 + 0.17 |
+| guide | update one note | 147.91 + 56.20 | 1.33 + 0.56 | 1.31 + 0.50 | 1.98 + 0.51 | 0.73 + 0.37 |
+| guide | read one patient | 4.49 + 0.72 | 0.38 + 0.12 | 0.33 + 0.10 | 0.35 + 0.12 | 0.35 + 0.10 |
+| guide | count notes | 37.79 + 10.94 | 0.45 + 1.09 | 0.44 + 1.06 | 0.68 + 0.82 | 0.45 + 1.04 |
+| bypass | read one note | 37.91 + 11.64 | 0.50 + 0.07 | 0.46 + 0.07 | 0.65 + 0.09 | 0.49 + 0.11 |
+| bypass | update one note | 157.43 + 55.30 | 1.37 + 0.22 | 1.40 + 0.24 | 2.09 + 0.38 | 0.66 + 0.15 |
+| bypass | read one patient | 4.62 + 0.78 | 0.32 + 0.06 | 0.35 + 0.05 | 0.43 + 0.06 | 0.35 + 0.06 |
+| bypass | count notes | 38.96 + 10.56 | 0.44 + 0.41 | 0.42 + 0.40 | 0.68 + 0.43 | 0.42 + 0.41 |
 
 #### 10000 patients (planning + execution ms)
 
-| session | query | inline | auto | auto_via | auto_delegated |
-|---|---|---|---|---|---|
-| provider at one practice | read one note | 26.59 + 16.35 | 0.30 + 0.09 | 0.28 + 0.09 | 0.45 + 0.11 |
-| provider at one practice | update one note | 104.04 + 213.10 | 0.90 + 0.31 | 0.92 + 0.29 | 1.62 + 0.37 |
-| provider at one practice | read one patient | 3.05 + 0.52 | 0.23 + 0.07 | 0.23 + 0.06 | 0.23 + 0.07 |
-| provider at one practice | count notes | 29.29 + 19.09 | 0.33 + 5.37 | 0.30 + 5.40 | 0.51 + 3.86 |
-| provider at every practice | read one note | 26.05 + 16.82 | 0.30 + 0.09 | 0.28 + 0.09 | 0.44 + 0.10 |
-| provider at every practice | update one note | 99.65 + 210.45 | 0.95 + 0.35 | 0.90 + 0.27 | 1.54 + 0.39 |
-| provider at every practice | read one patient | 3.11 + 0.68 | 0.22 + 0.07 | 0.23 + 0.06 | 0.24 + 0.07 |
-| provider at every practice | count notes | 26.80 + 95.63 | 0.33 + 8.29 | 0.32 + 8.54 | 0.51 + 10.05 |
-| patient | read one note | 26.05 + 16.59 | 0.31 + 0.09 | 0.30 + 0.09 | 0.50 + 0.10 |
-| patient | update one note | 99.46 + 201.08 | 0.90 + 0.30 | 0.89 + 0.28 | 1.48 + 0.38 |
-| patient | read one patient | 2.86 + 0.50 | 0.25 + 0.07 | 0.26 + 0.08 | 0.26 + 0.07 |
-| patient | count notes | 24.28 + 18.66 | 0.32 + 3.60 | 0.30 + 3.61 | 0.47 + 3.22 |
-| guide | read one note | 24.15 + 15.30 | 0.31 + 0.10 | 0.28 + 0.13 | 0.45 + 0.13 |
-| guide | update one note | 99.28 + 202.01 | 0.90 + 0.31 | 0.94 + 0.31 | 1.46 + 0.37 |
-| guide | read one patient | 2.94 + 0.51 | 0.23 + 0.07 | 0.23 + 0.07 | 0.22 + 0.07 |
-| guide | count notes | 24.99 + 18.77 | 0.34 + 5.48 | 0.32 + 5.38 | 0.48 + 3.59 |
-| bypass | read one note | 24.47 + 16.34 | 0.28 + 0.04 | 0.31 + 0.04 | 0.47 + 0.06 |
-| bypass | update one note | 101.68 + 200.34 | 0.89 + 0.14 | 0.84 + 0.18 | 1.45 + 0.26 |
-| bypass | read one patient | 2.94 + 0.45 | 0.25 + 0.04 | 0.23 + 0.03 | 0.24 + 0.04 |
-| bypass | count notes | 25.89 + 18.92 | 0.30 + 2.44 | 0.31 + 2.60 | 0.48 + 2.19 |
+| session | query | inline | auto | auto_via | auto_delegated | auto_delegated_row |
+|---|---|---|---|---|---|---|
+| provider at one practice | read one note | 38.43 + 13.67 | 0.47 + 0.15 | 0.50 + 0.15 | 0.72 + 0.17 | 0.45 + 0.13 |
+| provider at one practice | update one note | 152.96 + 69.28 | 1.49 + 0.34 | 1.41 + 0.39 | 2.45 + 0.59 | 0.78 + 0.29 |
+| provider at one practice | read one patient | 4.57 + 0.76 | 0.38 + 0.11 | 0.41 + 0.11 | 0.40 + 0.10 | 0.40 + 0.10 |
+| provider at one practice | count notes | 37.25 + 19.27 | 0.46 + 7.48 | 0.48 + 7.90 | 0.72 + 5.29 | 0.50 + 8.31 |
+| provider at every practice | read one note | 38.33 + 14.42 | 0.49 + 0.14 | 0.49 + 0.18 | 0.86 + 0.18 | 0.46 + 0.13 |
+| provider at every practice | update one note | 145.07 + 63.95 | 1.60 + 0.36 | 1.44 + 0.38 | 2.29 + 0.54 | 0.71 + 0.27 |
+| provider at every practice | read one patient | 4.50 + 0.96 | 0.33 + 0.10 | 0.36 + 0.10 | 0.38 + 0.11 | 0.38 + 0.11 |
+| provider at every practice | count notes | 37.38 + 131.99 | 0.48 + 11.77 | 0.50 + 11.87 | 0.76 + 14.38 | 0.53 + 14.71 |
+| patient | read one note | 41.51 + 15.19 | 0.46 + 0.19 | 0.47 + 0.14 | 0.73 + 0.15 | 0.44 + 0.08 |
+| patient | update one note | 153.84 + 55.21 | 1.48 + 0.39 | 1.39 + 0.43 | 2.33 + 0.56 | 0.75 + 0.20 |
+| patient | read one patient | 4.72 + 0.65 | 0.53 + 0.11 | 0.50 + 0.12 | 0.41 + 0.10 | 0.40 + 0.10 |
+| patient | count notes | 36.36 + 18.46 | 0.50 + 5.19 | 0.60 + 6.09 | 0.73 + 4.60 | 0.52 + 5.93 |
+| guide | read one note | 40.05 + 14.27 | 0.50 + 0.22 | 0.48 + 0.16 | 0.74 + 0.16 | 0.53 + 0.15 |
+| guide | update one note | 157.79 + 57.15 | 1.50 + 0.55 | 2.01 + 0.44 | 2.31 + 0.60 | 0.79 + 0.31 |
+| guide | read one patient | 5.17 + 0.90 | 0.41 + 0.12 | 0.42 + 0.12 | 0.38 + 0.11 | 0.44 + 0.12 |
+| guide | count notes | 37.07 + 19.73 | 0.56 + 8.71 | 0.51 + 8.08 | 0.78 + 6.03 | 0.55 + 7.97 |
+| bypass | read one note | 38.16 + 14.02 | 0.46 + 0.07 | 0.53 + 0.08 | 0.81 + 0.10 | 0.50 + 0.07 |
+| bypass | update one note | 150.19 + 55.74 | 1.43 + 0.24 | 1.39 + 0.23 | 2.79 + 0.35 | 0.79 + 0.19 |
+| bypass | read one patient | 4.75 + 0.70 | 0.63 + 0.05 | 0.39 + 0.05 | 0.38 + 0.05 | 0.44 + 0.05 |
+| bypass | count notes | 38.77 + 17.67 | 0.49 + 3.91 | 0.49 + 3.83 | 1.41 + 3.79 | 0.46 + 3.21 |
 
 ### 100000 patients (planning + execution ms)
 
-From an earlier run, before `auto_via` and `auto_delegated`; `inline` and
+From an earlier run on another machine, before `auto_via`, `auto_delegated` and `auto_delegated_row`; `inline` and
 `auto` write the same SQL now, and gave the same times at 1000 and 10000
 patients.
 
@@ -712,14 +713,14 @@ patients.
 
 ## Findings
 
-- **Planning drops from 40–180 ms to under 1.5 ms** for every statement on
+- **Planning drops from 35–180 ms to under 3 ms** for every statement on
   `note`, including `bypass_rls` sessions. Inline, Postgres plans the
   policies of every table under every subquery (a note's policies read
   patients, whose policies read `patient_practice`, whose policies read
   practices, ...); with views, a note's policies are a few index probes and
   plan like any other query. Prepared statements would hide part of the
   inline planning, but not its execution start-up.
-- **Point reads and writes run in under 0.3 ms instead of 13–83 ms**,
+- **Point reads and writes run in under 0.6 ms instead of 11–83 ms**,
   whatever the number of patients: the view is inlined into an index probe
   on the row's key.
 - **Scans are cheaper too, but still scale with the rows**: counting every
@@ -729,10 +730,15 @@ patients.
 - **`via=` costs nothing**: `auto_via` writes the same views as `auto`, and
   every time is within the noise of `auto`.
 - **Delegating to a table that has a non-path policy stays cheap**:
-  `auto_delegated` plans in 0.4–0.5 ms (1.3–1.7 ms for an update) against
-  0.3 ms (0.9 ms) with `auto`, since the `EXISTS` over `patient` reads it
+  `auto_delegated` plans in 0.6–0.9 ms (2.0–2.8 ms for an update) against
+  0.4–0.5 ms (1.3–1.6 ms) with `auto`, since the `EXISTS` over `patient` reads it
   under its own policies, which are views. Execution is the same, and a count
-  is sometimes faster. Inline, the same rules plan in 25–100 ms.
+  is sometimes faster. Inline, the same rules plan in 35–165 ms.
+- **An admin policy declared with `from_row` no longer gets in the way**:
+  `auto_delegated_row` plans reads like `auto` (0.4–0.5 ms), and updates in
+  0.7–0.9 ms against 1.3–1.6 ms with `auto` and 2.0–2.8 ms with
+  `auto_delegated`: the expanded terms are one policy, and its admin policy
+  is for `ALL`, so an update plans fewer policies.
 
 ## Compared with `delegated_access`
 
