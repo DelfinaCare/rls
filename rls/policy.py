@@ -292,8 +292,8 @@ class Step:
 
     The expression may only compare columns of that row's table, literals
     and the ``condition_args`` (``==``, ``!=``, ``<``, ..., ``is_``,
-    ``is_distinct_from``, ``in_``, ``between``, ``like``, ``ilike``,
-    ``regexp_match``, ...), with a few functions such as ``lower`` and
+    ``is_distinct_from``, ``in_``, ``between``, ``like`` and ``ilike`` with
+    a literal pattern, ...), with a few functions such as ``lower`` and
     ``coalesce``, combined with ``&``, ``|`` and ``~``, since the policy may
     evaluate it in a view that reads its table without row level security;
     see the README for the full list.  Python's ``and``, ``or`` and ``not`` on SQL comparisons

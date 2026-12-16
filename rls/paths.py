@@ -92,7 +92,6 @@ from sqlalchemy.sql import elements
 from sqlalchemy.sql import operators
 from sqlalchemy.sql import sqltypes
 from sqlalchemy.sql import util as sql_util
-from sqlalchemy.sql import visitors
 
 from rls import policy
 
@@ -461,10 +460,12 @@ _DISTINCT_TESTS = frozenset(
     {operators.is_distinct_from, operators.is_not_distinct_from}
 )
 _SET_TESTS = frozenset({operators.in_op, operators.not_in_op})
-# Operators whose right side is a pattern: Postgres raises on some
-# patterns (a LIKE pattern ending in its escape character, an invalid
-# regular expression), so the pattern may not read the row, whose rows a
-# session could otherwise probe through errors.
+# Operators whose right side is a LIKE pattern.  Postgres raises when
+# matching reaches a pattern's trailing escape character, which depends on
+# the value matched ('admin' LIKE 'x\\' is false, 'xx' LIKE 'x\\' raises),
+# so the pattern must be a literal that is checked when the policy is
+# built.  Regular expressions are left out: Postgres raises on an invalid
+# one for every value but NULL, and its syntax cannot be checked here.
 _PATTERN_TESTS = frozenset(
     {
         operators.like_op,
@@ -483,12 +484,13 @@ _PATTERN_TESTS = frozenset(
         operators.not_istartswith_op,
         operators.iendswith_op,
         operators.not_iendswith_op,
-        operators.regexp_match_op,
-        operators.not_regexp_match_op,
     }
 )
 _RANGE_TESTS = frozenset({operators.between_op, operators.not_between_op})
-_REGEXP_FLAGS = re.compile(r"[a-z]*")
+# Functions that always return text, which may be concatenated.
+_TEXT_FUNCTIONS = frozenset(
+    {"btrim", "concat", "lower", "ltrim", "rtrim", "trim", "upper"}
+)
 _LITERAL_TYPES = (
     str,
     int,
@@ -658,21 +660,23 @@ class _Where:
       ``[NOT] IN`` literals or operands, an operand
       ``[NOT] BETWEEN [SYMMETRIC]`` two operands, an operand ``[NOT]
       [I]LIKE`` (``startswith``, ``endswith``, ``contains`` and their
-      ``i`` forms) or matching a regular expression (``regexp_match``) a
-      pattern that does not read the row, a boolean column of the table,
+      ``i`` forms) a literal pattern that does not end in its escape
+      character, a boolean column of the table,
       ``true()`` and ``false()``, and a boolean function call
       (``coalesce(flag, false)``);
     - operands: a column of the table, one of the ``condition_args``, a
       literal of a plain Python type (``str``, ``int``, ``Decimal``,
       ``date``, an ``Enum`` member, ...) whose type does not wrap binds in
-      SQL, ``NULL``, the ``||`` of two operands, and the functions in
+      SQL, ``NULL``, the ``||`` of text operands, and the functions in
       ``_FUNCTIONS`` of operands.
 
     Every piece of it is SQL whose meaning is known, which reads only the
     row and the session (a view may evaluate it without row level
     security), and none of it raises on a row's values, which a session
     could otherwise use to learn about rows it cannot see: arithmetic and
-    casts, which can, are left out, and patterns may not read the row."""
+    casts, which can, are left out, a LIKE pattern must be a literal
+    checked here, and only text is concatenated (Postgres raises on arrays
+    of different shapes)."""
 
     table: sqlalchemy.Table
     args: dict[int, policy.ConditionArg]
@@ -685,7 +689,7 @@ class _Where:
             f"columns of {self.table.fullname!r}, condition_args and literals (with "
             "==, !=, <, <=, >, >=, is_, is_distinct_from, any_, all_, in_, "
             "between, like, "
-            "ilike, startswith, endswith, contains, regexp_match, || and "
+            "ilike, startswith, endswith, contains, || of text and "
             f"{sorted(_FUNCTIONS)}), combined with &, | and ~; write other "
             "policies with from_sqla"
         )
@@ -776,15 +780,15 @@ class _Where:
             isinstance(element, elements.BinaryExpression)
             and element.operator is operators.concat_op
         ):
-            self.operand(element.left)
-            self.operand(element.right)
+            self.text(element.left)
+            self.text(element.right)
         elif (
             isinstance(element, elements.ExpressionClauseList)
             and element.operator is operators.concat_op
         ):
             # a || b || c
             for part in element.clauses:
-                self.operand(part)
+                self.text(part)
         elif isinstance(element, sql.functions.FunctionElement):
             # A schema-qualified name (func.app.lower) may be any function.
             if (
@@ -800,7 +804,7 @@ class _Where:
 
     @staticmethod
     def boolean(element: elements.BinaryExpression) -> None:
-        # SQLAlchemy leaves BETWEEN and regular expression matches untyped,
+        # SQLAlchemy leaves BETWEEN untyped,
         # and a policy must be a boolean expression.
         if isinstance(element.type, sqltypes.NullType):
             element.type = sqltypes.BOOLEANTYPE
@@ -836,24 +840,53 @@ class _Where:
         else:
             self.literals(element)
 
+    def text(self, element: typing.Any) -> None:
+        """An operand of ``||``, which must be text: Postgres concatenates
+        arrays too, and raises on arrays of different shapes."""
+        self.operand(element)
+        inner: typing.Any = element
+        while isinstance(inner, elements.Grouping):
+            inner = inner.element
+        if isinstance(inner.type, sqltypes.String):
+            return
+        if (
+            isinstance(inner, elements.BinaryExpression | elements.ExpressionClauseList)
+            and inner.operator is operators.concat_op
+        ):
+            return  # its parts were checked
+        if (
+            isinstance(inner, sql.functions.FunctionElement)
+            and inner.name.lower() in _TEXT_FUNCTIONS
+        ):
+            return
+        self.reject(element, f"|| of {inner.type!r}, which is not text")
+
     def pattern(self, element: elements.BinaryExpression) -> None:
-        """The pattern of ``LIKE`` or a regular expression match, and its
-        options: an operand that does not read the row."""
-        self.operand(element.right)
-        if _reads_columns(element.right):
+        """The pattern of ``LIKE``: a string literal that does not end in
+        its escape character, so that matching never raises, whatever the
+        row."""
+        pattern: typing.Any = element.right
+        while isinstance(pattern, elements.Grouping):
+            pattern = pattern.element
+        if not isinstance(pattern, elements.BindParameter) or not isinstance(
+            pattern.value, str
+        ):
             self.reject(
                 element,
-                "a pattern that reads the row (Postgres raises on some "
-                "patterns, so it may only use literals and condition_args)",
+                "a LIKE pattern that is not a string literal (Postgres raises "
+                "on a pattern that ends in its escape character, depending on "
+                "the row matched, so only a literal can be checked)",
             )
+        self.literals(pattern)
         escape = element.modifiers.get("escape")
-        if escape is not None and not isinstance(escape, str):
-            self.reject(element, "an escape that is not a string")
-        flags = element.modifiers.get("flags")
-        if flags is not None and not (
-            isinstance(flags, str) and _REGEXP_FLAGS.fullmatch(flags)
-        ):
-            self.reject(element, "regular expression flags that are not letters")
+        if escape is None:
+            escape = "\\"
+        if not isinstance(escape, str) or len(escape) > 1:
+            self.reject(element, "an escape that is not one character")
+        if escape:
+            trailing = len(pattern.value) - len(pattern.value.rstrip(escape))
+            if trailing % 2:
+                self.reject(element, "a LIKE pattern that ends in its escape character")
 
     def column(self, element: sqlalchemy.Column) -> None:
         if element.table is not self.table:
@@ -880,10 +913,6 @@ class _Where:
         for value in values:
             if value is not None and not isinstance(value, _LITERAL_TYPES):
                 self.reject(element, f"a literal of Python type {type(value)}")
-
-
-def _reads_columns(element: typing.Any) -> bool:
-    return any(isinstance(e, sqlalchemy.Column) for e in visitors.iterate(element))
 
 
 def _compile_where(
@@ -914,7 +943,7 @@ def _compile_where(
         result = result.__clause_element__()
     if not isinstance(result, elements.ColumnElement) or not (
         isinstance(result.type, sqltypes.Boolean)
-        # SQLAlchemy does not type BETWEEN and regular expression matches.
+        # SQLAlchemy does not type BETWEEN.
         or (
             isinstance(result, elements.BinaryExpression)
             and result.operator in _RANGE_TESTS | _PATTERN_TESTS

@@ -581,7 +581,6 @@ class WhereExpressionTests(unittest.TestCase):
             (Author.role == "50%") & _uses(role)
         ),
         "equals the session": lambda Author, role: Author.role == role,
-        "like the session": lambda Author, role: Author.role.like(role),
         "like a literal": lambda Author, role: Author.role.like("50%") & _uses(role),
         "startswith, escaped": lambda Author, role: (
             Author.role.startswith("50%", autoescape=True) & _uses(role)
@@ -589,18 +588,20 @@ class WhereExpressionTests(unittest.TestCase):
         "ilike with an escape": lambda Author, role: (
             Author.role.ilike("A\\_b") & _uses(role)
         ),
-        "contains the session": lambda Author, role: Author.role.contains(role),
+        "contains a literal": lambda Author, role: (
+            Author.role.contains("b") & _uses(role)
+        ),
+        "not ilike a literal": lambda Author, role: (
+            ~Author.role.ilike("a%") & _uses(role)
+        ),
+        "endswith a backslash, escaped": lambda Author, role: (
+            Author.role.endswith("\\", autoescape=True) & _uses(role)
+        ),
         "distinct from the session": lambda Author, role: Author.role.is_distinct_from(
             role
         ),
         "not distinct from the session": lambda Author, role: (
             Author.role.is_not_distinct_from(role)
-        ),
-        "regular expression": lambda Author, role: (
-            Author.role.regexp_match("^a", "i") & _uses(role)
-        ),
-        "not a regular expression": lambda Author, role: (
-            ~Author.role.regexp_match("b$") & _uses(role)
         ),
         "between": lambda Author, role: Author.id.between(2, 4) & _uses(role),
         "in operands": lambda Author, role: role.in_(
@@ -694,9 +695,7 @@ class WhereExpressionTests(unittest.TestCase):
         where: typing.Any,
         value: typing.Any,
     ) -> list[int] | str:
-        """The rows the expression selects, or the error it raises (a LIKE
-        pattern from the session that ends in its escape character, which
-        raises whatever the rows)."""
+        """The rows the expression selects, or the error it raises."""
         with admin.connect() as connection:
             try:
                 return sorted(

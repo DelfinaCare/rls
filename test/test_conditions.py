@@ -337,45 +337,81 @@ class TestExpressions(unittest.TestCase):
             with self.subTest(expected):
                 self.assertEqual(self._expr(where), expected)
 
-    def test_like_a_condition_arg(self) -> None:
+    def test_pattern_must_be_a_literal(self) -> None:
+        """Postgres raises when matching reaches a pattern's trailing escape
+        character, which depends on the value matched ('admin' LIKE 'x\\'
+        is false, 'xx' LIKE 'x\\' raises): a pattern from the row or the
+        session would let a session probe rows it cannot see through
+        errors, so only a literal, checked here, is allowed."""
+        for where, args in (
+            (lambda Author: Author.role.like(Author.role), []),
+            (lambda Author: Author.role.like(sql.func.lower(Author.role)), []),
+            (lambda Author: sqlalchemy.literal("x").like(Author.role), []),
+            (lambda Author: Author.role.contains(Author.role), []),
+            (lambda Author, role: Author.role.like(role), [_ROLE]),
+            (lambda Author, role: Author.role.endswith(role), [_ROLE]),
+        ):
+            with self.subTest():
+                self._assert_raises(
+                    "a LIKE pattern that is not a string literal", where, args
+                )
+
+    def test_pattern_ending_in_its_escape(self) -> None:
+        for where in (
+            lambda Author: Author.role.like("x\\"),
+            lambda Author: Author.role.ilike("x\\\\\\"),
+            lambda Author: Author.role.endswith("x\\"),
+            lambda Author: Author.role.like("x/", escape="/"),
+        ):
+            with self.subTest():
+                self._assert_raises("ends in its escape character", where)
+        # An escaped escape, another escape, no escape, or autoescape.
         self.assertEqual(
-            self._expr(lambda Author, role: Author.role.like(role), [_ROLE]),
-            f"authors.role LIKE {_ROLE_SETTING}",
+            self._expr(lambda Author: Author.role.like("x\\\\")),
+            "authors.role LIKE 'x\\\\'",
+        )
+        self.assertEqual(
+            self._expr(lambda Author: Author.role.like("x\\", escape="/")),
+            "authors.role LIKE 'x\\' ESCAPE '/'",
+        )
+        self.assertEqual(
+            self._expr(lambda Author: Author.role.like("x\\", escape="")),
+            "authors.role LIKE 'x\\' ESCAPE ''",
+        )
+        self.assertEqual(
+            self._expr(lambda Author: Author.role.endswith("x/", autoescape=True)),
+            "(authors.role LIKE '%' || 'x//' ESCAPE '/')",
+        )
+        self._assert_raises(
+            "an escape that is not one character",
+            lambda Author: Author.role.like("x", escape="ab"),
         )
 
     def test_regular_expressions(self) -> None:
-        self.assertEqual(
-            self._expr(lambda Author: Author.role.regexp_match("^a")),
-            "authors.role ~ '^a'",
-        )
-        self.assertEqual(
-            self._expr(lambda Author: Author.role.regexp_match("^a", "i")),
-            "authors.role ~* '^a'",
-        )
-        self.assertEqual(
-            self._expr(lambda Author: ~Author.role.regexp_match("^a")),
-            "authors.role !~ '^a'",
-        )
-
-    def test_pattern_cannot_read_the_row(self) -> None:
-        """Postgres raises on some patterns (a LIKE pattern ending in its
-        escape character, an invalid regular expression): a pattern read
-        from the row would let a session probe rows it cannot see through
-        errors."""
-        for where in (
-            lambda Author: Author.role.like(Author.role),
-            lambda Author: Author.role.like(sql.func.lower(Author.role)),
-            lambda Author: sqlalchemy.literal("x").like(Author.role),
-            lambda Author: Author.role.regexp_match(Author.role),
-            lambda Author: Author.role.contains(Author.role),
-        ):
-            with self.subTest():
-                self._assert_raises("a pattern that reads the row", where)
-
-    def test_regular_expression_flags(self) -> None:
+        """Postgres raises on an invalid regular expression for every value
+        but NULL, and its syntax cannot be checked when the policy is
+        built."""
         self._assert_raises(
-            "flags that are not letters",
-            lambda Author: Author.role.regexp_match("^a", "i') OR (true"),
+            "regexp_match|boolean expression",
+            lambda Author: Author.role.regexp_match("^a") & sqlalchemy.true(),
+        )
+
+    def test_concatenation_is_of_text(self) -> None:
+        """Postgres concatenates arrays too, and raises on arrays of
+        different shapes."""
+        ids = policy.ConditionArg(
+            comparator_name="ids",
+            type=sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Integer),
+        )
+        self._assert_raises(
+            "which is not text",
+            lambda Author, ids: (ids + ids) == ids,
+            [ids],
+        )
+        self._assert_raises(
+            "which is not text",
+            lambda Author, ids: (sql.func.coalesce(ids, ids) + ids) == ids,
+            [ids],
         )
 
     def test_any_and_all(self) -> None:
