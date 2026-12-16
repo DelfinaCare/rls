@@ -84,7 +84,7 @@ def _admin(
     if row:
         return policy.Policy.from_row(
             where=lambda _, provider_type: provider_type == "admin",
-            where_args=[PROVIDER_TYPE],
+            condition_args=[PROVIDER_TYPE],
             cmd=policy.Command.all,
             name="admin",
         )
@@ -255,7 +255,7 @@ def build(options: Options = Options()) -> typing.Any:
                         where=lambda ProviderPractice, provider_id: (
                             ProviderPractice.provider_id == provider_id
                         ),
-                        where_args=[PROVIDER],
+                        condition_args=[PROVIDER],
                         cmd=policy.Command.select,
                         strategy=options.strategy,
                         name="own",
@@ -304,7 +304,7 @@ def build(options: Options = Options()) -> typing.Any:
                     ),
                     "provider",
                     where=lambda Provider, provider_id: Provider.id == provider_id,
-                    where_args=[PROVIDER],
+                    condition_args=[PROVIDER],
                     name="lead",
                 ),
                 # Members with a role, through the same tables as "lead".
@@ -319,7 +319,7 @@ def build(options: Options = Options()) -> typing.Any:
                     ),
                     "provider",
                     where=lambda Provider, provider_id: Provider.id == provider_id,
-                    where_args=[PROVIDER],
+                    condition_args=[PROVIDER],
                     name="member",
                 ),
                 # The patient's own notes, unless archived: the comparison
@@ -329,7 +329,7 @@ def build(options: Options = Options()) -> typing.Any:
                     where=lambda Patient, patient_id: (
                         (Patient.id == patient_id) & ~Patient.archived
                     ),
-                    where_args=[PATIENT],
+                    condition_args=[PATIENT],
                     name="active",
                 ),
                 # Providers of type "provider" at the patient's practices:
@@ -339,7 +339,7 @@ def build(options: Options = Options()) -> typing.Any:
                     policy.Step(
                         "practice",
                         where=lambda _, provider_type: provider_type == "provider",
-                        where_args=[PROVIDER_TYPE],
+                        condition_args=[PROVIDER_TYPE],
                     ),
                     "providers",
                     "id",

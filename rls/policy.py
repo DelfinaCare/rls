@@ -280,46 +280,46 @@ class Step:
     ``Step("practice", where=lambda Practice: Practice.approved)`` follows
     the relationship ``practice`` and requires the practice it leads to to
     be approved.  ``where`` is called with the mapped class of that row's
-    model, followed by the values of ``where_args`` (as in
+    model, followed by the values of ``condition_args`` (as in
     ``Policy.from_sqla``), and returns a SQLAlchemy boolean expression.
     Without a relationship (``Step(where=...)``), only allowed first, the
     condition is on the policy's own row.
 
     The expression may only compare columns of that row's table, literals
-    and the ``where_args`` (``==``, ``!=``, ``<``, ..., ``is_``, ``in_``),
+    and the ``condition_args`` (``==``, ``!=``, ``<``, ..., ``is_``, ``in_``),
     with ``lower``, ``upper``, ``length`` and ``coalesce``, combined with
     ``&``, ``|`` and ``~``, since the policy may evaluate it in a view that
     reads its table without row level security; see the README for the
     full list.  Python's ``and``, ``or`` and ``not`` on SQL comparisons
-    raise.  Every ``where_args`` value must be used.
+    raise.  Every ``condition_args`` value must be used.
     """
 
-    __slots__ = ("relationship", "where", "where_args")
+    __slots__ = ("condition_args", "relationship", "where")
 
     def __init__(
         self,
         relationship: str | None = None,
         *,
         where: typing.Callable[..., elements.ColumnElement] | None = None,
-        where_args: abc.Sequence[ConditionArg] = (),
+        condition_args: abc.Sequence[ConditionArg] = (),
     ) -> None:
         if relationship is not None and not isinstance(relationship, str):
             raise TypeError("the relationship of a Step must be a name")
         if where is None:
             if relationship is None:
                 raise TypeError("a Step without a relationship needs a where")
-            if where_args:
-                raise TypeError("where_args needs a where")
+            if condition_args:
+                raise TypeError("condition_args needs a where")
         elif not callable(where):
             raise TypeError("where must be a callable returning an expression")
-        args = tuple(where_args)
+        args = tuple(condition_args)
         if not all(isinstance(arg, ConditionArg) for arg in args):
-            raise TypeError("where_args must be ConditionArg objects")
+            raise TypeError("condition_args must be ConditionArg objects")
         if where is not None:
-            _check_arity(where, 1 + len(args), "where (the row, then where_args)")
+            _check_arity(where, 1 + len(args), "where (the row, then condition_args)")
         self.relationship = relationship
         self.where = where
-        self.where_args = args
+        self.condition_args = args
 
     def __repr__(self) -> str:
         return f"Step({self.relationship!r}, where={self.where!r})"
@@ -641,7 +641,7 @@ class Policy(pydantic.BaseModel):
         cls,
         *path: str | Step,
         where: typing.Callable[..., elements.ColumnElement],
-        where_args: abc.Sequence[ConditionArg] = (),
+        condition_args: abc.Sequence[ConditionArg] = (),
         cmd: Command = Command.all,
         name: str | None = None,
         allow_bypass_rls: bool = True,
@@ -655,13 +655,13 @@ class Policy(pydantic.BaseModel):
         ``path`` is a path as in ``from_column``, without the column.
         ``where`` is called with the mapped class of the model the path
         leads to (the policy's own model without a path) and the values of
-        ``where_args``, and returns a SQLAlchemy boolean expression, with
+        ``condition_args``, and returns a SQLAlchemy boolean expression, with
         the restrictions of ``Step``'s ``where``::
 
             # Admins can read every row.
             Policy.from_row(
                 where=lambda _, provider_type: provider_type == "admin",
-                where_args=[provider_type],
+                condition_args=[provider_type],
                 cmd=Command.select,
             )
             # Practice admins can manage the practice.
@@ -671,21 +671,21 @@ class Policy(pydantic.BaseModel):
                     (ProviderPractice.provider_id == provider_id)
                     & (ProviderPractice.role == "practice_admin")
                 ),
-                where_args=[provider_id],
+                condition_args=[provider_id],
             )
 
         ``from_column(*path, "column", condition_arg=arg)`` is the same as
         ``from_row(*path, where=lambda Model, arg: Model.column == arg,
-        where_args=[arg])``, and is written the same way.
+        condition_args=[arg])``, and is written the same way.
 
         The remaining arguments behave as in ``from_column``; ``name``
-        defaults to ``<policy_type>_<path>_where_<where_args>_<cmd>``.
+        defaults to ``<policy_type>_<path>_where_<condition_args>_<cmd>``.
         """
         from rls import paths
 
         if isinstance(roles, str):
             raise TypeError("roles must be a sequence of role names, not a string")
-        end = Step(where=where, where_args=where_args)
+        end = Step(where=where, condition_args=condition_args)
         names, filters = _split_path(path, "from_row")
         filters = filters or tuple(() for _ in range(len(names) + 1))
         filters = (*filters[:-1], (*filters[-1], end))
