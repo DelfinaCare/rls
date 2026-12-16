@@ -128,58 +128,7 @@ class TestStrategy(unittest.TestCase):
         self.assertEqual(exprs["users"], [f"users.id = {_SETTING}"])
         self.assertEqual(warned, [])
 
-    def _users(self, *user_policies: typing.Any, composite: bool = False) -> typing.Any:
-        class Base(orm.DeclarativeBase):
-            pass
-
-        register.base_wrapper(Base)
-
-        class User(Base):
-            __tablename__ = "users"
-            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
-            if composite:
-                tenant_id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
-            __rls_policies__: typing.ClassVar[list[typing.Any]] = list(user_policies)
-
-        class Note(Base):
-            __tablename__ = "notes"
-            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
-            owner_id = sqlalchemy.Column(
-                sqlalchemy.Integer, sqlalchemy.ForeignKey("users.id")
-            )
-            owner = orm.relationship(User)
-            __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-                policy.Policy.from_column("owner", "id", condition_arg=_OWNER)
-            ]
-
-        Base.models = (User, Note)  # type: ignore[attr-defined]
-        return Base
-
-    def test_from_primary_key_is_from_column_on_the_key(self) -> None:
-        def resolve(p: typing.Any) -> tuple[list[str], list[str], list[str]]:
-            Base = self._users(p)
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                resolved = policy.resolved_policies(Base.metadata)
-            return (
-                [r.name for r in resolved["users"]],
-                [_expr(r) for r in resolved["users"]],
-                [_expr(r) for r in resolved["notes"]],
-            )
-
-        self.assertEqual(
-            resolve(policy.Policy.from_primary_key(_OWNER)),
-            resolve(policy.Policy.from_column("id", condition_arg=_OWNER)),
-        )
-        names, exprs, notes = resolve(policy.Policy.from_primary_key(_OWNER))
-        self.assertEqual(exprs, [f"users.id = {_SETTING}"])
-        # The path of notes relies on it: users is left out.
-        self.assertEqual(notes, [f"notes.owner_id = {_SETTING}"])
-        self.assertTrue(names[0].startswith("permissive_id_owner_id_all_"), names)
-
-    def test_from_primary_key_with_a_column_named_apart_from_its_key(
-        self,
-    ) -> None:
+    def test_from_column_names_a_column_by_its_key(self) -> None:
         """from_column names a column by its key in the table's columns,
         which key= sets apart from its name in SQL."""
 
@@ -194,21 +143,12 @@ class TestStrategy(unittest.TestCase):
                 "user_pk", sqlalchemy.Integer, primary_key=True, key="pk"
             )
             __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-                policy.Policy.from_primary_key(_OWNER)
+                policy.Policy.from_column("pk", condition_arg=_OWNER)
             ]
 
         Base.models = (User,)  # type: ignore[attr-defined]
         exprs, _ = _resolve(Base)
         self.assertEqual(exprs["users"], [f"users.user_pk = {_SETTING}"])
-
-    def test_from_primary_key_needs_a_single_column_key(self) -> None:
-        Base = self._users(policy.Policy.from_primary_key(_OWNER), composite=True)
-        with self.assertRaisesRegex(ValueError, "no single-column primary key"):
-            policy.resolved_policies(Base.metadata)
-
-    def test_from_primary_key_roles_must_be_a_sequence(self) -> None:
-        with self.assertRaises(TypeError):
-            policy.Policy.from_primary_key(_OWNER, roles="app")
 
     def test_proven_tables_are_left_out(self) -> None:
         exprs, _ = _resolve(_library([_BOOK_PATH]))

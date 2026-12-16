@@ -1141,7 +1141,7 @@ def _policy_terms(
     The terms of full delegation depend on the policy being written (see
     ``_Writer``)."""
     if isinstance(p, ColumnPolicy):
-        return [_Term(p.path, p._column(mapper), p.condition_arg, p.filters)]
+        return [_Term(p.path, p.column, p.condition_arg, p.filters)]
     if isinstance(p, RowPolicy):
         return [_Term(p.path, filters=p.filters, row=True)]
     if isinstance(p, DelegatedPolicy):
@@ -1945,41 +1945,22 @@ class _PathPolicy(policy.DeferredPolicy):
 
 
 class ColumnPolicy(_PathPolicy):
-    """A policy declared with ``Policy.from_column`` (or
-    ``Policy.from_primary_key``, whose ``column`` is None: the primary key
-    of the model, known once it is mapped)."""
+    """A policy declared with ``Policy.from_column``."""
 
-    column: str | None
+    column: str
     condition_arg: policy.ConditionArg
 
     @property
     def label(self) -> str:
-        if self.column is None:
-            return "for the primary key"
         return f"for column {[*self.path, self.column]!r}"
-
-    def _column(self, mapper: orm.Mapper) -> str:
-        if self.column is not None:
-            return self.column
-        table = typing.cast(sqlalchemy.Table, mapper.local_table)
-        keys = list(table.primary_key.columns)
-        if len(keys) != 1:
-            raise self._error(
-                mapper,
-                f"{table.fullname!r} has no single-column primary key; name "
-                "the column with from_column",
-            )
-        return keys[0].key
 
     def _terms(
         self, mapper: orm.Mapper, memo: _Memo, writer: _Writer = _NO_WRITER
     ) -> list[_Term]:
-        return [
-            _Term(self.path, self._column(mapper), self.condition_arg, self.filters)
-        ]
+        return [_Term(self.path, self.column, self.condition_arg, self.filters)]
 
     def _default_name(self, mapper: orm.Mapper) -> list[str]:
-        return [*self.path, self._column(mapper), self.condition_arg.comparator_name]
+        return [*self.path, self.column, self.condition_arg.comparator_name]
 
 
 class RowPolicy(_PathPolicy):
