@@ -728,7 +728,13 @@ def _postgres_types(type_: typing.Any) -> list[typing.Any]:
         if variant is not None:
             type_ = variant
         elif isinstance(type_, sqltypes.TypeDecorator):
-            type_ = type_.load_dialect_impl(_POSTGRES)
+            # A type SQLAlchemy adapts to a native one on Postgres (Interval
+            # to INTERVAL, rather than its emulation's DateTime), else the
+            # decorator's implementation.
+            adapted = type_.dialect_impl(_POSTGRES)
+            if isinstance(adapted, sqltypes.TypeDecorator):
+                adapted = type_.load_dialect_impl(_POSTGRES)
+            type_ = adapted
         elif isinstance(type_, postgresql.DOMAIN):
             type_ = type_.data_type
         else:
@@ -768,7 +774,7 @@ def _type_kind(type_: typing.Any) -> str | None:
         return "timetz" if type_.timezone else "time"
     if isinstance(type_, sqltypes.Uuid):
         return "uuid"
-    if isinstance(type_, sqltypes.Interval):
+    if isinstance(type_, (sqltypes.Interval, postgresql.INTERVAL)):
         return "interval"
     return type(type_).__name__
 

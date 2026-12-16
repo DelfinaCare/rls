@@ -1097,6 +1097,7 @@ def _events(where: typing.Any, args: typing.Any = ()) -> typing.Any:
                 sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Numeric), "postgresql"
             )
         )
+        gap = sqlalchemy.Column(sqlalchemy.Interval)
         name_ci = sqlalchemy.Column(sqlalchemy.String(collation="ci"))
         name_ci_pg = sqlalchemy.Column(
             sqlalchemy.String().with_variant(
@@ -1220,6 +1221,21 @@ class TestConversions(unittest.TestCase):
                 Base = _events(where)
                 with self.assertRaisesRegex(ValueError, "bytea"):
                     policy.resolved_policies(Base.metadata)
+
+    def test_intervals(self) -> None:
+        """A generic Interval is an interval on Postgres, as is INTERVAL
+        (not the DateTime that emulates it elsewhere)."""
+        gap = policy.ConditionArg(
+            comparator_name="gap", type=sqlalchemy.dialects.postgresql.INTERVAL()
+        )
+        exprs, _ = test_paths._resolve(
+            _events(lambda Event, gap: Event.gap < gap, [gap])
+        )
+        self.assertEqual(len(exprs["events"]), 1)
+        self.assertIn("events.gap <", exprs["events"][0])
+        Base = _events(lambda Event: Event.gap == Event.at)
+        with self.assertRaisesRegex(ValueError, "interval with timestamp"):
+            policy.resolved_policies(Base.metadata)
 
     def test_like_has_no_collation(self) -> None:
         """A nondeterministic collation makes ILIKE raise on every value but
