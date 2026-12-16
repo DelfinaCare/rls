@@ -562,6 +562,12 @@ class KeyTypeTests(unittest.TestCase):
             self.assertEqual(seen["auto", value], seen["inline", value], value)
 
 
+def _uses(value: typing.Any) -> typing.Any:
+    """A condition that always holds, so that a where that does not need its
+    condition arg still uses it."""
+    return value.is_(None) | value.is_not(None)
+
+
 class WhereExpressionTests(unittest.TestCase):
     """Each kind of SQL a ``where`` may use, as stored by Postgres, grants
     the rows the same expression selects when queried directly."""
@@ -572,16 +578,16 @@ class WhereExpressionTests(unittest.TestCase):
 
     _WHERES: typing.ClassVar[dict[str, typing.Any]] = {
         "equals a literal with %": lambda Author, role: (
-            (Author.role == "50%") & (role == role)
+            (Author.role == "50%") & _uses(role)
         ),
         "equals the session": lambda Author, role: Author.role == role,
         "like the session": lambda Author, role: Author.role.like(role),
-        "like a literal": lambda Author, role: Author.role.like("50%") & (role == role),
+        "like a literal": lambda Author, role: Author.role.like("50%") & _uses(role),
         "startswith, escaped": lambda Author, role: (
-            Author.role.startswith("50%", autoescape=True) & (role == role)
+            Author.role.startswith("50%", autoescape=True) & _uses(role)
         ),
         "ilike with an escape": lambda Author, role: (
-            Author.role.ilike("A\\_b") & (role == role)
+            Author.role.ilike("A\\_b") & _uses(role)
         ),
         "contains the session": lambda Author, role: Author.role.contains(role),
         "distinct from the session": lambda Author, role: Author.role.is_distinct_from(
@@ -591,12 +597,12 @@ class WhereExpressionTests(unittest.TestCase):
             Author.role.is_not_distinct_from(role)
         ),
         "regular expression": lambda Author, role: (
-            Author.role.regexp_match("^a", "i") & (role == role)
+            Author.role.regexp_match("^a", "i") & _uses(role)
         ),
         "not a regular expression": lambda Author, role: (
-            ~Author.role.regexp_match("b$") & (role == role)
+            ~Author.role.regexp_match("b$") & _uses(role)
         ),
-        "between": lambda Author, role: Author.id.between(2, 4) & (role == role),
+        "between": lambda Author, role: Author.id.between(2, 4) & _uses(role),
         "in operands": lambda Author, role: role.in_(
             [Author.role, sql_func.upper(Author.role)]
         ),
@@ -630,7 +636,9 @@ class WhereExpressionTests(unittest.TestCase):
         roles = policy.ConditionArg(
             comparator_name="roles", type=postgresql.ARRAY(sqlalchemy.String)
         )
-        cases = [
+        cases: list[
+            tuple[str, typing.Any, policy.ConditionArg, list[tuple[str, typing.Any]]]
+        ] = [
             (label, where, self._ROLE, [(role, role) for role in self._SESSIONS])
             for label, where in self._WHERES.items()
         ]
@@ -659,6 +667,7 @@ class WhereExpressionTests(unittest.TestCase):
             )
             Author = Base.models[1]
             (author_policy,) = policy.resolved_policies(Base.metadata)["authors"]
+            assert isinstance(author_policy, policy.Policy)
             with admin.begin() as connection:
                 connection.execute(
                     sqlalchemy.text(
