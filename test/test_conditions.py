@@ -484,7 +484,7 @@ class TestExpressions(unittest.TestCase):
         """A GenericFunction registered under an allowed name is whatever
         it is registered as, not the builtin."""
 
-        class trim(sql.functions.GenericFunction):  # noqa: N801
+        class trim(sql.functions.GenericFunction):
             type = sqlalchemy.String()
             name = "trim"
             _register = False
