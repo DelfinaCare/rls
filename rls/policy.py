@@ -909,6 +909,46 @@ def _policy_table_column(column: sqlalchemy.Column) -> elements.ColumnElement:
     )
 
 
+def _policy_exists(
+    policy_table: sql.FromClause,
+    from_: sql.FromClause,
+    *where: elements.ColumnElement,
+) -> elements.ColumnElement:
+    """``EXISTS (SELECT 1 FROM from_ WHERE where)`` in a policy of
+    ``policy_table``, whose ``where`` refers to the row being checked with
+    ``_policy_table_column``.
+
+    Postgres resolves that reference, ``note.patient_id``, to the innermost
+    ``FROM`` item named ``note``.  A table of the subquery with the policy
+    table's name, in another schema (``archive.note``), would take it: the
+    subquery would compare that table with itself instead of with the row
+    being checked.  Such tables are read under an alias (``rls_1``, ...).
+    Other subqueries are written as before, so their policies keep their
+    names.
+    """
+    name = typing.cast(str, getattr(policy_table, "name", "")).lower()
+    tables = [
+        table
+        for table in sql_util.find_tables(from_)
+        if isinstance(table, sql.TableClause)
+    ]
+    taken = {name, *(table.name.lower() for table in tables)}
+    aliases = (f"rls_{index}" for index in range(1, len(taken) + len(tables) + 1))
+    for table in tables:
+        if table.name.lower() != name:
+            continue
+        alias = next(candidate for candidate in aliases if candidate not in taken)
+        adapter = sql_util.ClauseAdapter(table.alias(alias))
+        from_ = adapter.traverse(from_)
+        where = tuple(adapter.traverse(condition) for condition in where)
+    return (
+        sqlalchemy.select(sql.literal_column("1"))
+        .select_from(from_)
+        .where(*where)
+        .exists()
+    )
+
+
 def _is_column_equality(
     expr: elements.ColumnElement,
     a: elements.ColumnElement,
@@ -1046,16 +1086,6 @@ class _RelationshipClause(DeferredPolicy):
             prop.primaryjoin, {}, to_policy_table
         )
 
-        def exists(
-            from_: sql.FromClause, *where: elements.ColumnElement
-        ) -> elements.ColumnElement:
-            return (
-                sqlalchemy.select(sql.literal_column("1"))
-                .select_from(from_)
-                .where(*where)
-                .exists()
-            )
-
         def check_not_self_referential(tables: abc.Iterable[sql.FromClause]) -> None:
             if local_table in tables:
                 raise self._error(
@@ -1073,7 +1103,11 @@ class _RelationshipClause(DeferredPolicy):
             from_ = secondary.join(prop.target, prop.secondaryjoin)
             tables.add(secondary)
         check_not_self_referential(tables)
-        return (lambda: exists(from_, primaryjoin)), frozenset(tables)
+
+        def expression() -> elements.ColumnElement:
+            return _policy_exists(local_table, from_, primaryjoin)
+
+        return expression, frozenset(tables)
 
     def check(self, mapper: orm.Mapper) -> None:
         """Raise ``ValueError`` if the relationship cannot be turned into a
@@ -1151,12 +1185,7 @@ class _RelationshipClause(DeferredPolicy):
         target_tables = frozenset(sql_util.find_tables(prop.target))
 
         def target_visible() -> elements.ColumnElement:
-            return (
-                sqlalchemy.select(sql.literal_column("1"))
-                .select_from(prop.target)
-                .where(secondaryjoin)
-                .exists()
-            )
+            return _policy_exists(secondary, prop.target, secondaryjoin)
 
         function = RowVisibleFunction(
             table_name=source_table.name,

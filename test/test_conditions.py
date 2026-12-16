@@ -418,6 +418,73 @@ class TestConditions(unittest.TestCase):
             f"authors.role = 'editor' AND users.id = {test_paths._SETTING}))",
         )
 
+    def test_condition_on_a_table_named_like_the_policy_table(self) -> None:
+        # archive.books is read under an alias, so that books.id still means
+        # the row being checked; its condition must follow the alias.
+        def build(strategy: str) -> typing.Any:
+            class Base(orm.DeclarativeBase):
+                pass
+
+            register.base_wrapper(Base)
+
+            class Author(Base):
+                __tablename__ = "authors"
+                id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+                archived = orm.relationship("ArchivedBook", viewonly=True)
+                __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                    policy.Policy.from_sqla(
+                        expr=sql.true, condition_args=[], cmd=policy.Command.select
+                    )
+                ]
+
+            class ArchivedBook(Base):
+                __tablename__ = "books"
+                __table_args__ = ({"schema": "archive"},)
+                id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+                author_id = sqlalchemy.Column(
+                    sqlalchemy.Integer, sqlalchemy.ForeignKey("authors.id")
+                )
+                owner_id = sqlalchemy.Column(sqlalchemy.Integer)
+                published = sqlalchemy.Column(sqlalchemy.Boolean)
+                __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                    policy.Policy.from_column(
+                        "owner_id", condition_arg=test_paths._OWNER
+                    )
+                ]
+
+            class Book(Base):
+                __tablename__ = "books"
+                id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+                author_id = sqlalchemy.Column(
+                    sqlalchemy.Integer, sqlalchemy.ForeignKey("authors.id")
+                )
+                published = sqlalchemy.Column(sqlalchemy.Boolean)
+                author = orm.relationship(Author)
+                __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                    policy.Policy.from_column(
+                        Step(where=lambda Book: Book.published),
+                        "author",
+                        Step("archived", where=lambda Archived: Archived.published),
+                        "owner_id",
+                        condition_arg=test_paths._OWNER,
+                        strategy=strategy,
+                    )
+                ]
+
+            Base.models = (Author, ArchivedBook, Book)  # type: ignore[attr-defined]
+            return Base
+
+        for strategy in ("inline", "auto"):
+            with self.subTest(strategy=strategy):
+                exprs, _ = test_paths._resolve(build(strategy))
+                expected = (
+                    "books.published AND (EXISTS (SELECT 1 FROM authors JOIN "
+                    "archive.books AS rls_1 ON authors.id = rls_1.author_id "
+                    "WHERE authors.id = books.author_id AND rls_1.published AND "
+                    f"rls_1.owner_id = {test_paths._SETTING}))"
+                )
+                self.assertEqual(exprs["books"], [expected])
+
     def test_conditions_carry_through_via(self) -> None:
         editor = policy.Policy.from_column(
             Step(where=lambda Author: Author.role == "editor"),
