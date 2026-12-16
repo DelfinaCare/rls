@@ -96,7 +96,7 @@ def _admin(
             with_check=(
                 policy.Policy.from_row(where=lambda _: sqlalchemy.false())
                 if check
-                else ()
+                else None
             ),
         )
     return policy.Policy.from_sqla(
