@@ -7,6 +7,7 @@ import unittest
 
 import sqlalchemy
 
+from rls import paths
 from rls import policy
 from test import test_conditions
 from test import test_paths
@@ -139,7 +140,7 @@ class TestSql(unittest.TestCase):
                 )
             ]
         )
-        exprs, warned = test_paths._resolve(Base)
+        _, warned = test_paths._resolve(Base)
         self.assertEqual(warned, [])
         self.assertEqual(len(test_conditions._views(Base)), 1)
         (resolved,) = [
@@ -210,6 +211,7 @@ class TestValidation(unittest.TestCase):
             lambda **kw: policy.Policy.delegated_access("author", **kw),
         ):
             declared = declare(with_check=self._CHECK)
+            assert isinstance(declared, paths._PathPolicy)
             self.assertEqual(declared.with_check, (self._CHECK,))
             with self.assertRaisesRegex(TypeError, "cannot have with_check"):
                 declare(cmd=policy.Command.select, with_check=self._CHECK)
@@ -233,13 +235,14 @@ class TestValidation(unittest.TestCase):
         def check(**kw: typing.Any) -> typing.Any:
             return policy.Policy.from_row(where=lambda Book: Book.published, **kw)
 
-        for kw, what in [
+        settings: list[tuple[dict[str, typing.Any], str]] = [
             ({"cmd": policy.Command.update}, "cmd"),
             ({"policy_type": policy.PolicyType.restrictive}, "policy_type"),
             ({"roles": ["app"]}, "roles"),
             ({"name": "published"}, "name"),
             ({"with_check": self._CHECK}, "with_check"),
-        ]:
+        ]
+        for kw, what in settings:
             with (
                 self.subTest(what=what),
                 self.assertRaisesRegex(TypeError, f"declare it without {what}"),

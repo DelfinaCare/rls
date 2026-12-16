@@ -487,7 +487,7 @@ class WithCheckTests(unittest.TestCase):
                                 sqlalchemy.update(note)
                                 .where(note.c.id == note_id)
                                 .values(values)
-                            ).rowcount
+                            ).rowcount  # type: ignore[attr-defined]
                             outcome = "ok" if count == 1 else "no row"
                         except exc.DBAPIError as error:
                             outcome = _outcome(error)
