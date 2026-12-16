@@ -505,12 +505,11 @@ class TestExpressions(unittest.TestCase):
         self.assertEqual(
             self._expr(
                 lambda Author: (
-                    sql.func.greatest(Author.id, Author.owner_id)
-                    > sql.func.char_length(sql.func.nullif(Author.role, ""))
+                    sql.func.coalesce(Author.id, Author.owner_id)
+                    > sql.func.char_length(Author.role)
                 )
             ),
-            "char_length(nullif(authors.role, '')) < "
-            "greatest(authors.id, authors.owner_id)",
+            "coalesce(authors.id, authors.owner_id) > char_length(authors.role)",
         )
 
     def test_current_time(self) -> None:
@@ -1114,8 +1113,7 @@ class TestConversions(unittest.TestCase):
         f = sql.func
         for where, args in [
             # A date beyond the timestamp range (400000-01-01) overflows.
-            (lambda Event: f.greatest(Event.day, f.now()) > f.now(), ()),
-            (lambda Event: f.least(Event.day, f.now()) < f.now(), ()),
+            (lambda Event: f.coalesce(Event.day, f.now()) > f.now(), ()),
             (lambda Event: f.coalesce(Event.day, f.localtimestamp()) > f.now(), ()),
             (lambda Event: f.coalesce(Event.at, f.now()) > f.now(), ()),
             # A numeric beyond the float range overflows.
@@ -1123,32 +1121,29 @@ class TestConversions(unittest.TestCase):
             (lambda Event: Event.score < Event.amount, ()),
             (lambda Event: Event.amount.in_([Event.score, Event.id]), ()),
             (lambda Event: Event.score.between(Event.amount, 1), ()),
-            (lambda Event: f.nullif(Event.amount, Event.score).is_(None), ()),
-            (lambda Event: f.greatest(Event.amount, Event.score) > 0, ()),
+            (lambda Event: f.coalesce(Event.amount, Event.score) > 0, ()),
             (
                 lambda Event, scores: Event.amount == sqlalchemy.any_(scores),
                 [self._SCORES],
             ),
             # Arrays convert element by element.
-            (lambda Event: f.greatest(Event.amounts, Event.scores).is_not(None), ()),
-            # nullif(integer, float) is a float, and a literal's type flows
-            # into the function results it is an argument of.
+            (lambda Event: f.coalesce(Event.amounts, Event.scores).is_not(None), ()),
+            # A literal's type flows into the function results it is an
+            # argument of, which are converted row by row.
             (
                 lambda Event: (
-                    f.coalesce(f.nullif(Event.id, Event.score), Event.amount) > 0
+                    f.coalesce(Event.amount, decimal.Decimal("1e600")) == Event.score
                 ),
                 (),
             ),
-            (
-                lambda Event: (
-                    f.nullif(decimal.Decimal("1e600"), Event.amount) == Event.score
-                ),
-                (),
-            ),
+            # Dropped: their arguments' conversions are not worth checking.
+            (lambda Event: f.greatest(Event.id, 1) > 0, ()),
+            (lambda Event: f.least(Event.id, 1) > 0, ()),
+            (lambda Event: f.nullif(Event.id, 1).is_(None), ()),
         ]:
             with self.subTest():
                 Base = _events(where, args)
-                with self.assertRaisesRegex(ValueError, "fails|overflowing"):
+                with self.assertRaisesRegex(ValueError, "fails|overflowing|a call to"):
                     policy.resolved_policies(Base.metadata)
 
     def test_like_is_on_text(self) -> None:
@@ -1182,14 +1177,14 @@ class TestConversions(unittest.TestCase):
             # Integers convert to numeric or float without failing.
             (lambda Event: Event.amount == Event.id, "events.amount = events.id"),
             (
-                lambda Event: f.greatest(Event.score, Event.id) > 0,
-                "greatest(events.score, events.id) > 0",
+                lambda Event: f.coalesce(Event.score, Event.id) > 0,
+                "coalesce(events.score, events.id) > 0",
             ),
             # A literal takes the other operand's type.
             (lambda Event: Event.score == 1.5, "events.score = 1.5"),
             (
-                lambda Event: f.greatest(Event.score, 1.5) > 0,
-                "greatest(events.score, 1.5) > 0",
+                lambda Event: f.coalesce(Event.score, 1.5) > 0,
+                "coalesce(events.score, 1.5) > 0",
             ),
             (
                 lambda Event: f.coalesce(Event.name, "none") == "x",

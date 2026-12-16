@@ -416,15 +416,12 @@ _FUNCTIONS = frozenset(
         "current_date",
         "current_time",
         "current_timestamp",
-        "greatest",
-        "least",
         "length",
         "localtime",
         "localtimestamp",
         "lower",
         "ltrim",
         "now",
-        "nullif",
         "rtrim",
         "trim",
         "upper",
@@ -508,7 +505,7 @@ _FUNCTION_KINDS = {
 # returns bytea): their arguments must be text.
 _TEXT_ARGUMENT_FUNCTIONS = _TEXT_FUNCTIONS - {"concat"}
 # Functions whose arguments Postgres converts to one type.
-_UNIFYING_FUNCTIONS = frozenset({"coalesce", "greatest", "least"})
+_UNIFYING_FUNCTIONS = frozenset({"coalesce"})
 # Kinds that may be converted to one type, or compared, without a
 # conversion that fails for some values: an integer converts to numeric or
 # float without failing.  Numeric to float overflows, as do a date or a
@@ -927,8 +924,6 @@ class _Where:
             arguments = list(element.clauses.clauses)
             if name in _UNIFYING_FUNCTIONS:
                 self.unify(element, arguments)
-            elif name == "nullif" and len(arguments) == 2:
-                self.compared(element, arguments[0], arguments[1])
             elif name in _TEXT_ARGUMENT_FUNCTIONS:
                 for argument in arguments:
                     if self.kind(argument) not in ("text", None):
@@ -942,7 +937,7 @@ class _Where:
         converts a literal once, when it plans the statement, so whether
         that fails does not depend on the row; but a literal's type is the
         type of the function results it flows into, which are converted
-        row by row (nullif(1e600, amount) = score)."""
+        row by row (coalesce(amount, 1e600) = score)."""
         while isinstance(element, elements.Grouping):
             element = element.element
         if id(element) in self.args:
@@ -962,23 +957,11 @@ class _Where:
             if name in _FUNCTION_KINDS:
                 return _FUNCTION_KINDS[name]
             kinds = [self.kind(a, literal=True) for a in element.clauses.clauses]
-            if name == "nullif" and len(kinds) == 2:
-                # Converted like the operands of =: an integer compared
-                # with a numeric or a float is converted to it.
-                first, second = kinds
-                if first is None or second is None:
-                    return first or second
-                both = {first, second}
-                return (
-                    _common_kind(both)
-                    if both <= {"integer", "numeric", "float"}
-                    else first
-                )
             return _common_kind({k for k in kinds if k is not None})
         return _type_kind(element.type)
 
     def unify(self, element: typing.Any, arguments: list[typing.Any]) -> None:
-        """The arguments of coalesce, greatest or least, which Postgres
+        """The arguments of coalesce, which Postgres
         converts to one type: only conversions that never fail."""
         kinds = {
             kind for argument in arguments if (kind := self.kind(argument)) is not None

@@ -780,12 +780,11 @@ class ExtremeValueTests(unittest.TestCase):
             lambda Event: Event.at.between(Event.day, Event.at_tz),
             lambda Event: f.coalesce(Event.day, f.current_date()) > Event.at,
             lambda Event: Event.day.in_([f.now(), Event.at]),
-            lambda Event: f.nullif(Event.day, f.now()).is_(None),
             lambda Event: Event.day.is_distinct_from(f.localtimestamp()),
             lambda Event: Event.amount == Event.id,
-            lambda Event: f.greatest(Event.amount, Event.id) > 0,
-            lambda Event: f.greatest(Event.score, Event.id) > 0,
-            lambda Event: f.greatest(Event.score, 1.5) > 0,
+            lambda Event: f.coalesce(Event.amount, Event.id) > 0,
+            lambda Event: f.coalesce(Event.score, Event.id) > 0,
+            lambda Event: f.coalesce(Event.score, 1.5) > 0,
         ]
         admin, _ = _new_database()
         self.addCleanup(admin.dispose)
@@ -857,8 +856,7 @@ class WhereExpressionTests(unittest.TestCase):
             sql_func.trim(Author.role) + "!" == role + "!"
         ),
         "functions": lambda Author, role: (
-            sql_func.coalesce(sql_func.nullif(Author.role, ""), "none")
-            == sql_func.lower(role)
+            sql_func.coalesce(Author.role, "none") == sql_func.lower(role)
         ),
     }
 
