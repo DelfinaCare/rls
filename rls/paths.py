@@ -1632,7 +1632,9 @@ class _Read:
     conditions: tuple[elements.ColumnElement, ...]
 
 
-_ALIAS_PREFIX = "rls_p"
+# As ``policy._policy_exists`` names them, so that a policy whose path
+# reads a table named like its own is named the same either way.
+_ALIAS_PREFIX = "rls_"
 
 
 def _reads(
@@ -1656,7 +1658,9 @@ def _reads(
         taken.add(outer.name)
     names = (
         name
-        for name in (f"{_ALIAS_PREFIX}{i}" for i in range(len(steps) + len(taken)))
+        for name in (
+            f"{_ALIAS_PREFIX}{i}" for i in range(1, len(steps) + len(taken) + 1)
+        )
         if name not in taken
     )
     reads = []
@@ -1839,12 +1843,7 @@ def _expression(
             view = sql.table(
                 plan.view.name, sql.column("path_key"), schema=plan.view.schemaname
             )
-            expression = (
-                sqlalchemy.select(sql.literal_column("1"))
-                .select_from(view)
-                .where(view.c.path_key == start)
-                .exists()
-            )
+            expression = policy._policy_exists(table, view, view.c.path_key == start)
         else:
             # A one-step EXISTS, or inline: the tables of the chain with
             # their conditions; the end is compared with the value when

@@ -155,6 +155,72 @@ class TestStrategy(unittest.TestCase):
         Base.models = (User, Note)  # type: ignore[attr-defined]
         return Base
 
+    def test_table_named_like_the_policy_table_is_aliased(self) -> None:
+        # The row being checked is written books.author_id, which Postgres
+        # would resolve to archive.books inside the subquery: the subquery
+        # would then join archive.books with itself and grant every book.
+        def build(strategy: str) -> typing.Any:
+            class Base(orm.DeclarativeBase):
+                pass
+
+            register.base_wrapper(Base)
+
+            class Author(Base):
+                __tablename__ = "authors"
+                id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+                archived = orm.relationship("ArchivedBook", viewonly=True)
+                # Not a path: authors is read under its policies.
+                __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                    policy.Policy.from_sqla(
+                        expr=lambda: sql.true(),
+                        condition_args=[],
+                        cmd=policy.Command.select,
+                    )
+                ]
+
+            class ArchivedBook(Base):
+                __tablename__ = "books"
+                __table_args__ = ({"schema": "archive"},)
+                id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+                author_id = sqlalchemy.Column(
+                    sqlalchemy.Integer, sqlalchemy.ForeignKey("authors.id")
+                )
+                owner_id = sqlalchemy.Column(sqlalchemy.Integer)
+                __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                    policy.Policy.from_column("owner_id", condition_arg=_OWNER)
+                ]
+
+            class Book(Base):
+                __tablename__ = "books"
+                id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+                author_id = sqlalchemy.Column(
+                    sqlalchemy.Integer, sqlalchemy.ForeignKey("authors.id")
+                )
+                author = orm.relationship(Author)
+                __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                    policy.Policy.from_column(
+                        "author",
+                        "archived",
+                        "owner_id",
+                        condition_arg=_OWNER,
+                        strategy=strategy,
+                    )
+                ]
+
+            Base.models = (Author, ArchivedBook, Book)  # type: ignore[attr-defined]
+            return Base
+
+        for strategy in ("inline", "auto"):
+            with self.subTest(strategy=strategy):
+                exprs, _ = _resolve(build(strategy))
+                expected = (
+                    "(EXISTS (SELECT 1 FROM authors JOIN archive.books AS rls_1 "
+                    "ON authors.id = rls_1.author_id "
+                    "WHERE authors.id = books.author_id "
+                    f"AND rls_1.owner_id = {_SETTING}))"
+                )
+                self.assertEqual(exprs["books"], [expected])
+
     def test_from_primary_key_is_from_column_on_the_key(self) -> None:
         def resolve(p: typing.Any) -> tuple[list[str], list[str], list[str]]:
             Base = self._users(p)
@@ -1441,45 +1507,6 @@ def _view_sql(Base: typing.Any, name_part: str) -> list[str]:
     ]
 
 
-def _same_name_models() -> typing.Any:
-    """public.practice has a path to other.practice, which is not proven,
-    so the path reads it under its policies."""
-
-    class Base(orm.DeclarativeBase):
-        pass
-
-    register.base_wrapper(Base)
-
-    class Mirror(Base):
-        __tablename__ = "practice"
-        __table_args__ = ({"schema": "other"},)
-        id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
-        owner_id = sqlalchemy.Column(sqlalchemy.Integer)
-        mirror_id = sqlalchemy.Column(sqlalchemy.Integer)
-        __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-            policy.Policy.from_sqla(
-                expr=lambda: sql.true(),
-                condition_args=[],
-                cmd=policy.Command.select,
-                name="everyone",
-            )
-        ]
-
-    class Practice(Base):
-        __tablename__ = "practice"
-        id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
-        mirror_id = sqlalchemy.Column(
-            sqlalchemy.Integer, sqlalchemy.ForeignKey("other.practice.id")
-        )
-        mirror = orm.relationship(Mirror)
-        __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-            policy.Policy.from_column("mirror", "owner_id", condition_arg=_OWNER)
-        ]
-
-    Base.models = (Mirror, Practice)  # type: ignore[attr-defined]
-    return Base
-
-
 class TestPeerPaths(unittest.TestCase):
     """Paths that read a table more than once, or the policy's own table."""
 
@@ -1494,9 +1521,9 @@ class TestPeerPaths(unittest.TestCase):
         ]
         self.assertEqual(
             view,
-            "SELECT rls_p0.provider_id AS path_key FROM provider_practice AS rls_p0 "
-            "JOIN provider_practice AS rls_p1 ON rls_p0.practice_id = "
-            f"rls_p1.practice_id WHERE rls_p1.provider_id = {_PROVIDER_SETTING}",
+            "SELECT rls_1.provider_id AS path_key FROM provider_practice AS rls_1 "
+            "JOIN provider_practice AS rls_2 ON rls_1.practice_id = "
+            f"rls_2.practice_id WHERE rls_2.provider_id = {_PROVIDER_SETTING}",
         )
         self.assertRegex(
             exprs["provider"][1],
@@ -1560,7 +1587,7 @@ class TestPeerPaths(unittest.TestCase):
             v for v in _view_sql(Base, "rls_path_provider_practice_") if "JOIN" in v
         ]
         self.assertIn(
-            f"WHERE rls_p1.provider_id = {_PROVIDER_SETTING} AND rls_p1.role = 'lead'",
+            f"WHERE rls_2.provider_id = {_PROVIDER_SETTING} AND rls_2.role = 'lead'",
             view,
         )
 
@@ -1586,31 +1613,13 @@ class TestPeerPaths(unittest.TestCase):
         exprs, _ = _resolve(Base)
         self.assertEqual(
             exprs["provider"][1],
-            "(EXISTS (SELECT 1 FROM provider_practice AS rls_p0 "
-            "JOIN practice AS rls_p1 ON rls_p0.practice_id = rls_p1.id "
-            "JOIN provider_practice AS rls_p2 ON rls_p1.id = rls_p2.practice_id "
-            "JOIN practice AS rls_p3 ON rls_p2.practice_id = rls_p3.id "
-            "JOIN provider_practice AS rls_p4 ON rls_p3.id = rls_p4.practice_id "
-            "WHERE rls_p0.provider_id = provider.id "
-            f"AND rls_p4.provider_id = {_PROVIDER_SETTING}))",
-        )
-
-    def test_a_table_named_like_the_policys_in_another_schema(self) -> None:
-        """Inside the subquery, the row being checked is referred to by its
-        table's name, which a table of the same name would capture."""
-
-        Base = _same_name_models()
-        exprs, warned = _resolve(Base)
-        self.assertEqual(len(warned), 1)
-        self.assertEqual(
-            exprs["practice"],
-            [
-                (
-                    "(EXISTS (SELECT 1 FROM other.practice AS rls_p0 "
-                    "WHERE rls_p0.id = practice.mirror_id "
-                    f"AND rls_p0.owner_id = {_SETTING}))"
-                )
-            ],
+            "(EXISTS (SELECT 1 FROM provider_practice AS rls_1 "
+            "JOIN practice AS rls_2 ON rls_1.practice_id = rls_2.id "
+            "JOIN provider_practice AS rls_3 ON rls_2.id = rls_3.practice_id "
+            "JOIN practice AS rls_4 ON rls_3.practice_id = rls_4.id "
+            "JOIN provider_practice AS rls_5 ON rls_4.id = rls_5.practice_id "
+            "WHERE rls_1.provider_id = provider.id "
+            f"AND rls_5.provider_id = {_PROVIDER_SETTING}))",
         )
 
     def _assert_raises(self, regex: str, **kw: typing.Any) -> None:
