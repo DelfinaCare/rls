@@ -60,6 +60,10 @@ class Options:
     # knows that they depend on the session only, and apply to every
     # command, like the policies that read the tables they are on.
     admin_row: bool = False
+    # Providers see the providers of their practices, and the memberships of
+    # those practices: peer paths, which read provider_practice twice, or
+    # read it from its own policy.
+    peers: bool = False
 
 
 EXTERNAL_PRACTICE_POLICY = "practice_hidden"
@@ -118,21 +122,40 @@ def build(options: Options = Options()) -> typing.Any:
         practices = orm.relationship(
             "Practice", secondary="provider_practice", viewonly=True
         )
-        __rls_policies__: typing.ClassVar[list[typing.Any]] = [
-            policy.Policy.from_column("id", condition_arg=PROVIDER),
-            *admin(),
-        ] + (
+        memberships = orm.relationship("ProviderPractice", viewonly=True)
+        __rls_policies__: typing.ClassVar[list[typing.Any]] = (
             [
-                path(
-                    "practices",
-                    "patients",
-                    "id",
-                    condition_arg=PATIENT,
-                    cmd=policy.Command.select,
-                )
+                policy.Policy.from_column("id", condition_arg=PROVIDER),
+                *admin(),
             ]
-            if options.patient_side
-            else []
+            + (
+                [
+                    path(
+                        "memberships",
+                        "practice",
+                        "memberships",
+                        "provider_id",
+                        condition_arg=PROVIDER,
+                        cmd=policy.Command.select,
+                        name="colleagues",
+                    )
+                ]
+                if options.peers
+                else []
+            )
+            + (
+                [
+                    path(
+                        "practices",
+                        "patients",
+                        "id",
+                        condition_arg=PATIENT,
+                        cmd=policy.Command.select,
+                    )
+                ]
+                if options.patient_side
+                else []
+            )
         )
 
     class Practice(Base):
@@ -157,6 +180,13 @@ def build(options: Options = Options()) -> typing.Any:
             if options.patient_side
             else []
         )
+        if options.peers:
+            # Proves practice for the peer paths that cross it.
+            __rls_policies__.append(
+                path(
+                    "memberships", "provider_id", condition_arg=PROVIDER, name="members"
+                )
+            )
         if options.external_practice_policy:
             __rls_policies__.append(
                 policy.ExternalPolicy(name=EXTERNAL_PRACTICE_POLICY)
@@ -262,6 +292,24 @@ def build(options: Options = Options()) -> typing.Any:
                     )
                 ]
                 if options.notes == "conditions"
+                else []
+            )
+            + (
+                # A provider's own memberships, which prove the last
+                # occurrence of provider_practice on the peer paths, and the
+                # memberships of their colleagues, read from provider_practice's
+                # own policy.
+                [
+                    path("provider_id", condition_arg=PROVIDER, name="own"),
+                    path(
+                        "practice",
+                        "memberships",
+                        "provider_id",
+                        condition_arg=PROVIDER,
+                        name="colleagues",
+                    ),
+                ]
+                if options.peers
                 else []
             )
             + (
