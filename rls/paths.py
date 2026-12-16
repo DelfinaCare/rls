@@ -97,10 +97,12 @@ import warnings
 import sqlalchemy
 from sqlalchemy import orm
 from sqlalchemy import sql
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.sql import elements
 from sqlalchemy.sql import operators
 from sqlalchemy.sql import sqltypes
 from sqlalchemy.sql import util as sql_util
+from sqlalchemy.sql import visitors
 
 from rls import policy
 
@@ -409,11 +411,48 @@ def _value(condition_arg: policy.ConditionArg) -> elements.ColumnElement:
 # outside the plan (``<conjunct> AND <plan>``), so views stay shared.  The
 # others are written where their table is read, or on the policy's own row.
 
-# SQL functions a condition may call: built in, immutable, and reading only
-# their arguments.
 # What a ``where`` may contain (see ``_Where``): anything else raises, and
 # the policy can be written with ``from_sqla``.
-_FUNCTIONS = frozenset({"coalesce", "length", "lower", "upper"})
+#
+# SQL functions a where may call, by name (as ``func.<name>``): built in,
+# reading only their arguments (and, for the current date and time, the
+# transaction), and never raising on a row's values.
+_FUNCTIONS = frozenset(
+    {
+        "btrim",
+        "char_length",
+        "coalesce",
+        "concat",
+        "current_date",
+        "current_time",
+        "current_timestamp",
+        "length",
+        "localtime",
+        "localtimestamp",
+        "lower",
+        "ltrim",
+        "now",
+        "rtrim",
+        "trim",
+        "upper",
+    }
+)
+# The classes ``func.<name>`` builds for them: SQLAlchemy's own, so that a
+# GenericFunction registered under one of these names is rejected.
+_FUNCTION_CLASSES = frozenset(
+    {
+        sql.functions.Function,
+        sql.functions.char_length,
+        sql.functions.coalesce,
+        sql.functions.concat,
+        sql.functions.current_date,
+        sql.functions.current_time,
+        sql.functions.current_timestamp,
+        sql.functions.localtime,
+        sql.functions.localtimestamp,
+        sql.functions.now,
+    }
+)
 _COMPARISONS = frozenset(
     {
         operators.eq,
@@ -425,7 +464,112 @@ _COMPARISONS = frozenset(
     }
 )
 _NULL_TESTS = frozenset({operators.is_, operators.is_not})
+_DISTINCT_TESTS = frozenset(
+    {operators.is_distinct_from, operators.is_not_distinct_from}
+)
 _SET_TESTS = frozenset({operators.in_op, operators.not_in_op})
+# Operators whose right side is a LIKE pattern.  Postgres raises when
+# matching reaches a pattern's trailing escape character, which depends on
+# the value matched ('admin' LIKE 'x\\' is false, 'xx' LIKE 'x\\' raises),
+# so the pattern must be a literal that is checked when the policy is
+# built.  Regular expressions are left out: Postgres raises on an invalid
+# one for every value but NULL, and its syntax cannot be checked here.
+_PATTERN_TESTS = frozenset(
+    {
+        operators.like_op,
+        operators.not_like_op,
+        operators.ilike_op,
+        operators.not_ilike_op,
+        operators.startswith_op,
+        operators.not_startswith_op,
+        operators.endswith_op,
+        operators.not_endswith_op,
+        operators.contains_op,
+        operators.not_contains_op,
+        operators.icontains_op,
+        operators.not_icontains_op,
+        operators.istartswith_op,
+        operators.not_istartswith_op,
+        operators.iendswith_op,
+        operators.not_iendswith_op,
+    }
+)
+_RANGE_TESTS = frozenset({operators.between_op, operators.not_between_op})
+# Functions that always return text, which may be concatenated.
+_TEXT_FUNCTIONS = frozenset(
+    {"btrim", "concat", "lower", "ltrim", "rtrim", "trim", "upper"}
+)
+# What the other functions return, as kinds (see ``_Where.kind``).
+_FUNCTION_KINDS = {
+    "char_length": "integer",
+    "current_date": "date",
+    "current_time": "timetz",
+    "current_timestamp": "timestamptz",
+    "length": "integer",
+    "localtime": "time",
+    "localtimestamp": "timestamp",
+    "now": "timestamptz",
+    **dict.fromkeys(_TEXT_FUNCTIONS, "text"),
+}
+# How many arguments each function's built-ins take (at least, at most):
+# with others, it would be an overload that could do anything.
+_ARITIES: dict[str, tuple[int, int | None]] = {
+    **dict.fromkeys(
+        (
+            "current_date",
+            "current_time",
+            "current_timestamp",
+            "localtime",
+            "localtimestamp",
+            "now",
+        ),
+        (0, 0),
+    ),
+    **dict.fromkeys(("char_length", "length", "lower", "upper"), (1, 1)),
+    **dict.fromkeys(("btrim", "ltrim", "rtrim", "trim"), (1, 2)),
+    **dict.fromkeys(("coalesce", "concat"), (1, None)),
+}
+# Text functions that Postgres also has for bytea (btrim(bytea, bytea)
+# returns bytea): their arguments must be text.
+_TEXT_ARGUMENT_FUNCTIONS = _TEXT_FUNCTIONS - {"concat"}
+# Functions whose arguments Postgres converts to one type.
+_UNIFYING_FUNCTIONS = frozenset({"coalesce"})
+# Kinds that may be converted to one type, or compared, without a
+# conversion that fails for some values: an integer converts to numeric or
+# float without failing.  Numeric to float overflows, as do a date or a
+# timestamp to a timestamp with time zone near the end of their ranges.
+_UNIFIABLE_KINDS = (
+    frozenset({"integer", "numeric"}),
+    frozenset({"integer", "float"}),
+)
+# Kinds that Postgres compares with each other: without converting them
+# (dates and timestamps, the integer types), or by a conversion that never
+# fails.
+_COMPARABLE_KINDS = (
+    *_UNIFIABLE_KINDS,
+    frozenset({"date", "timestamp", "timestamptz"}),
+    frozenset({"time", "timetz"}),
+)
+_POSTGRES = postgresql.dialect()
+_ARRAY_OF = "array of "
+_QUOTED = re.compile(r"'(?:[^']|'')*'")
+_INTEGER = re.compile(r"-?\d+")
+_NUMBER = re.compile(r"-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+# The types a LIKE pattern may be of, which render a string unchanged.
+_PLAIN_STRING_TYPES = frozenset(
+    {
+        sqltypes.NullType,
+        sqltypes.String,
+        sqltypes.Text,
+        sqltypes.Unicode,
+        sqltypes.UnicodeText,
+        sqltypes.VARCHAR,
+        sqltypes.CHAR,
+        sqltypes.NVARCHAR,
+        sqltypes.NCHAR,
+        sqltypes.TEXT,
+    }
+)
 _LITERAL_TYPES = (
     str,
     int,
@@ -583,23 +727,137 @@ def _constant_values(
     return left.name, literals
 
 
+def _postgres_types(type_: typing.Any) -> list[typing.Any]:
+    """A SQLAlchemy type, then what it stands for on Postgres in turn: its
+    Postgres variant, a TypeDecorator's implementation, a domain's
+    underlying type.  The last is the type Postgres sees."""
+    types = [type_]
+    for _ in range(100):
+        variant = getattr(type_, "_variant_mapping", {}).get("postgresql")
+        if variant is not None:
+            type_ = variant
+        elif isinstance(type_, sqltypes.TypeDecorator):
+            # A type SQLAlchemy adapts to a native one on Postgres (Interval
+            # to INTERVAL, rather than its emulation's DateTime), else the
+            # decorator's implementation.
+            adapted = type_.dialect_impl(_POSTGRES)
+            if isinstance(adapted, sqltypes.TypeDecorator):
+                adapted = type_.load_dialect_impl(_POSTGRES)
+            type_ = adapted
+        elif isinstance(type_, postgresql.DOMAIN):
+            type_ = type_.data_type
+        else:
+            break
+        types.append(type_)
+    return types
+
+
+def _type_kind(type_: typing.Any) -> str | None:
+    """The kind of a SQLAlchemy type as Postgres sees it (see
+    ``_Where.kind``): see ``_postgres_types``, and an array's element
+    kind."""
+    type_ = _postgres_types(type_)[-1]
+    if isinstance(type_, sqltypes.NullType):
+        return None
+    if isinstance(type_, sqltypes.ARRAY):
+        return f"{_ARRAY_OF}{_type_kind(type_.item_type)}"
+    if isinstance(type_, sqltypes.LargeBinary):
+        return "bytea"
+    if isinstance(type_, sqltypes.Boolean):
+        return "boolean"
+    if isinstance(type_, sqltypes.Integer):
+        return "integer"
+    if isinstance(type_, sqltypes.Float):
+        return "float"
+    if isinstance(type_, sqltypes.Numeric):
+        return "numeric"
+    if isinstance(type_, sqltypes.Enum) and type_.native_enum:
+        return f"enum {type_.name}"
+    if isinstance(type_, sqltypes.String):
+        return "text"
+    if isinstance(type_, sqltypes.DateTime):
+        return "timestamptz" if type_.timezone else "timestamp"
+    if isinstance(type_, sqltypes.Date):
+        return "date"
+    if isinstance(type_, sqltypes.Time):
+        return "timetz" if type_.timezone else "time"
+    if isinstance(type_, sqltypes.Uuid):
+        return "uuid"
+    if isinstance(type_, (sqltypes.Interval, postgresql.INTERVAL)):
+        return "interval"
+    return type(type_).__name__
+
+
+def _render(element: typing.Any) -> str:
+    """``element`` as the policy's SQL has it."""
+    return str(
+        element.compile(dialect=_POSTGRES, compile_kwargs={"literal_binds": True})
+    )
+
+
+def _literal_kind(bind: elements.BindParameter) -> str | None:
+    """The kind Postgres gives a literal, read from the SQL it renders to
+    (its SQLAlchemy type decides that, not its Python value: a Numeric
+    literal of "1e600" renders as a number): numbers are typed, while
+    strings (dates and enum members are written as strings) and NULL take
+    the other operand's type.  Anything else is a kind equal to no other."""
+    try:
+        text = _render(bind)
+    except Exception:  # noqa: BLE001 - a literal it cannot render
+        return f"a literal of {bind.type!r}"
+    if text == "NULL" or _QUOTED.fullmatch(text):
+        return None
+    if text.lower() in ("true", "false"):
+        return "boolean"
+    if _INTEGER.fullmatch(text):
+        # Beyond bigint, Postgres reads an integer as numeric.
+        return "integer" if -(2**63) <= int(text) < 2**63 else "numeric"
+    if _NUMBER.fullmatch(text):
+        return "numeric"
+    return f"a literal {text}"
+
+
+def _common_kind(kinds: set[str]) -> str | None:
+    """The kind Postgres converts ``kinds`` to (``unify`` rejects the
+    conversions that fail for some values).  Kinds Postgres cannot convert
+    to one type make a kind equal to no other, so that whatever compares
+    with it is rejected rather than left unchecked."""
+    if len(kinds) <= 1:
+        return next(iter(kinds), None)
+    if kinds <= {"integer", "numeric", "float"}:
+        return "float" if "float" in kinds else "numeric"
+    return f"a mix of {sorted(kinds)}"
+
+
 @dataclasses.dataclass
 class _Where:
     """Checks a ``where`` against what it may contain:
 
     - conditions: ``&``, ``|`` and ``~`` of conditions, a comparison
-      (``==``, ``!=``, ``<``, ``<=``, ``>``, ``>=``) of two operands, an
-      operand ``IS [NOT] NULL`` (``TRUE``, ``FALSE``), an operand ``[NOT]
-      IN`` literals, a boolean column of the table, ``true()`` and
-      ``false()``, and a boolean function call (``coalesce(flag, false)``);
-    - operands: a column of the table, one of the ``condition_args``, a literal of a
-      plain Python type (``str``, ``int``, ``Decimal``, ``date``, an
-      ``Enum`` member, ...) whose type does not wrap binds in SQL, ``NULL``,
-      and ``lower``, ``upper``, ``length`` and ``coalesce`` of operands.
+      (``==``, ``!=``, ``<``, ``<=``, ``>``, ``>=``, ``IS [NOT] DISTINCT
+      FROM``) of two operands, an operand ``IS [NOT] NULL`` (``TRUE``,
+      ``FALSE``), a comparison of an operand with ``ANY`` or ``ALL`` of an
+      array column or condition_arg (``any_(Model.ids)``), an operand
+      ``[NOT] IN`` literals or operands, an operand
+      ``[NOT] BETWEEN [SYMMETRIC]`` two operands, an operand ``[NOT]
+      [I]LIKE`` (``startswith``, ``endswith``, ``contains`` and their
+      ``i`` forms) a literal pattern that does not end in its escape
+      character, a boolean column of the table,
+      ``true()`` and ``false()``, and a boolean function call
+      (``coalesce(flag, false)``);
+    - operands: a column of the table, one of the ``condition_args``, a
+      literal of a plain Python type (``str``, ``int``, ``Decimal``,
+      ``date``, an ``Enum`` member, ...) whose type does not wrap binds in
+      SQL, ``NULL``, the ``||`` of text operands, and the functions in
+      ``_FUNCTIONS`` of operands.
 
     Every piece of it is SQL whose meaning is known, which reads only the
     row and the session (a view may evaluate it without row level
-    security)."""
+    security), and none of it raises on a row's values, which a session
+    could otherwise use to learn about rows it cannot see: arithmetic and
+    casts, which can, are left out, a LIKE pattern must be a literal
+    checked here, and only text is concatenated (Postgres raises on arrays
+    of different shapes)."""
 
     table: sqlalchemy.Table
     args: dict[int, policy.ConditionArg]
@@ -610,8 +868,11 @@ class _Where:
         raise self.error(
             f"its where contains {what} ({element}); a where may only compare "
             f"columns of {self.table.fullname!r}, condition_args and literals (with "
-            f"==, !=, <, <=, >, >=, is_, in_ and {sorted(_FUNCTIONS)}), "
-            "combined with &, | and ~; write other policies with from_sqla"
+            "==, !=, <, <=, >, >=, is_, is_distinct_from, any_, all_, in_, "
+            "between, like, "
+            "ilike, startswith, endswith, contains, || of text and "
+            f"{sorted(_FUNCTIONS)}), combined with &, | and ~; write other "
+            "policies with from_sqla"
         )
 
     def condition(self, element: typing.Any) -> None:
@@ -643,9 +904,25 @@ class _Where:
             if not isinstance(element.type, sqltypes.Boolean):
                 self.reject(element, "a column that is not boolean as a condition")
         elif isinstance(element, elements.BinaryExpression):
-            if element.operator in _COMPARISONS:
+            if element.operator in _COMPARISONS and isinstance(
+                element.right, elements.CollectionAggregate
+            ):
+                # x = ANY (array), x <> ALL (array)
+                self.operand(element.left)
+                self.array(element.right)
+                array: typing.Any = element.right.element
+                while isinstance(array, elements.Grouping):
+                    array = array.element
+                item = str(_type_kind(array.type))[len(_ARRAY_OF) :]
+                self.compared_kinds(
+                    element,
+                    self.kind(element.left),
+                    None if item == "None" else item,
+                )
+            elif element.operator in _COMPARISONS | _DISTINCT_TESTS:
                 self.operand(element.left)
                 self.operand(element.right)
+                self.compared(element, element.left, element.right)
             elif element.operator in _NULL_TESTS:
                 self.operand(element.left)
                 if not isinstance(
@@ -654,7 +931,52 @@ class _Where:
                     self.reject(element, "IS with something other than NULL")
             elif element.operator in _SET_TESTS:
                 self.operand(element.left)
-                self.literals(element.right)
+                self.members(element.right)
+                right = element.right
+                if isinstance(right, elements.Grouping) and isinstance(
+                    right.element, elements.ClauseList
+                ):
+                    # Postgres compares members that read the row pairwise
+                    # (an OR of comparisons), and converts the others (no
+                    # column) to one type for = ANY, which fails, if it
+                    # does, on every row alike.
+                    for member in right.element.clauses:
+                        self.compared(element, element.left, member)
+            elif element.operator in _RANGE_TESTS:
+                self.operand(element.left)
+                bounds = element.right
+                if (
+                    not isinstance(bounds, elements.ExpressionClauseList)
+                    or bounds.operator is not operators.and_
+                    or len(bounds.clauses) != 2
+                ):
+                    self.reject(element, "BETWEEN without two bounds")
+                for bound in bounds.clauses:
+                    self.operand(bound)
+                    self.compared(element, element.left, bound)
+                self.boolean(element)
+            elif element.operator in _PATTERN_TESTS:
+                self.operand(element.left)
+                for part in visitors.iterate(element):
+                    type_ = getattr(part, "type", None)
+                    if any(
+                        getattr(t, "collation", None) for t in _postgres_types(type_)
+                    ):
+                        # A nondeterministic collation makes ILIKE (and
+                        # LIKE before Postgres 18) raise on every value
+                        # but NULL.
+                        self.reject(
+                            element,
+                            f"a LIKE of {type_!r}, which has a collation",
+                        )
+                if self.kind(element.left) not in ("text", None):
+                    # bytea LIKE decodes the pattern's escapes first, so
+                    # the check of its trailing escape would not hold.
+                    self.reject(
+                        element, f"LIKE on {self.kind(element.left)}, which is not text"
+                    )
+                self.pattern(element)
+                self.boolean(element)
             else:
                 self.reject(
                     element,
@@ -674,18 +996,219 @@ class _Where:
             self.literals(element)
         elif isinstance(element, (elements.Null, elements.True_, elements.False_)):
             pass
+        elif (
+            isinstance(element, elements.BinaryExpression)
+            and element.operator is operators.concat_op
+        ):
+            self.text(element.left)
+            self.text(element.right)
+        elif (
+            isinstance(element, elements.ExpressionClauseList)
+            and element.operator is operators.concat_op
+        ):
+            # a || b || c
+            for part in element.clauses:
+                self.text(part)
         elif isinstance(element, sql.functions.FunctionElement):
             # A schema-qualified name (func.app.lower) may be any function.
             if (
-                type(element) not in (sql.functions.Function, sql.functions.coalesce)
+                type(element) not in _FUNCTION_CLASSES
                 or getattr(element, "packagenames", None)
                 or element.name.lower() not in _FUNCTIONS
             ):
                 self.reject(element, f"a call to {element.name}()")
+            if _render(element).startswith('"'):
+                # A quoted_name compiles as a quoted identifier ("TRIM"),
+                # which names some other function than the built-in.
+                self.reject(element, f"a call to a quoted {element.name}()")
+            name = element.name.lower()
+            least, most = _ARITIES[name]
+            count = len(element.clauses.clauses)
+            if count < least or (most is not None and count > most):
+                self.reject(element, f"{name}() with {count} arguments")
             for argument in element.clauses.clauses:
                 self.operand(argument)
+            arguments = list(element.clauses.clauses)
+            if name in _UNIFYING_FUNCTIONS:
+                self.unify(element, arguments)
+            elif name in _TEXT_ARGUMENT_FUNCTIONS:
+                for argument in arguments:
+                    if self.kind(argument) not in ("text", None):
+                        self.reject(element, f"{name}() of {self.kind(argument)}")
         else:
             self.reject(element, type(element).__name__)
+
+    def kind(self, element: typing.Any, *, literal: bool = False) -> str | None:
+        """What Postgres sees an operand as, for the conversions that can
+        fail on it.  A literal is None, unless ``literal``: Postgres
+        converts a literal once, when it plans the statement, so whether
+        that fails does not depend on the row; but a literal's type is the
+        type of the function results it flows into, which are converted
+        row by row (coalesce(amount, 1e600) = score)."""
+        while isinstance(element, elements.Grouping):
+            element = element.element
+        if id(element) in self.args:
+            return _type_kind(element.type)
+        if isinstance(element, elements.BindParameter):
+            return _literal_kind(element) if literal else None
+        if isinstance(element, elements.Null):
+            return None
+        if isinstance(element, (elements.True_, elements.False_)):
+            return "boolean" if literal else None
+        if isinstance(
+            element, (elements.BinaryExpression, elements.ExpressionClauseList)
+        ) and (element.operator is operators.concat_op):
+            return "text"
+        if isinstance(element, sql.functions.FunctionElement):
+            name = element.name.lower()
+            if name in _FUNCTION_KINDS:
+                return _FUNCTION_KINDS[name]
+            kinds = [self.kind(a, literal=True) for a in element.clauses.clauses]
+            return _common_kind({k for k in kinds if k is not None})
+        return _type_kind(element.type)
+
+    def unify(self, element: typing.Any, arguments: list[typing.Any]) -> None:
+        """The arguments of coalesce, which Postgres
+        converts to one type: only conversions that never fail."""
+        kinds = {
+            kind for argument in arguments if (kind := self.kind(argument)) is not None
+        }
+        if len(kinds) > 1 and not any(kinds <= ok for ok in _UNIFIABLE_KINDS):
+            self.reject(
+                element,
+                f"arguments of {sorted(kinds)}, which Postgres converts to one "
+                "type, a conversion that fails for some values (a date beyond "
+                "the timestamp range, a numeric beyond the float range)",
+            )
+
+    def compared(
+        self, element: typing.Any, left: typing.Any, right: typing.Any
+    ) -> None:
+        """Two operands of a comparison: of the same kind, or of kinds that
+        Postgres compares without a conversion that fails for some values
+        (a numeric compared with a float is converted to float)."""
+        self.compared_kinds(element, self.kind(left), self.kind(right))
+
+    def compared_kinds(
+        self, element: typing.Any, left: str | None, right: str | None
+    ) -> None:
+        if left is None or right is None or left == right:
+            return
+        if not any({left, right} <= ok for ok in _COMPARABLE_KINDS):
+            self.reject(
+                element,
+                f"a comparison of {left} with {right}, which Postgres converts "
+                "to one type, or cannot compare (a numeric compared with a "
+                "float is converted to float, overflowing for some values)",
+            )
+
+    @staticmethod
+    def boolean(element: elements.BinaryExpression) -> None:
+        # SQLAlchemy leaves BETWEEN untyped,
+        # and a policy must be a boolean expression.
+        if isinstance(element.type, sqltypes.NullType):
+            element.type = sqltypes.BOOLEANTYPE
+
+    def array(self, element: elements.CollectionAggregate) -> None:
+        """``ANY`` or ``ALL`` of an array column of the table or of one of
+        the ``condition_args``."""
+        if element.operator not in (operators.any_op, operators.all_op) or (
+            element.modifier is not None
+        ):
+            self.reject(element, "an aggregate other than ANY and ALL")
+        array: typing.Any = element.element
+        while isinstance(array, elements.Grouping):
+            array = array.element
+        if id(array) in self.args:
+            self.used.add(id(array))
+        elif isinstance(array, sqlalchemy.Column):
+            self.column(array)
+        else:
+            self.reject(
+                element, "ANY or ALL of something other than a column or condition_arg"
+            )
+        if not (_type_kind(array.type) or "").startswith(_ARRAY_OF):
+            # As Postgres sees it: an array's postgresql variant may differ.
+            self.reject(element, f"ANY or ALL of {array.type!r}, which is not an array")
+
+    def members(self, element: typing.Any) -> None:
+        """The right side of ``IN``: literals, or a list of operands."""
+        if isinstance(element, elements.Grouping) and isinstance(
+            element.element, elements.ClauseList
+        ):
+            if element.element.operator is not operators.comma_op:
+                self.reject(element, "IN without a list")
+            for member in element.element.clauses:
+                self.operand(member)
+        else:
+            self.literals(element)
+
+    def text(self, element: typing.Any) -> None:
+        """An operand of ``||``, which must be text: Postgres concatenates
+        arrays too, and raises on arrays of different shapes."""
+        self.operand(element)
+        kind = self.kind(element, literal=True)
+        if kind not in ("text", None):
+            self.reject(element, f"|| of {kind}, which is not text")
+
+    def pattern(self, element: elements.BinaryExpression) -> None:
+        """The pattern of ``LIKE``: a string literal that does not end in
+        its escape character, so that matching never raises, whatever the
+        row."""
+        pattern: typing.Any = element.right
+        while isinstance(pattern, elements.Grouping):
+            pattern = pattern.element
+        if not isinstance(pattern, elements.BindParameter) or not isinstance(
+            pattern.value, str
+        ):
+            self.reject(
+                element,
+                "a LIKE pattern that is not a string literal (Postgres raises "
+                "on a pattern that ends in its escape character, depending on "
+                "the row matched, so only a literal can be checked)",
+            )
+        self.literals(pattern)
+        if type(pattern.type) not in _PLAIN_STRING_TYPES or getattr(
+            pattern.type, "_variant_mapping", None
+        ):
+            # Another type may change the literal when it is rendered (a
+            # TypeDecorator's process_bind_param, a literal processor), so
+            # the pattern checked would not be the pattern Postgres sees.
+            self.reject(
+                element,
+                f"a LIKE pattern of {pattern.type!r}, which may change it "
+                "when it is rendered (use sqlalchemy.literal(pattern, "
+                "sqlalchemy.String))",
+            )
+        escape = element.modifiers.get("escape")
+        if escape is None:
+            escape = "\\"
+        if not isinstance(escape, str) or len(escape) > 1:
+            self.reject(element, "an escape that is not one character")
+        if not escape:
+            return
+        # The pattern as Postgres sees it: autoescape escapes the literal,
+        # and startswith, endswith and contains add '%' around it, which
+        # may be the escape character itself (escape="%").
+        value = pattern.value
+        if element.modifiers.get("autoescape"):
+            value = (
+                value.replace(escape, escape * 2)
+                .replace("%", escape + "%")
+                .replace("_", escape + "_")
+            )
+        name = element.operator.__name__
+        if "startswith" in name or "contains" in name:
+            value += "%"
+        if "endswith" in name or "contains" in name:
+            value = "%" + value
+        trailing = len(value) - len(value.rstrip(escape))
+        if trailing % 2:
+            self.reject(
+                element,
+                "a LIKE pattern that ends in its escape character (with the "
+                "'%' that startswith and contains add)",
+            )
 
     def column(self, element: sqlalchemy.Column) -> None:
         if element.table is not self.table:
@@ -740,8 +1263,13 @@ def _compile_where(
         )
     if hasattr(result, "__clause_element__"):
         result = result.__clause_element__()
-    if not isinstance(result, elements.ColumnElement) or not isinstance(
-        result.type, sqltypes.Boolean
+    if not isinstance(result, elements.ColumnElement) or not (
+        isinstance(result.type, sqltypes.Boolean)
+        # SQLAlchemy does not type BETWEEN.
+        or (
+            isinstance(result, elements.BinaryExpression)
+            and result.operator in _RANGE_TESTS | _PATTERN_TESTS
+        )
     ):
         raise error("its where must return a SQLAlchemy boolean expression")
     used: set[int] = set()

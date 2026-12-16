@@ -19,9 +19,14 @@ from sqlalchemy.sql import visitors
 
 _CONDITION_ARGS_PREFIX = "rls"
 
+# Policies, views and functions are compiled to SQL text with their
+# literals inline, and later executed as text (``sqlalchemy.text``), which
+# escapes "%" for drivers with a "%" paramstyle by itself: compiling for
+# such a paramstyle too would double the "%" of a literal ("50%" stored as
+# "50%%", and a LIKE pattern changed).
+_POSTGRES_DIALECT = postgresql.dialect(paramstyle="named")
 # Used to quote identifiers (reserved words, mixed case, special characters)
 # when building DDL statements.
-_POSTGRES_DIALECT = postgresql.dialect()
 _IDENTIFIER_PREPARER = _POSTGRES_DIALECT.identifier_preparer
 
 # Postgres silently truncates identifiers longer than NAMEDATALEN - 1 bytes.
@@ -286,11 +291,12 @@ class Step:
     condition is on the policy's own row.
 
     The expression may only compare columns of that row's table, literals
-    and the ``condition_args`` (``==``, ``!=``, ``<``, ..., ``is_``, ``in_``),
-    with ``lower``, ``upper``, ``length`` and ``coalesce``, combined with
-    ``&``, ``|`` and ``~``, since the policy may evaluate it in a view that
-    reads its table without row level security; see the README for the
-    full list.  Python's ``and``, ``or`` and ``not`` on SQL comparisons
+    and the ``condition_args`` (``==``, ``!=``, ``<``, ..., ``is_``,
+    ``is_distinct_from``, ``in_``, ``between``, ``like`` and ``ilike`` with
+    a literal pattern, ...), with a few functions such as ``lower`` and
+    ``coalesce``, combined with ``&``, ``|`` and ``~``, since the policy may
+    evaluate it in a view that reads its table without row level security;
+    see the README for the full list.  Python's ``and``, ``or`` and ``not`` on SQL comparisons
     raise.  Every ``condition_args`` value must be used.
     """
 

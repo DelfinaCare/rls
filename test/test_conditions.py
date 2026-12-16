@@ -1,11 +1,13 @@
 """Conditions on the rows of a path (``Step``) and ``Policy.from_row``: how
 they are declared, validated, written and used in proofs."""
 
+import decimal
 import typing
 import unittest
 
 import pydantic
 import sqlalchemy
+import sqlalchemy.dialects.postgresql
 from sqlalchemy import orm
 from sqlalchemy import sql
 
@@ -275,6 +277,275 @@ class TestValidation(unittest.TestCase):
 
     def test_not_boolean(self) -> None:
         self._assert_raises("boolean expression", lambda Book: Book.id)
+
+
+class TestExpressions(unittest.TestCase):
+    """The SQL a ``where`` may use beyond comparisons: each reads only the
+    row and the session, and none raises on a row's values."""
+
+    def _expr(self, where: typing.Any, args: typing.Any = ()) -> str:
+        Base = test_paths._library(
+            [],
+            author_policies=[
+                policy.Policy.from_row(where=where, condition_args=list(args))
+            ],
+        )
+        exprs, _ = test_paths._resolve(Base)
+        (expr,) = exprs["authors"]
+        return expr
+
+    def _assert_raises(
+        self, regex: str, where: typing.Any, args: typing.Any = ()
+    ) -> None:
+        with self.assertRaisesRegex(ValueError, regex):
+            self._expr(where, args)
+
+    def test_distinct_from(self) -> None:
+        self.assertEqual(
+            self._expr(
+                lambda Author, role: Author.role.is_distinct_from(role), [_ROLE]
+            ),
+            f"authors.role IS DISTINCT FROM {_ROLE_SETTING}",
+        )
+        self.assertEqual(
+            self._expr(lambda Author: Author.role.is_not_distinct_from("admin")),
+            "authors.role IS NOT DISTINCT FROM 'admin'",
+        )
+
+    def test_like(self) -> None:
+        cases = {
+            "authors.role LIKE 'a%'": lambda Author: Author.role.like("a%"),
+            "authors.role NOT LIKE 'a%'": lambda Author: Author.role.not_like("a%"),
+            "authors.role ILIKE 'a%' ESCAPE '/'": lambda Author: Author.role.ilike(
+                "a%", escape="/"
+            ),
+            "authors.role NOT ILIKE 'a%'": lambda Author: ~Author.role.ilike("a%"),
+            "(authors.role LIKE 'a' || '%')": lambda Author: Author.role.startswith(
+                "a"
+            ),
+            "(authors.role LIKE '%' || 'a')": lambda Author: Author.role.endswith("a"),
+            "(authors.role LIKE '%' || 'a' || '%')": lambda Author: (
+                Author.role.contains("a")
+            ),
+            "(authors.role ILIKE 'a' || '%')": lambda Author: Author.role.istartswith(
+                "a"
+            ),
+            "(authors.role LIKE '50/%' || '%' ESCAPE '/')": lambda Author: (
+                Author.role.startswith("50%", autoescape=True)
+            ),
+        }
+        for expected, where in cases.items():
+            with self.subTest(expected):
+                self.assertEqual(self._expr(where), expected)
+
+    def test_pattern_must_be_a_literal(self) -> None:
+        """Postgres raises when matching reaches a pattern's trailing escape
+        character, which depends on the value matched ('admin' LIKE 'x\\'
+        is false, 'xx' LIKE 'x\\' raises): a pattern from the row or the
+        session would let a session probe rows it cannot see through
+        errors, so only a literal, checked here, is allowed."""
+        for where, args in (
+            (lambda Author: Author.role.like(Author.role), []),
+            (lambda Author: Author.role.like(sql.func.lower(Author.role)), []),
+            (lambda Author: sqlalchemy.literal("x").like(Author.role), []),
+            (lambda Author: Author.role.contains(Author.role), []),
+            (lambda Author, role: Author.role.like(role), [_ROLE]),
+            (lambda Author, role: Author.role.endswith(role), [_ROLE]),
+        ):
+            with self.subTest():
+                self._assert_raises(
+                    "a LIKE pattern that is not a string literal", where, args
+                )
+
+    def test_pattern_ending_in_its_escape(self) -> None:
+        for where in (
+            lambda Author: Author.role.like("x\\"),
+            lambda Author: Author.role.ilike("x\\\\\\"),
+            lambda Author: Author.role.endswith("x\\"),
+            lambda Author: Author.role.like("x/", escape="/"),
+            # The '%' that startswith and contains add is the escape.
+            lambda Author: Author.role.startswith("x", escape="%"),
+            lambda Author: Author.role.contains("a", escape="%"),
+            lambda Author: Author.role.istartswith("", escape="%"),
+        ):
+            with self.subTest():
+                self._assert_raises("ends in its escape character", where)
+        # An escaped escape, another escape, no escape, or autoescape.
+        self.assertEqual(
+            self._expr(lambda Author: Author.role.like("x\\\\")),
+            "authors.role LIKE 'x\\\\'",
+        )
+        self.assertEqual(
+            self._expr(lambda Author: Author.role.like("x\\", escape="/")),
+            "authors.role LIKE 'x\\' ESCAPE '/'",
+        )
+        self.assertEqual(
+            self._expr(lambda Author: Author.role.like("x\\", escape="")),
+            "authors.role LIKE 'x\\' ESCAPE ''",
+        )
+        self.assertEqual(
+            self._expr(lambda Author: Author.role.startswith("x#_", escape="#")),
+            "(authors.role LIKE 'x#_' || '%' ESCAPE '#')",
+        )
+        self.assertEqual(
+            self._expr(lambda Author: Author.role.endswith("x/", autoescape=True)),
+            "(authors.role LIKE '%' || 'x//' ESCAPE '/')",
+        )
+        self._assert_raises(
+            "an escape that is not one character",
+            lambda Author: Author.role.like("x", escape="ab"),
+        )
+
+    def test_regular_expressions(self) -> None:
+        """Postgres raises on an invalid regular expression for every value
+        but NULL, and its syntax cannot be checked when the policy is
+        built."""
+        self._assert_raises(
+            "regexp_match|boolean expression",
+            lambda Author: Author.role.regexp_match("^a") & sqlalchemy.true(),
+        )
+
+    def test_concatenation_is_of_text(self) -> None:
+        """Postgres concatenates arrays too, and raises on arrays of
+        different shapes."""
+        ids = policy.ConditionArg(
+            comparator_name="ids",
+            type=sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Integer),
+        )
+        self._assert_raises(
+            "which is not text",
+            lambda Author, ids: (ids + ids) == ids,
+            [ids],
+        )
+        self._assert_raises(
+            "which is not text",
+            lambda Author, ids: (sql.func.coalesce(ids, ids) + ids) == ids,
+            [ids],
+        )
+
+    def test_any_and_all(self) -> None:
+        ids = policy.ConditionArg(
+            comparator_name="ids",
+            type=sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Integer),
+        )
+        setting = (
+            "CAST((SELECT CAST(nullif(current_setting('rls.ids', true), '') "
+            "AS INTEGER[])) AS INTEGER[])"
+        )
+        self.assertEqual(
+            self._expr(lambda Author, ids: Author.id == sqlalchemy.any_(ids), [ids]),
+            f"authors.id = ANY ({setting})",
+        )
+        self.assertEqual(
+            self._expr(lambda Author, ids: Author.id != sqlalchemy.all_(ids), [ids]),
+            f"authors.id != ALL ({setting})",
+        )
+        self._assert_raises(
+            "ANY or ALL of something other than a column or condition_arg",
+            lambda Author: (
+                Author.id
+                == sqlalchemy.any_(
+                    sqlalchemy.literal(
+                        [1, 2], sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Integer)
+                    )
+                )
+            ),
+        )
+        # Postgres rejects ANY of a scalar when the policy is created.
+        self._assert_raises(
+            "which is not an array",
+            lambda Author: Author.id == sqlalchemy.any_(Author.id),
+        )
+        self._assert_raises(
+            "which is not an array",
+            lambda Author, owner: Author.id == sqlalchemy.any_(owner),
+            [test_paths._OWNER],
+        )
+
+    def test_between(self) -> None:
+        self.assertEqual(
+            self._expr(lambda Author: Author.id.between(1, 5)),
+            "authors.id BETWEEN 1 AND 5",
+        )
+        self.assertEqual(
+            self._expr(lambda Author: ~Author.id.between(1, 5, symmetric=True)),
+            "authors.id NOT BETWEEN SYMMETRIC 1 AND 5",
+        )
+        self.assertEqual(
+            self._expr(
+                lambda Author, owner: Author.id.between(Author.owner_id, owner),
+                [test_paths._OWNER],
+            ),
+            f"authors.id BETWEEN authors.owner_id AND {test_paths._SETTING}",
+        )
+
+    def test_in_operands(self) -> None:
+        self.assertEqual(
+            self._expr(
+                lambda Author, owner: owner.in_([Author.id, Author.owner_id]),
+                [test_paths._OWNER],
+            ),
+            f"{test_paths._SETTING} IN (authors.id, authors.owner_id)",
+        )
+        self._assert_raises(
+            r"ColumnClause \(id\)",
+            lambda Author: Author.id.in_([Author.owner_id, sql.column("id")]),
+        )
+
+    def test_concatenation_and_functions(self) -> None:
+        self.assertEqual(
+            self._expr(
+                lambda Author, role: (
+                    sql.func.trim(Author.role) + "_" + sql.func.lower(role) == "a_b"
+                ),
+                [_ROLE],
+            ),
+            f"(trim(authors.role) || '_' || lower({_ROLE_SETTING})) = 'a_b'",
+        )
+        self.assertEqual(
+            self._expr(
+                lambda Author: (
+                    sql.func.coalesce(Author.id, Author.owner_id)
+                    > sql.func.char_length(Author.role)
+                )
+            ),
+            "coalesce(authors.id, authors.owner_id) > char_length(authors.role)",
+        )
+
+    def test_current_time(self) -> None:
+        self.assertEqual(
+            self._expr(lambda Author: sql.func.now() > sql.func.current_date()),
+            "now() > CURRENT_DATE",
+        )
+
+    def test_rejected(self) -> None:
+        """Arithmetic and casts can raise on a row's values (overflow,
+        division by zero, an invalid input), and other functions are not
+        known to be safe."""
+        cases = {
+            r"BinaryExpression \(authors.id \+": lambda Author: Author.id + 1 > 2,
+            r"BinaryExpression \(:id_1 /": lambda Author: 1 / Author.id > 2,
+            "Cast": lambda Author: sqlalchemy.cast(Author.role, sqlalchemy.Integer) > 1,
+            r"call to abs\(\)": lambda Author: sql.func.abs(Author.id) > 1,
+            r"call to sum\(\)": lambda Author: sql.func.sum(Author.id) > 1,
+            r"call to now\(\)": lambda Author: sql.func.app.now() > 1,
+        }
+        for regex, where in cases.items():
+            with self.subTest(regex):
+                self._assert_raises(regex, where)
+
+    def test_generic_function_named_like_an_allowed_one(self) -> None:
+        """A GenericFunction registered under an allowed name is whatever
+        it is registered as, not the builtin."""
+
+        class trim(sql.functions.GenericFunction):
+            type = sqlalchemy.String()
+            name = "trim"
+            _register = False
+
+        self._assert_raises(
+            r"call to trim\(\)", lambda Author: trim(Author.role) == "a"
+        )
 
 
 class TestFromRow(unittest.TestCase):
@@ -792,6 +1063,294 @@ class TestSharedSessionPolicies(unittest.TestCase):
         )
         self.assertEqual(warned, [])
         self.assertIn(f"{_ROLE_SETTING} = 'admin' AND (EXISTS", exprs["books"][0])
+
+
+def _events(where: typing.Any, args: typing.Any = ()) -> typing.Any:
+    class Base(orm.DeclarativeBase):
+        pass
+
+    register.base_wrapper(Base)
+
+    class Event(Base):
+        __tablename__ = "events"
+        id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+        day = sqlalchemy.Column(sqlalchemy.Date)
+        at = sqlalchemy.Column(sqlalchemy.DateTime)
+        at_tz = sqlalchemy.Column(sqlalchemy.DateTime(timezone=True))
+        amount = sqlalchemy.Column(sqlalchemy.Numeric)
+        score = sqlalchemy.Column(sqlalchemy.Float)
+        name = sqlalchemy.Column(sqlalchemy.String)
+        payload = sqlalchemy.Column(sqlalchemy.LargeBinary)
+        # Text elsewhere, bytea on Postgres.
+        blob = sqlalchemy.Column(
+            sqlalchemy.String().with_variant(sqlalchemy.LargeBinary(), "postgresql")
+        )
+        amounts: sqlalchemy.Column[typing.Any] = sqlalchemy.Column(
+            sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Numeric)
+        )
+        scores: sqlalchemy.Column[typing.Any] = sqlalchemy.Column(
+            sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Float)
+        )
+        # Float elsewhere, numeric on Postgres.
+        fscores: sqlalchemy.Column[typing.Any] = sqlalchemy.Column(
+            sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Float).with_variant(
+                sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Numeric), "postgresql"
+            )
+        )
+        gap = sqlalchemy.Column(sqlalchemy.Interval)
+        name_ci = sqlalchemy.Column(sqlalchemy.String(collation="ci"))
+        name_ci_pg = sqlalchemy.Column(
+            sqlalchemy.String().with_variant(
+                sqlalchemy.String(collation="ci"), "postgresql"
+            )
+        )
+        amount_d: sqlalchemy.Column[typing.Any] = sqlalchemy.Column(
+            sqlalchemy.dialects.postgresql.DOMAIN("amount_d", sqlalchemy.Numeric)
+        )
+        score_d: sqlalchemy.Column[typing.Any] = sqlalchemy.Column(
+            sqlalchemy.dialects.postgresql.DOMAIN("score_d", sqlalchemy.Float)
+        )
+        __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+            policy.Policy.from_row(where=where, condition_args=list(args))
+        ]
+
+    Base.models = (Event,)  # type: ignore[attr-defined]
+    return Base
+
+
+class TestConversions(unittest.TestCase):
+    """Postgres converts an operand to the other's type where it has no
+    operator for both, and some conversions fail for some values: a where
+    may not need them."""
+
+    _SCORES = policy.ConditionArg(
+        comparator_name="scores",
+        type=sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Float),
+    )
+
+    def test_rejected(self) -> None:
+        f = sql.func
+        for where, args in [
+            # A date beyond the timestamp range (400000-01-01) overflows.
+            (lambda Event: f.coalesce(Event.day, f.now()) > f.now(), ()),
+            (lambda Event: f.coalesce(Event.day, f.localtimestamp()) > f.now(), ()),
+            (lambda Event: f.coalesce(Event.at, f.now()) > f.now(), ()),
+            # A numeric beyond the float range overflows.
+            (lambda Event: Event.amount == Event.score, ()),
+            (lambda Event: Event.score < Event.amount, ()),
+            (lambda Event: Event.amount.in_([Event.score, Event.id]), ()),
+            (lambda Event: Event.score.between(Event.amount, 1), ()),
+            (lambda Event: f.coalesce(Event.amount, Event.score) > 0, ()),
+            (
+                lambda Event, scores: Event.amount == sqlalchemy.any_(scores),
+                [self._SCORES],
+            ),
+            # Arrays convert element by element.
+            (lambda Event: f.coalesce(Event.amounts, Event.scores).is_not(None), ()),
+            # A literal's type flows into the function results it is an
+            # argument of, which are converted row by row.
+            (
+                lambda Event: (
+                    f.coalesce(Event.amount, decimal.Decimal("1e600")) == Event.score
+                ),
+                (),
+            ),
+            # A float literal makes coalesce's result float.
+            (lambda Event: f.coalesce(Event.score, 1.5) == Event.amount, ()),
+            # Beyond bigint, an integer literal is numeric.
+            (lambda Event: f.coalesce(Event.id, 10**400) == Event.score, ()),
+            # A literal's kind is what it renders to: a number here.
+            (
+                lambda Event: (
+                    f.coalesce(
+                        Event.id, sqlalchemy.literal("1e600", sqlalchemy.Numeric)
+                    )
+                    == Event.score
+                ),
+                (),
+            ),
+            # An array's Postgres variant has numeric elements.
+            (lambda Event: Event.score == sqlalchemy.any_(Event.fscores), ()),
+            # A quoted name is not the built-in function.
+            (
+                lambda Event: (
+                    sql.functions.Function(
+                        sqlalchemy.sql.elements.quoted_name("TRIM", None), Event.name
+                    )
+                    == "x"
+                ),
+                (),
+            ),
+            # The built-in now() takes no arguments.
+            (lambda Event: f.now(Event.id) > Event.at, ()),
+            (lambda Event: f.current_date(Event.id) > Event.day, ()),
+            # Nor do other built-ins take other argument counts.
+            (
+                lambda Event: f.btrim(Event.name, Event.name, Event.name) == "x",
+                (),
+            ),
+            (lambda Event: f.lower(Event.name, Event.name) == "x", ()),
+            (lambda Event: f.concat() == "x", ()),
+            # Domains are of their underlying types.
+            (lambda Event: Event.amount_d == Event.score_d, ()),
+            # Types Postgres cannot match compare with nothing.
+            (lambda Event: f.coalesce(Event.name, 5) == Event.id, ()),
+            # Dropped: their arguments' conversions are not worth checking.
+            (lambda Event: f.greatest(Event.id, 1) > 0, ()),
+            (lambda Event: f.least(Event.id, 1) > 0, ()),
+            (lambda Event: f.nullif(Event.id, 1).is_(None), ()),
+        ]:
+            with self.subTest():
+                Base = _events(where, args)
+                with self.assertRaisesRegex(
+                    ValueError, "fails|overflowing|a call to|a mix of|arguments"
+                ):
+                    policy.resolved_policies(Base.metadata)
+
+    def test_like_is_on_text(self) -> None:
+        # bytea LIKE decodes the pattern's escapes: 'x\\\\' ends in one.
+        for where in (
+            lambda Event: Event.payload.like("x\\\\"),
+            # The Postgres variant is bytea.
+            lambda Event: Event.blob.like("x\\\\"),
+            # btrim(bytea, bytea) is bytea.
+            lambda Event: sql.func.btrim(Event.payload, "z").like("x\\\\"),
+            lambda Event: Event.blob + "x" == "y",
+        ):
+            with self.subTest():
+                Base = _events(where)
+                with self.assertRaisesRegex(ValueError, "bytea"):
+                    policy.resolved_policies(Base.metadata)
+
+    def test_intervals(self) -> None:
+        """A generic Interval is an interval on Postgres, as is INTERVAL
+        (not the DateTime that emulates it elsewhere)."""
+        gap = policy.ConditionArg(
+            comparator_name="gap", type=sqlalchemy.dialects.postgresql.INTERVAL()
+        )
+        exprs, _ = test_paths._resolve(
+            _events(lambda Event, gap: Event.gap < gap, [gap])
+        )
+        self.assertEqual(len(exprs["events"]), 1)
+        self.assertIn("events.gap <", exprs["events"][0])
+        Base = _events(lambda Event: Event.gap == Event.at)
+        with self.assertRaisesRegex(ValueError, "interval with timestamp"):
+            policy.resolved_policies(Base.metadata)
+
+    def test_like_has_no_collation(self) -> None:
+        """A nondeterministic collation makes ILIKE raise on every value but
+        NULL, and so LIKE before Postgres 18."""
+        for where in (
+            lambda Event: Event.name_ci.ilike("a"),
+            lambda Event: sql.func.lower(Event.name_ci).like("a"),
+            # The Postgres variant has the collation.
+            lambda Event: Event.name_ci_pg.ilike(
+                sqlalchemy.literal("a", sqlalchemy.String)
+            ),
+            lambda Event: Event.name.like(
+                sqlalchemy.literal("a", sqlalchemy.String(collation="ci"))
+            ),
+        ):
+            with self.subTest():
+                Base = _events(where)
+                with self.assertRaisesRegex(ValueError, "has a collation"):
+                    policy.resolved_policies(Base.metadata)
+
+    def test_like_pattern_is_plain(self) -> None:
+        """A pattern's type could change it when rendered."""
+
+        class Backslashed(sqlalchemy.types.TypeDecorator[str]):
+            impl = sqlalchemy.String
+            cache_ok = True
+
+            def process_bind_param(
+                self, value: typing.Any, dialect: typing.Any
+            ) -> typing.Any:
+                return value + "\\"
+
+            def process_literal_param(
+                self, value: typing.Any, dialect: typing.Any
+            ) -> typing.Any:
+                return value + "\\"
+
+        for where in (
+            lambda Event: Event.name.like(sqlalchemy.literal("x", Backslashed())),
+            lambda Event: Event.name.like(
+                sqlalchemy.literal(
+                    "x", sqlalchemy.String().with_variant(Backslashed(), "postgresql")
+                )
+            ),
+        ):
+            with self.subTest():
+                Base = _events(where)
+                with self.assertRaisesRegex(ValueError, "may change it"):
+                    policy.resolved_policies(Base.metadata)
+        exprs, _ = test_paths._resolve(
+            _events(
+                lambda Event: Event.name.like(
+                    sqlalchemy.literal("x%", sqlalchemy.Text())
+                )
+            )
+        )
+        self.assertEqual(exprs["events"], ["events.name LIKE 'x%'"])
+
+    def test_allowed(self) -> None:
+        f = sql.func
+        for where, expected in [
+            # Members without columns become an array of one type, but the
+            # left operand is compared with it, not converted.
+            (
+                lambda Event: Event.day.in_([f.now(), f.current_timestamp()]),
+                "events.day IN (now(), CURRENT_TIMESTAMP)",
+            ),
+            (
+                lambda Event: Event.day.in_([Event.day, "2020-01-01"]),
+                "events.day IN (events.day, '2020-01-01')",
+            ),
+            # Postgres compares dates and timestamps without converting.
+            (lambda Event: Event.day > f.now(), "events.day > now()"),
+            (
+                lambda Event: Event.at.between(Event.day, Event.at_tz),
+                "events.at BETWEEN events.day AND events.at_tz",
+            ),
+            (
+                lambda Event: f.coalesce(Event.day, f.current_date()) > Event.at,
+                "coalesce(events.day, CURRENT_DATE) > events.at",
+            ),
+            # Integers convert to numeric or float without failing.
+            (lambda Event: Event.amount == Event.id, "events.amount = events.id"),
+            (
+                lambda Event: f.coalesce(Event.score, Event.id) > 0,
+                "coalesce(events.score, events.id) > 0",
+            ),
+            (lambda Event: Event.amount_d == Event.id, "events.amount_d = events.id"),
+            (
+                lambda Event: Event.amount == sqlalchemy.any_(Event.fscores),
+                "events.amount = ANY (events.fscores)",
+            ),
+            (
+                lambda Event: f.coalesce(Event.id, -(2**40)) == Event.score,
+                "coalesce(events.id, -1099511627776) = events.score",
+            ),
+            (lambda Event: f.TRIM(Event.name) == "x", "TRIM(events.name) = 'x'"),
+            (
+                lambda Event: f.coalesce(Event.id, 10**10) == Event.score,
+                "coalesce(events.id, 10000000000) = events.score",
+            ),
+            # A literal takes the other operand's type.
+            (lambda Event: Event.score == 1.5, "events.score = 1.5"),
+            (
+                lambda Event: f.coalesce(Event.score, 1.5) > 0,
+                "coalesce(events.score, 1.5) > 0",
+            ),
+            (
+                lambda Event: f.coalesce(Event.name, "none") == "x",
+                "coalesce(events.name, 'none') = 'x'",
+            ),
+        ]:
+            with self.subTest(expected=expected):
+                exprs, _ = test_paths._resolve(_events(where))
+                self.assertEqual(exprs["events"], [expected])
 
 
 if __name__ == "__main__":
