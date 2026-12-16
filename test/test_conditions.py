@@ -27,7 +27,7 @@ _AUTHOR_OWNER = policy.Policy.from_column(
 def _admin(cmd: policy.Command = policy.Command.all) -> typing.Any:
     return policy.Policy.from_row(
         where=lambda _, role: role == "admin",
-        where_args=[_ROLE],
+        condition_args=[_ROLE],
         cmd=cmd,
         name="admin",
     )
@@ -44,16 +44,16 @@ class TestDeclarations(unittest.TestCase):
     def test_step_needs_a_relationship_or_a_where(self) -> None:
         with self.assertRaisesRegex(TypeError, "needs a where"):
             Step()
-        with self.assertRaisesRegex(TypeError, "where_args needs a where"):
-            Step("author", where_args=[test_paths._OWNER])
+        with self.assertRaisesRegex(TypeError, "condition_args needs a where"):
+            Step("author", condition_args=[test_paths._OWNER])
 
-    def test_where_takes_the_model_and_the_where_args(self) -> None:
+    def test_where_takes_the_model_and_the_condition_args(self) -> None:
         with self.assertRaisesRegex(TypeError, "takes 2 arguments"):
-            Step(where=lambda Model: Model.id == 1, where_args=[test_paths._OWNER])
+            Step(where=lambda Model: Model.id == 1, condition_args=[test_paths._OWNER])
 
-    def test_where_args_are_condition_args(self) -> None:
+    def test_condition_args_are_condition_args(self) -> None:
         with self.assertRaisesRegex(TypeError, "ConditionArg"):
-            Step(where=lambda Model, x: Model.id == x, where_args=["owner_id"])  # type: ignore[list-item]
+            Step(where=lambda Model, x: Model.id == x, condition_args=["owner_id"])  # type: ignore[list-item]
 
     def test_step_without_relationship_only_first(self) -> None:
         with self.assertRaisesRegex(TypeError, "only allowed first"):
@@ -83,7 +83,7 @@ class TestDeclarations(unittest.TestCase):
             Step(
                 "author",
                 where=lambda Author, role: Author.role == role,
-                where_args=[_ROLE],
+                condition_args=[_ROLE],
             ),
             "owner_id",
             condition_arg=test_paths._OWNER,
@@ -91,7 +91,7 @@ class TestDeclarations(unittest.TestCase):
         self.assertEqual(p.comparator_names, ("owner_id", "role"))
         self.assertEqual(_admin().comparator_names, ("role",))
 
-    def test_context_validation_reads_where_args(self) -> None:
+    def test_context_validation_reads_condition_args(self) -> None:
         class Context(pydantic.BaseModel):
             owner_id: int
 
@@ -113,11 +113,11 @@ def _first(a: typing.Any, b: typing.Any) -> typing.Any:
 
 class TestValidation(unittest.TestCase):
     """A ``where`` can only read its own row's columns, literals and its
-    ``where_args``: it may be evaluated in a view that bypasses RLS."""
+    ``condition_args``: it may be evaluated in a view that bypasses RLS."""
 
     def _assert_raises(self, regex: str, where: typing.Any, args=()) -> None:
         Base = test_paths._library(
-            [policy.Policy.from_row(where=where, where_args=args)]
+            [policy.Policy.from_row(where=where, condition_args=args)]
         )
         with self.assertRaisesRegex(ValueError, regex):
             policy.resolved_policies(Base.metadata)
@@ -125,7 +125,7 @@ class TestValidation(unittest.TestCase):
     def test_python_and_drops_a_condition(self) -> None:
         """``a and b`` is ``a`` when ``bool(a)`` is False, as for a
         comparison of two different expressions: the second condition would
-        be silently lost, whichever holds the where_args."""
+        be silently lost, whichever holds the condition_args."""
         for where, args in (
             (
                 lambda Book, owner: (Book.author_id == owner) and Book.published,
@@ -171,9 +171,9 @@ class TestValidation(unittest.TestCase):
                     test_paths._library([policy.Policy.from_row(where=where)]).metadata
                 )
 
-    def test_unused_where_arg(self) -> None:
+    def test_unused_condition_arg(self) -> None:
         self._assert_raises(
-            r"does not use where_args \['role'\]",
+            r"does not use condition_args \['role'\]",
             lambda Book, owner, role: Book.author_id == owner,
             [test_paths._OWNER, _ROLE],
         )
@@ -279,13 +279,13 @@ class TestValidation(unittest.TestCase):
 
 class TestFromRow(unittest.TestCase):
     def test_comparison_is_from_column(self) -> None:
-        """``from_row`` comparing the last row's column with a where_arg is
+        """``from_row`` comparing the last row's column with a condition_arg is
         written like ``from_column``."""
         row = policy.Policy.from_row(
             "author",
             "owner",
             where=lambda User, owner_id: User.id == owner_id,
-            where_args=[test_paths._OWNER],
+            condition_args=[test_paths._OWNER],
         )
         exprs, warned = test_paths._resolve(
             test_paths._library([row, test_paths._BOOK_PATH])
@@ -297,7 +297,7 @@ class TestFromRow(unittest.TestCase):
         author_row = policy.Policy.from_row(
             "owner",
             where=lambda User, owner_id: owner_id == User.id,
-            where_args=[test_paths._OWNER],
+            condition_args=[test_paths._OWNER],
         )
         exprs, warned = test_paths._resolve(
             test_paths._library([test_paths._BOOK_PATH], [author_row])
@@ -323,7 +323,7 @@ class TestFromRow(unittest.TestCase):
             where=lambda Author, owner_id: (
                 (Author.owner_id == owner_id) & (Author.role == "editor")
             ),
-            where_args=[test_paths._OWNER],
+            condition_args=[test_paths._OWNER],
         )
         # Proven by a comparison of the same column: a path to users.id
         # would be another path.
@@ -346,7 +346,7 @@ class TestFromRow(unittest.TestCase):
                 policy.Policy.from_row(
                     "author",
                     where=lambda Author, o: Author.owner_id == o,
-                    where_args=[test_paths._OWNER],
+                    condition_args=[test_paths._OWNER],
                 ),
             ]
         )
@@ -389,7 +389,9 @@ class TestConditions(unittest.TestCase):
 
     def test_session_condition_keeps_the_view(self) -> None:
         typed = policy.Policy.from_column(
-            Step("author", where=lambda _, role: role == "editor", where_args=[_ROLE]),
+            Step(
+                "author", where=lambda _, role: role == "editor", condition_args=[_ROLE]
+            ),
             "owner",
             "id",
             condition_arg=test_paths._OWNER,
@@ -417,6 +419,73 @@ class TestConditions(unittest.TestCase):
             "authors.owner_id = users.id WHERE authors.id = books.author_id AND "
             f"authors.role = 'editor' AND users.id = {test_paths._SETTING}))",
         )
+
+    def test_condition_on_a_table_named_like_the_policy_table(self) -> None:
+        # archive.books is read under an alias, so that books.id still means
+        # the row being checked; its condition must follow the alias.
+        def build(strategy: str) -> typing.Any:
+            class Base(orm.DeclarativeBase):
+                pass
+
+            register.base_wrapper(Base)
+
+            class Author(Base):
+                __tablename__ = "authors"
+                id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+                archived = orm.relationship("ArchivedBook", viewonly=True)
+                __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                    policy.Policy.from_sqla(
+                        expr=sql.true, condition_args=[], cmd=policy.Command.select
+                    )
+                ]
+
+            class ArchivedBook(Base):
+                __tablename__ = "books"
+                __table_args__ = ({"schema": "archive"},)
+                id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+                author_id = sqlalchemy.Column(
+                    sqlalchemy.Integer, sqlalchemy.ForeignKey("authors.id")
+                )
+                owner_id = sqlalchemy.Column(sqlalchemy.Integer)
+                published = sqlalchemy.Column(sqlalchemy.Boolean)
+                __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                    policy.Policy.from_column(
+                        "owner_id", condition_arg=test_paths._OWNER
+                    )
+                ]
+
+            class Book(Base):
+                __tablename__ = "books"
+                id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+                author_id = sqlalchemy.Column(
+                    sqlalchemy.Integer, sqlalchemy.ForeignKey("authors.id")
+                )
+                published = sqlalchemy.Column(sqlalchemy.Boolean)
+                author = orm.relationship(Author)
+                __rls_policies__: typing.ClassVar[list[typing.Any]] = [
+                    policy.Policy.from_column(
+                        Step(where=lambda Book: Book.published),
+                        "author",
+                        Step("archived", where=lambda Archived: Archived.published),
+                        "owner_id",
+                        condition_arg=test_paths._OWNER,
+                        strategy=strategy,
+                    )
+                ]
+
+            Base.models = (Author, ArchivedBook, Book)  # type: ignore[attr-defined]
+            return Base
+
+        for strategy in ("inline", "auto"):
+            with self.subTest(strategy=strategy):
+                exprs, _ = test_paths._resolve(build(strategy))
+                expected = (
+                    "books.published AND (EXISTS (SELECT 1 FROM authors JOIN "
+                    "archive.books AS rls_1 ON authors.id = rls_1.author_id "
+                    "WHERE authors.id = books.author_id AND rls_1.published AND "
+                    f"rls_1.owner_id = {test_paths._SETTING}))"
+                )
+                self.assertEqual(exprs["books"], [expected])
 
     def test_conditions_carry_through_via(self) -> None:
         editor = policy.Policy.from_column(
@@ -567,7 +636,7 @@ class TestImplication(unittest.TestCase):
         """A policy with a condition on the session proves the table for
         paths with the same condition only."""
         author = policy.Policy.from_column(
-            Step(where=lambda _, role: role == "editor", where_args=[_ROLE]),
+            Step(where=lambda _, role: role == "editor", condition_args=[_ROLE]),
             "owner",
             "id",
             condition_arg=test_paths._OWNER,
@@ -577,7 +646,9 @@ class TestImplication(unittest.TestCase):
         )
         self.assertEqual(len(warned), 1)
         typed = policy.Policy.from_column(
-            Step("author", where=lambda _, role: role == "editor", where_args=[_ROLE]),
+            Step(
+                "author", where=lambda _, role: role == "editor", condition_args=[_ROLE]
+            ),
             "owner",
             "id",
             condition_arg=test_paths._OWNER,
@@ -647,7 +718,7 @@ class TestSharedSessionPolicies(unittest.TestCase):
             [
                 policy.Policy.from_row(
                     where=lambda _, role: role == "superuser",
-                    where_args=[_ROLE],
+                    condition_args=[_ROLE],
                     name="admin",
                 )
             ],
@@ -673,7 +744,7 @@ class TestSharedSessionPolicies(unittest.TestCase):
         """Authors' admin policy allows bypass_rls; books' must too."""
         no_bypass = policy.Policy.from_row(
             where=lambda _, role: role == "admin",
-            where_args=[_ROLE],
+            condition_args=[_ROLE],
             name="admin",
             allow_bypass_rls=False,
         )

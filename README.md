@@ -148,7 +148,7 @@ The final policy name always ends with a short hash of the policy definition (ty
 Most policies that read other tables follow relationships. Three functions declare them by what they mean, and one engine decides how to write them:
 
 - **`Policy.from_column(*relationships, column, condition_arg=...)`**: a row is accessible when the relationships lead from it to a row whose `column` equals a context value. With only a column, it compares a column of the row itself.
-- **`Policy.from_row(*relationships, where=..., where_args=[...])`**: a row is accessible when the relationships lead from it to a row for which `where` holds: a condition on that row and any number of context values, such as a role (see [Conditions](#conditions-step-and-from_row)). With no relationships, `where` applies to the row itself, or only to the session (an admin policy).
+- **`Policy.from_row(*relationships, where=..., condition_args=[...])`**: a row is accessible when the relationships lead from it to a row for which `where` holds: a condition on that row and any number of context values, such as a role (see [Conditions](#conditions-step-and-from_row)). With no relationships, `where` applies to the row itself, or only to the session (an admin policy).
 - **`Policy.delegated_access(*relationships, via=None)`**: a row is accessible when the relationships lead from it to a row the session can see. With `via`, only through that one policy of the related model.
 
 ```python
@@ -197,7 +197,7 @@ class Note(Base):
     ]
 ```
 
-Each name before the column is a relationship of the model the previous one leads to: many-to-one, one-to-many, or many-to-many through an association table. `cmd`, `name`, `policy_type`, `allow_bypass_rls` and `roles` behave as in [`Policy.from_sqla`](#policyfrom_sqla); `name` defaults to `<policy_type>_<path>_<column>_<comparator name>_<cmd>` for `from_column`, `<policy_type>_<path>_where_<where_args>_<cmd>` for `from_row` and `<policy_type>_<path>_<cmd>` for `delegated_access`. They can be mixed with other policies in `__rls_policies__`.
+Each name before the column is a relationship of the model the previous one leads to: many-to-one, one-to-many, or many-to-many through an association table. `cmd`, `name`, `policy_type`, `allow_bypass_rls` and `roles` behave as in [`Policy.from_sqla`](#policyfrom_sqla); `name` defaults to `<policy_type>_<path>_<column>_<comparator name>_<cmd>` for `from_column`, `<policy_type>_<path>_where_<condition_args>_<cmd>` for `from_row` and `<policy_type>_<path>_<cmd>` for `delegated_access`. They can be mixed with other policies in `__rls_policies__`.
 
 The relationships are only known once SQLAlchemy has configured the mappers, so all three return a `DeferredPolicy` declaration rather than a `Policy`. Alembic autogenerate and `create_policies_no_commit` resolve it for you (which configures the mappers, so related models can be defined later in the file or in another module), and that is when errors are raised. Call `rls.policy.resolved_policies(Base.metadata)` to resolve and inspect the policies yourself, for example in a test.
 
@@ -217,7 +217,7 @@ class Note(Base):
         # Admins see every note: depends only on the session.
         Policy.from_row(
             where=lambda _, provider_type: provider_type == "admin",
-            where_args=[provider_type],
+            condition_args=[provider_type],
             cmd=Command.select,
         ),
         # Leads of the patient's practices manage its notes: the role comes
@@ -230,7 +230,7 @@ class Note(Base):
                 (ProviderPractice.provider_id == provider_id)
                 & (ProviderPractice.role == "lead")
             ),
-            where_args=[provider_id],
+            condition_args=[provider_id],
         ),
         # Providers of type "provider" see the notes of patients at
         # approved practices: a session condition, then a row condition on
@@ -238,7 +238,7 @@ class Note(Base):
         Policy.from_column(
             Step(
                 where=lambda _, provider_type: provider_type == "provider",
-                where_args=[provider_type],
+                condition_args=[provider_type],
             ),
             "patient",
             Step("practice", where=lambda Practice: Practice.approved),
@@ -257,12 +257,12 @@ class Note(Base):
     ]
 ```
 
-- **`where`** is called with the mapped class of the row it applies to (the model the relationship before it leads to; the policy's own model for a leading `Step(where=...)` or a `from_row` without relationships), then the values of `where_args`, and returns a SQLAlchemy boolean expression. It is kept to SQL whose meaning is known and that reads only that row and the session, since it may be evaluated in a view that reads the table without row level security:
+- **`where`** is called with the mapped class of the row it applies to (the model the relationship before it leads to; the policy's own model for a leading `Step(where=...)` or a `from_row` without relationships), then the values of `condition_args`, and returns a SQLAlchemy boolean expression. It is kept to SQL whose meaning is known and that reads only that row and the session, since it may be evaluated in a view that reads the table without row level security:
   - **conditions**: `&`, `|` and `~` (or `sqlalchemy.and_`, `or_`, `not_`) of conditions; a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) of two operands; `operand.is_(None)` / `.is_not(None)`; `operand.in_([...])` / `.not_in([...])` with literals; a boolean column; `sqlalchemy.true()` / `false()`; a boolean `coalesce(...)`;
-  - **operands**: a column of that row's table, a `where_arg`, a literal (`str`, `int`, `float`, `Decimal`, `date`, `datetime`, `time`, `timedelta`, `UUID`, an `Enum` member or `None`) whose type does not wrap binds in SQL (`bind_expression`), and `lower`, `upper`, `length` and `coalesce` of operands, so `func.lower(Model.email) == email` works.
+  - **operands**: a column of that row's table, one of the `condition_args`, a literal (`str`, `int`, `float`, `Decimal`, `date`, `datetime`, `time`, `timedelta`, `UUID`, an `Enum` member or `None`) whose type does not wrap binds in SQL (`bind_expression`), and `lower`, `upper`, `length` and `coalesce` of operands, so `func.lower(Model.email) == email` works.
 
-  Anything else (subqueries, other tables, other functions, casts, `CASE`, arithmetic, `LIKE`, JSON or custom operators, SQL text) raises a `ValueError`: write such a policy with `from_sqla`. Every `where_args` value must be used. While a `where` runs, testing the truth of a SQL comparison raises too, and so does testing the truth of a column (`x if Model.flag else y`: a `where` gets the mapped class, whose attributes would always be true), so Python's `and`, `or`, `not`, chained comparisons and `if` on columns, which would silently keep only one of the conditions, are caught, including in helper functions; plain Python on other values (a factory that picks a `where`, a flag in a closure) is fine.
-- **`from_column(*path, "column", condition_arg=arg)`** is the same as `from_row(*path, where=lambda Model, arg: Model.column == arg, where_args=[arg])`, and is written the same way, so either form proves the other.
+  Anything else (subqueries, other tables, other functions, casts, `CASE`, arithmetic, `LIKE`, JSON or custom operators, SQL text) raises a `ValueError`: write such a policy with `from_sqla`. Every `condition_args` value must be used. While a `where` runs, testing the truth of a SQL comparison raises too, and so does testing the truth of a column (`x if Model.flag else y`: a `where` gets the mapped class, whose attributes would always be true), so Python's `and`, `or`, `not`, chained comparisons and `if` on columns, which would silently keep only one of the conditions, are caught, including in helper functions; plain Python on other values (a factory that picks a `where`, a flag in a closure) is fine.
+- **`from_column(*path, "column", condition_arg=arg)`** is the same as `from_row(*path, where=lambda Model, arg: Model.column == arg, condition_args=[arg])`, and is written the same way, so either form proves the other.
 - **Meaning.** A condition is part of the path, read under the same policies: the `EXISTS` written by hand would have it in its `WHERE` clause. `delegated_access` passes the conditions of its own path on to the terms of `via` and of expansion. `link_policies=True` cannot be combined with conditions.
 - A `Step` without a relationship is only allowed first. An inheriting class at a position with a condition raises a `ValueError` (use `from_sqla`).
 
@@ -280,6 +280,7 @@ Notes on the relationships:
 - A path that reads its own table or a table twice, a relationship to an inheriting class, an alias, or a join that is not a single column equality raises a `ValueError` (use `from_sqla`). The one exception is `delegated_access` with a single relationship that the engine cannot expand: it keeps the relationship's whole join condition (extra criteria included), and can follow a joined-table inheritance subclass. A relationship to a single table inheritance subclass always raises, since SQLAlchemy limits it with a criterion that is not part of the join condition.
 - Policies that read each other's tables in a cycle (e.g. `Book` delegating to `author` while `Author` delegates to `books`) raise a `ValueError`, since Postgres rejects them as infinite recursion. Tables read through a view don't count (see [Cycles](#how-they-are-written)). The cycle check does not take `roles` into account.
 - The policy has to be declared on the model whose table holds the relationship's columns, which matters for joined-table inheritance.
+- A policy's subquery refers to the row being checked by its table's name (`note.patient_id`), which Postgres resolves to the innermost table of that name. So a table the subquery reads that has the policy's table's name, in another schema (`archive.note` in a policy of `note`), is read under an alias (`rls_1`, `rls_2`, ...). Policies created by earlier versions compared such a table with itself rather than with the row being checked, and could grant rows they should not; their SQL, and so their names, change, and Alembic autogenerate replaces them.
 
 ##### Many-to-many and one-to-many relationships
 
