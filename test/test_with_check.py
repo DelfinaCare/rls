@@ -346,7 +346,7 @@ class TestValidation(unittest.TestCase):
 
     def test_only_path_policies(self) -> None:
         sqla = policy.Policy.from_sqla(
-            expr=lambda: sqlalchemy.true(), condition_args=[], cmd=policy.Command.all
+            expr=sqlalchemy.true, condition_args=[], cmd=policy.Command.all
         )
         with self.assertRaisesRegex(TypeError, "Policy.from_column"):
             policy.Policy.from_column(
