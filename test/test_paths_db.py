@@ -161,10 +161,16 @@ def _observe_session(Base: typing.Any, sess: session.RlsSession) -> dict[str, li
         table = Base.metadata.tables[name]
         keys = _keys(table)
         seen[f"{name} read"] = sorted(sess.execute(sqlalchemy.select(*keys)).all())
-        updated = sess.execute(
-            sqlalchemy.update(table).values({keys[0]: keys[0]}).returning(*keys)
-        ).all()
-        seen[f"{name} update"] = sorted(updated)
+        try:
+            updated: typing.Any = sorted(
+                sess.execute(
+                    sqlalchemy.update(table).values({keys[0]: keys[0]}).returning(*keys)
+                ).all()
+            )
+        except exc.DBAPIError as error:
+            # A row the session may update but not write back as it is.
+            updated = _outcome(error)
+        seen[f"{name} update"] = updated
         sess.rollback()
     note = Base.metadata.tables["note"]
     inserts = []
@@ -423,6 +429,70 @@ class ConditionsRestrictedAccountsEquivalenceTests(_Equivalence):
 
     options = path_models.Options(notes="conditions", restrict_accounts=True)
     expected_views = 2
+
+
+class WithCheckEquivalenceTests(_Equivalence):
+    """Policies that check the rows they write with other paths than the
+    ones they read with."""
+
+    options = path_models.Options(notes="with_check")
+    expected_views = 4
+
+    def test_expected_rows(self) -> None:
+        # Provider 3 leads practice 3, which is not approved: it can read
+        # patient 4's note 5 but not write it back, so the update fails.
+        self.assertEqual(self.auto["provider 3"]["note read"], [(1,), (2,), (3,), (5,)])
+        self.assertEqual(self.auto["provider 3"]["note update"], "rejected")
+        # Provider 2 is at approved practice 2 only.
+        self.assertEqual(self.auto["provider 2"]["note update"], [(4,)])
+
+
+class WithCheckTests(unittest.TestCase):
+    """Updates that move a row are checked with ``with_check``, not with the
+    path the row was read with."""
+
+    # (session, note, new values, outcome): notes 1 and 2 are patient 1's
+    # (practice 1), note 5 is patient 4's (practice 3, not approved), and
+    # patient 3 is at practice 2.  Note 2 is shared.
+    CASES: typing.ClassVar[list[tuple[str, int, dict[str, typing.Any], str]]] = [
+        # Provider 1 is at approved practices 1 and 2: both checks hold.
+        ("provider 1", 1, {"patient_id": 3}, "ok"),
+        # Patient 4's practice is not one of provider 1's.
+        ("provider 1", 1, {"patient_id": 4}, "rejected"),
+        # Provider 3 can update note 5 (the UPDATE policy's USING), but
+        # practice 3 is not approved (its second check).
+        ("provider 3", 5, {"kind": "private"}, "rejected"),
+        # Provider 3 guides patient 1 (an ALL policy): it may leave note 2
+        # shared, but not make it private.
+        ("provider 3", 2, {"kind": "shared"}, "ok"),
+        ("provider 3", 2, {"kind": "private"}, "rejected"),
+        # A note the session cannot update is not updated.
+        ("provider 2", 1, {"kind": "shared"}, "no row"),
+    ]
+
+    def test_updates(self) -> None:
+        contexts = {label: context for label, context, _ in path_models.SESSIONS}
+        for strategy in ("auto", "inline"):
+            Base, admin, app = _setup(
+                path_models.Options(notes="with_check", strategy=strategy)
+            )
+            self.addCleanup(admin.dispose)
+            self.addCleanup(app.dispose)
+            note = Base.metadata.tables["note"]
+            for label, note_id, values, expected in self.CASES:
+                with self.subTest(strategy=strategy, session=label, values=values):
+                    with session.RlsSession(context=contexts[label], bind=app) as sess:
+                        try:
+                            count = sess.execute(
+                                sqlalchemy.update(note)
+                                .where(note.c.id == note_id)
+                                .values(values)
+                            ).rowcount
+                            outcome = "ok" if count == 1 else "no row"
+                        except exc.DBAPIError as error:
+                            outcome = _outcome(error)
+                        sess.rollback()
+                    self.assertEqual(outcome, expected)
 
 
 class PatientSideTests(unittest.TestCase):

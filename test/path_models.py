@@ -53,8 +53,9 @@ class Options:
     restrict_practices: bool = False
     # How notes declare access through their patient: "paths" (a
     # from_column path per rule), "delegated" (delegated_access to patient),
-    # "via" (delegated_access through each of patient's provider rules) or
-    # "conditions" (paths with Step and from_row conditions).
+    # "via" (delegated_access through each of patient's provider rules),
+    # "conditions" (paths with Step and from_row conditions) or
+    # "with_check" (policies that check the rows written differently).
     notes: str = "paths"
     # The admin policies are written with from_row, so that the engine
     # knows that they depend on the session only, and apply to every
@@ -370,6 +371,64 @@ def build(options: Options = Options()) -> typing.Any:
                     "patient",
                     via=Patient.by_practice,
                     name="shared",
+                ),
+                *admin(),
+            ]
+        elif options.notes == "with_check":
+            __rls_policies__ = [
+                path("patient", "id", condition_arg=PATIENT, name="owner"),
+                path(
+                    "patient",
+                    "practice",
+                    "providers",
+                    "id",
+                    condition_arg=PROVIDER,
+                    cmd=policy.Command.select,
+                ),
+                # Providers can update the notes of their practices' patients,
+                # but only leave them on patients of their approved practices:
+                # two checks, one of them with a condition in the middle.
+                path(
+                    "patient",
+                    "practice",
+                    "providers",
+                    "id",
+                    condition_arg=PROVIDER,
+                    cmd=policy.Command.update,
+                    with_check=[
+                        path(
+                            "patient",
+                            "practice",
+                            "providers",
+                            "id",
+                            condition_arg=PROVIDER,
+                        ),
+                        path(
+                            "patient",
+                            policy.Step(
+                                "practice", where=lambda Practice: Practice.approved
+                            ),
+                            "providers",
+                            "id",
+                            condition_arg=PROVIDER,
+                        ),
+                    ],
+                ),
+                # The guide can read and write the patient's notes, but only
+                # leave them shared.
+                path(
+                    "patient",
+                    "guide",
+                    "id",
+                    condition_arg=PROVIDER,
+                    name="guide",
+                    with_check=path(
+                        policy.Step(where=lambda Note: Note.kind == "shared"),
+                        "patient",
+                        "guide",
+                        "id",
+                        condition_arg=PROVIDER,
+                    ),
                 ),
                 *admin(),
             ]

@@ -266,6 +266,31 @@ class Note(Base):
 - **Meaning.** A condition is part of the path, read under the same policies: the `EXISTS` written by hand would have it in its `WHERE` clause. `delegated_access` passes the conditions of its own path on to the terms of `via` and of expansion. `link_policies=True` cannot be combined with conditions.
 - A `Step` without a relationship is only allowed first. An inheriting class at a position with a condition raises a `ValueError` (use `from_sqla`).
 
+##### Checking the rows written: with_check
+
+An `UPDATE` or `ALL` policy checks the rows it writes with its `USING` expression, unless it has a separate `WITH CHECK` one. `with_check` gives a path policy one: a policy declared with `from_column`, `from_row` or `delegated_access`, or a list of them that must all hold, whose condition is evaluated on the new row instead of the path itself. Providers can read and update the notes of their practices' patients, but only leave them on patients of approved practices:
+
+```python
+class Note(Base):
+    __rls_policies__ = [
+        Policy.from_column(
+            "patient", "practice", "providers", "id",
+            condition_arg=provider_id,
+            with_check=Policy.from_column(
+                "patient",
+                Step("practice", where=lambda Practice: Practice.approved),
+                "providers", "id",
+                condition_arg=provider_id,
+            ),
+        ),
+    ]
+```
+
+- The new row is checked with `with_check` only: list the policy's own path in it too when the new row must also satisfy it and the check does not imply it.
+- The policies in `with_check` only give a path and its condition: declare them without `cmd`, `policy_type`, `roles`, `name` or `with_check` of their own (each raises a `TypeError`), and with the same `allow_bypass_rls` as the policy. They are planned and written like any path, with views where the tables are proven, and the tables they read under their own policies count for the [recursion check](#how-they-are-written).
+- Only `UPDATE` and `ALL` policies have both expressions: `with_check` on another command raises a `TypeError`. An `INSERT` policy's condition already is its check, and a condition on the rows that may be deleted, such as "only unapproved practices can be deleted", is the `USING` condition of a `DELETE` policy, restrictive if it must hold whatever else allows: `Policy.from_row(where=lambda Practice: Practice.approved.is_not(True), cmd=Command.delete, policy_type=PolicyType.restrictive)`.
+- Reads only see `USING`: delegation, `via=` and proofs follow the path, not the check. A session-only `from_row` policy with a `with_check` is not [shared](#conditions-in-proofs), since it does not let the session write every row.
+
 ##### What they mean
 
 A policy means what the `EXISTS` subquery you would write by hand means: every table on the path is read under its own policies. `strategy="inline"` writes exactly that.
@@ -394,7 +419,7 @@ Two things depend on a view's owner:
 
 - permissive policies that depend only on the session but are written with `from_sqla`, or that the table being written does not also have: they keep a table from granting exactly the rest of a path, so the one-step `EXISTS` does not apply there, and they keep full delegation from being expanded; declare them with `from_row` on every table (see [Conditions in proofs](#conditions-in-proofs));
 - conditions on a table in the middle of a path whose own policies have them: the table is proven only by a policy with conditions that the path's imply, and a view does not yet fold a table's own conditions in;
-- paths that read a table twice (peer paths, such as other providers of the same practice), and conditions on the row being written that differ from those on the row read (`WITH CHECK`); both need `from_sqla` for now;
+- paths that read a table twice (peer paths, such as other providers of the same practice), which need `from_sqla` for now;
 - tables whose proving policy is limited to some `roles`, or which have an `ExternalPolicy`;
 - tables without policies (row level security disabled), which are visible to every session but are not taken as proven;
 - a proven part of a path after an unproven one, which could be read through a view while the rest is read inline;
@@ -433,7 +458,6 @@ A permissive `from_row` policy without relationships whose `where` depends only 
 ##### Roadmap
 
 - **Peer paths**: a path that reads a table twice, such as the providers of the practices the session's provider belongs to.
-- **`check=`**: a different condition for `WITH CHECK`, such as "only unapproved practices can be deleted".
 - **Folding**: a view that also applies the conditions of a table's own proving policy, so that a middle table with conditions does not need the path to repeat them.
 
 #### ExternalPolicy
