@@ -690,6 +690,8 @@ def _type_kind(type_: typing.Any) -> str | None:
             type_ = variant
         elif isinstance(type_, sqltypes.TypeDecorator):
             type_ = type_.load_dialect_impl(_POSTGRES)
+        elif isinstance(type_, postgresql.DOMAIN):
+            type_ = type_.data_type
         else:
             break
     if isinstance(type_, sqltypes.NullType):
@@ -730,21 +732,23 @@ def _literal_kind(value: typing.Any) -> str | None:
     if isinstance(value, bool):
         return "boolean"
     if isinstance(value, int):
-        return "integer"
+        # Beyond bigint, Postgres reads an integer as numeric.
+        return "integer" if -(2**63) <= value < 2**63 else "numeric"
     if isinstance(value, (float, decimal.Decimal)):
         return "numeric"
     return None
 
 
 def _common_kind(kinds: set[str]) -> str | None:
-    """The kind Postgres converts ``kinds`` to, if none fails."""
+    """The kind Postgres converts ``kinds`` to (``unify`` rejects the
+    conversions that fail for some values).  Kinds Postgres cannot convert
+    to one type make a kind equal to no other, so that whatever compares
+    with it is rejected rather than left unchecked."""
     if len(kinds) <= 1:
         return next(iter(kinds), None)
-    if kinds <= {"integer", "numeric"}:
-        return "numeric"
-    if kinds <= {"integer", "float"}:
-        return "float"
-    return None
+    if kinds <= {"integer", "numeric", "float"}:
+        return "float" if "float" in kinds else "numeric"
+    return f"a mix of {sorted(kinds)}"
 
 
 @dataclasses.dataclass

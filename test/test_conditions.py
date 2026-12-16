@@ -1091,6 +1091,12 @@ def _events(where: typing.Any, args: typing.Any = ()) -> typing.Any:
         scores: sqlalchemy.Column[typing.Any] = sqlalchemy.Column(
             sqlalchemy.dialects.postgresql.ARRAY(sqlalchemy.Float)
         )
+        amount_d: sqlalchemy.Column[typing.Any] = sqlalchemy.Column(
+            sqlalchemy.dialects.postgresql.DOMAIN("amount_d", sqlalchemy.Numeric)
+        )
+        score_d: sqlalchemy.Column[typing.Any] = sqlalchemy.Column(
+            sqlalchemy.dialects.postgresql.DOMAIN("score_d", sqlalchemy.Float)
+        )
         __rls_policies__: typing.ClassVar[list[typing.Any]] = [
             policy.Policy.from_row(where=where, condition_args=list(args))
         ]
@@ -1136,6 +1142,14 @@ class TestConversions(unittest.TestCase):
                 ),
                 (),
             ),
+            # A float literal makes coalesce's result float.
+            (lambda Event: f.coalesce(Event.score, 1.5) == Event.amount, ()),
+            # Beyond bigint, an integer literal is numeric.
+            (lambda Event: f.coalesce(Event.id, 10**400) == Event.score, ()),
+            # Domains are of their underlying types.
+            (lambda Event: Event.amount_d == Event.score_d, ()),
+            # Types Postgres cannot match compare with nothing.
+            (lambda Event: f.coalesce(Event.name, 5) == Event.id, ()),
             # Dropped: their arguments' conversions are not worth checking.
             (lambda Event: f.greatest(Event.id, 1) > 0, ()),
             (lambda Event: f.least(Event.id, 1) > 0, ()),
@@ -1143,7 +1157,9 @@ class TestConversions(unittest.TestCase):
         ]:
             with self.subTest():
                 Base = _events(where, args)
-                with self.assertRaisesRegex(ValueError, "fails|overflowing|a call to"):
+                with self.assertRaisesRegex(
+                    ValueError, "fails|overflowing|a call to|a mix of"
+                ):
                     policy.resolved_policies(Base.metadata)
 
     def test_like_is_on_text(self) -> None:
@@ -1179,6 +1195,11 @@ class TestConversions(unittest.TestCase):
             (
                 lambda Event: f.coalesce(Event.score, Event.id) > 0,
                 "coalesce(events.score, events.id) > 0",
+            ),
+            (lambda Event: Event.amount_d == Event.id, "events.amount_d = events.id"),
+            (
+                lambda Event: f.coalesce(Event.id, 10**10) == Event.score,
+                "coalesce(events.id, 10000000000) = events.score",
             ),
             # A literal takes the other operand's type.
             (lambda Event: Event.score == 1.5, "events.score = 1.5"),
