@@ -119,6 +119,9 @@ class _RlsSessionState:
         A newly begun connection always receives the settings; existing
         connections only receive them if the desired state has changed.
         """
+        # Before the re-entrancy guard, since another task can run in this thread
+        # while the one applying the settings waits for the database.
+        self._rls_check_task()
         thread = threading.get_ident()
         if self._rls_syncing_thread == thread:
             return
@@ -127,7 +130,6 @@ class _RlsSessionState:
                 "RlsSession used by two threads at the same time: create one session "
                 "per thread."
             )
-        self._rls_check_task()
         self._rls_syncing_thread = thread
         try:
             self._rls_sync_unguarded(new_connection)

@@ -165,6 +165,18 @@ class AsyncRLSTests(unittest.IsolatedAsyncioTestCase):
             )
         await rls_sess.close()
 
+    async def test_other_task_while_applying_settings_raises(self):
+        """Another task raises while this one waits for its settings to be applied."""
+        rls_sess = self._new_session()
+        await rls_sess.execute(_NOOP_QUERY)
+        async with rls_sess.bypass_rls():
+            # Starts running when this task first waits: for the bypass setting.
+            other_task = asyncio.create_task(rls_sess.execute(_USER_ID_QUERY))
+            await rls_sess.execute(_NOOP_QUERY)
+            with self.assertRaisesRegex(RuntimeError, "one session per task"):
+                await other_task
+        await rls_sess.close()
+
     async def test_tasks_interleaving_on_sync_session_raise(self):
         """Tasks sharing a sync session raise, though their statements never overlap."""
         engine = sqlalchemy.create_engine(self.instance.url)
