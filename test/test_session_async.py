@@ -137,32 +137,88 @@ class AsyncRLSTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await rls_bypassed(rls_sess))
         await rls_sess.close()
 
-    async def test_bypass_rls_does_not_leak_to_other_tasks(self):
-        """Tasks taking turns on a sync session only see their own bypass."""
+    async def test_other_task_during_transaction_raises(self):
+        """Another task cannot run statements in this task's transaction."""
+        rls_sess = self._new_session()
+        await rls_sess.execute(_USER_ID_QUERY)
+        with self.assertRaisesRegex(RuntimeError, "one session per task"):
+            await asyncio.create_task(rls_sess.execute(_USER_ID_QUERY))
+        # The session still works in the task using it.
+        self.assertEqual(list((await rls_sess.execute(_USER_ID_QUERY)).scalars()), [1])
+        await rls_sess.close()
+
+    async def test_other_task_during_bypass_raises(self):
+        """Another task cannot use this task's bypass, even before a transaction."""
+        rls_sess = self._new_session()
+
+        async def bypass():
+            async with rls_sess.bypass_rls():
+                pass
+
+        async with rls_sess.bypass_rls():
+            with self.assertRaisesRegex(RuntimeError, "one session per task"):
+                await asyncio.create_task(rls_sess.execute(_USER_ID_QUERY))
+            with self.assertRaisesRegex(RuntimeError, "one session per task"):
+                await asyncio.create_task(bypass())
+            self.assertEqual(
+                list((await rls_sess.execute(_USER_ID_QUERY)).scalars()), [1, 2]
+            )
+        await rls_sess.close()
+
+    async def test_tasks_interleaving_on_sync_session_raise(self):
+        """Tasks sharing a sync session raise, though their statements never overlap."""
         engine = sqlalchemy.create_engine(self.instance.url)
         rls_sess = session.RlsSession(models.SampleRlsContext(account_id=1), engine)
-        barrier = asyncio.Barrier(3)
+        barrier = asyncio.Barrier(2)
 
-        def user_ids() -> list[int]:
-            return list(rls_sess.execute(_USER_ID_QUERY).scalars())
-
-        async def query() -> list[list[int]]:
-            results = []
-            for _ in range(2):
-                await barrier.wait()
-                results.append(user_ids())
-            await barrier.wait()
-            return results
-
-        async def query_bypassed() -> list[list[int]]:
+        async def bypassed() -> None:
             with rls_sess.bypass_rls():
-                return await query()
+                await barrier.wait()
+                await barrier.wait()
 
+        async def not_bypassed() -> None:
+            await barrier.wait()
+            try:
+                rls_sess.execute(_USER_ID_QUERY)
+            finally:
+                await barrier.wait()
+
+        results = await asyncio.gather(
+            bypassed(), not_bypassed(), return_exceptions=True
+        )
+        self.assertIsNone(results[0])
+        self.assertIsInstance(results[1], RuntimeError)
+        rls_sess.close()
+        engine.dispose()
+
+    async def test_tasks_can_hand_over_a_session(self):
+        """Tasks can use a session one after the other."""
+        rls_sess = self._new_session()
+
+        async def user_ids() -> list[int]:
+            return list((await rls_sess.execute(_USER_ID_QUERY)).scalars())
+
+        # The first task finished, though its transaction is still open.
+        self.assertEqual(await asyncio.create_task(user_ids()), [1])
+        self.assertEqual(await user_ids(), [1])
+        # This task ended its transaction, then its bypass.
+        await rls_sess.commit()
+        self.assertEqual(await asyncio.create_task(user_ids()), [1])
+        await rls_sess.commit()
+        async with rls_sess.bypass_rls():
+            self.assertEqual(await user_ids(), [1, 2])
+            await rls_sess.commit()
+        self.assertEqual(await asyncio.create_task(user_ids()), [1])
+        await rls_sess.close()
+
+    async def test_sync_session_in_worker_thread(self):
+        """A task can run its session's statements in a worker thread."""
+        engine = sqlalchemy.create_engine(self.instance.url)
+        rls_sess = session.RlsSession(models.SampleRlsContext(account_id=1), engine)
         with rls_sess.bypass_rls():
-            created_in_block = asyncio.create_task(query())
-        results = await asyncio.gather(query_bypassed(), query(), created_in_block)
-        self.assertEqual(results, [[[1, 2]] * 2, [[1]] * 2, [[1, 2]] * 2])
-        self.assertEqual(user_ids(), [1])
+            result = await asyncio.to_thread(rls_sess.execute, _USER_ID_QUERY)
+            self.assertEqual(list(result.scalars()), [1, 2])
+        self.assertEqual(list(rls_sess.execute(_USER_ID_QUERY).scalars()), [1])
         rls_sess.close()
         engine.dispose()
 

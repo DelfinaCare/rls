@@ -1,5 +1,5 @@
-import contextvars
 import enum
+import threading
 import typing
 import unittest
 from concurrent import futures
@@ -7,6 +7,7 @@ from concurrent import futures
 import pydantic
 import sqlalchemy
 import sqlalchemy.exc
+from sqlalchemy import event
 from sqlalchemy import orm
 
 from rls import create_policies
@@ -148,30 +149,28 @@ class SyncRLSTests(unittest.TestCase):
             self.assertFalse(rls_bypassed(rls_sess))
         rls_sess.close()
 
-    def test_bypass_rls_does_not_leak_to_other_threads(self):
-        """A thread running in another context is not bypassed."""
+    def test_two_threads_at_the_same_time_raise(self):
+        """A second thread raises while the first is applying RLS settings."""
         rls_sess = self._new_session()
-        with futures.ThreadPoolExecutor(1) as executor, rls_sess.bypass_rls():
-            self.assertTrue(rls_bypassed(rls_sess))
-            # An empty context, since threads inherit it on free-threaded builds.
-            other_thread = executor.submit(
-                contextvars.Context().run, rls_bypassed, rls_sess
-            )
-            self.assertFalse(other_thread.result())
-            self.assertTrue(rls_bypassed(rls_sess))
-        self.assertFalse(rls_bypassed(rls_sess))
-        rls_sess.close()
+        applying = threading.Event()
+        proceed = threading.Event()
 
-    def test_bypass_rls_exited_in_another_context(self):
-        """Exiting where the block was not entered leaves RLS applied."""
-        rls_sess = self._new_session()
-        bypass = rls_sess.bypass_rls()
-        contextvars.copy_context().run(bypass.__enter__)
-        self.assertFalse(rls_bypassed(rls_sess))
-        bypass.__exit__(None, None, None)
-        self.assertFalse(rls_bypassed(rls_sess))
-        with rls_sess.bypass_rls():
-            self.assertTrue(rls_bypassed(rls_sess))
+        def pause(*args: object) -> None:
+            applying.set()
+            proceed.wait(timeout=10)
+
+        connection = rls_sess.connection()
+        with futures.ThreadPoolExecutor(1) as executor:
+            rls_sess.bypass_rls().__enter__()
+            event.listen(connection, "before_cursor_execute", pause, once=True)
+            first = executor.submit(rls_sess.execute, _NOOP_QUERY)
+            try:
+                self.assertTrue(applying.wait(timeout=10))
+                with self.assertRaisesRegex(RuntimeError, "one session per thread"):
+                    rls_sess.execute(_NOOP_QUERY)
+            finally:
+                proceed.set()
+            first.result()
         rls_sess.close()
 
     def test_nested_bypass_rls(self):

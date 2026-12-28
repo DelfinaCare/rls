@@ -1,6 +1,6 @@
-import contextvars
+import asyncio
+import threading
 import typing
-import weakref
 from collections import abc
 
 import pydantic
@@ -11,13 +11,13 @@ from sqlalchemy.ext import asyncio as sa_asyncio
 
 from rls import session_context
 
-# How many bypass_rls() blocks each session is in, in the current context
-# (asyncio task or thread).  The mapping is shared by copies of a context, so it
-# is replaced rather than modified.  It is a single module-level variable because
-# contexts keep the variables set in them alive, which one per session would leak.
-_bypass_depths: contextvars.ContextVar[
-    weakref.WeakKeyDictionary[_RlsSessionState, int]
-] = contextvars.ContextVar("rls_bypass_depths")
+
+def _current_task() -> asyncio.Task[typing.Any] | None:
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        # No event loop is running in this thread.
+        return None
 
 
 class _RlsSessionState:
@@ -28,14 +28,14 @@ class _RlsSessionState:
     the next user of a pooled connection.
 
     ``_rls_dirty`` records that the desired settings may differ from what was
-    last sent to the database because a transaction or savepoint ended.
-    Together with the context snapshot and the last sent bypass state it lets us
-    skip the ``set_config`` round trip on every statement where nothing changed.
+    last sent to the database (bypass was entered or exited, or a transaction
+    or savepoint ended).  Together with the context snapshot it lets us skip
+    the ``set_config`` round trip on every statement where nothing changed.
     """
 
     def __init__(self, context: pydantic.BaseModel | None) -> None:
+        self._rls_bypass_depth = 0  # Track RLS bypass nesting depth
         self._rls_dirty = True
-        self._rls_last_set_bypass = False
         self._rls_last_set_context_snapshot: pydantic.BaseModel | None = None
         # Connections participating in the current root transaction.
         self._rls_connections: list[sqlalchemy.Connection] = []
@@ -43,7 +43,10 @@ class _RlsSessionState:
         # listener applying RLS changes to statements run directly on them.
         self._rls_listened_connections: list[sqlalchemy.Connection] = []
         # Re-entrancy guard: _rls_sync() itself executes statements.
-        self._rls_syncing = False
+        self._rls_syncing_thread: int | None = None
+        # The asyncio task using the session, from its first statement or
+        # bypass_rls() until the transaction and the bypass have ended.
+        self._rls_task: asyncio.Task[typing.Any] | None = None
         self._context = context
         self._rls_context_is_immutable = session_context.is_context_immutable(context)
         # The statement template and the function rendering the current field
@@ -58,27 +61,31 @@ class _RlsSessionState:
             else session_context.render_no_values
         )
 
-    @property
-    def _rls_bypass_depth(self) -> int:
-        """How many bypass_rls() blocks the current context is in."""
-        depths = _bypass_depths.get(None)
-        return 0 if depths is None else depths.get(self, 0)
+    def _rls_check_task(self) -> None:
+        """Raises if another asyncio task is in the middle of using the session.
 
-    def _rls_change_bypass_depth(self, change: int) -> None:
-        depths = _bypass_depths.get(None)
-        depths = weakref.WeakKeyDictionary() if depths is None else depths.copy()
-        # A block can be exited in another context than the one it was entered in
-        # (e.g. in a generator), where the depth is already 0.
-        depths[self] = max(0, depths.get(self, 0) + change)
-        _bypass_depths.set(depths)
+        The tasks would share a transaction, and one's bypass_rls() would apply
+        to the statements of the other.  Threads are not compared, since handing
+        a session over is fine and common there: FastAPI may run a dependency and
+        its endpoint in different threads.
+        """
+        task = _current_task()
+        if task is None or task is self._rls_task:
+            return
+        if self._rls_task is not None and not self._rls_task.done():
+            raise RuntimeError(
+                f"RlsSession used by {task.get_name()} while {self._rls_task.get_name()} "
+                "is using it. Sessions cannot be shared by concurrent asyncio tasks: "
+                "create one session per task."
+            )
+        self._rls_task = task
+
+    def _rls_release_task(self) -> None:
+        if self._rls_bypass_depth == 0 and not self._rls_connections:
+            self._rls_task = None
 
     def _rls_needs_apply(self) -> bool:
         if self._rls_dirty:
-            return True
-        # Compared before each statement rather than marked dirty when a block is
-        # entered or exited, since the context running the statements can change
-        # without either happening.
-        if (self._rls_bypass_depth > 0) != self._rls_last_set_bypass:
             return True
         if self._rls_bypass_depth > 0 or self._rls_context_is_immutable:
             return False
@@ -97,8 +104,7 @@ class _RlsSessionState:
         wrap current_setting() with NULLIF(..., '')) treat them as NULL and
         filter out all rows.
         """
-        self._rls_last_set_bypass = self._rls_bypass_depth > 0
-        if self._rls_last_set_bypass:
+        if self._rls_bypass_depth > 0:
             return session_context.BYPASS_STATEMENT, {}
         self._rls_last_set_context_snapshot = (
             self._context.model_copy(deep=True) if self._context else None
@@ -113,13 +119,20 @@ class _RlsSessionState:
         A newly begun connection always receives the settings; existing
         connections only receive them if the desired state has changed.
         """
-        if self._rls_syncing:
+        thread = threading.get_ident()
+        if self._rls_syncing_thread == thread:
             return
-        self._rls_syncing = True
+        if self._rls_syncing_thread is not None:
+            raise RuntimeError(
+                "RlsSession used by two threads at the same time: create one session "
+                "per thread."
+            )
+        self._rls_check_task()
+        self._rls_syncing_thread = thread
         try:
             self._rls_sync_unguarded(new_connection)
         finally:
-            self._rls_syncing = False
+            self._rls_syncing_thread = None
 
     def _rls_sync_unguarded(
         self, new_connection: sqlalchemy.Connection | None = None
@@ -166,6 +179,7 @@ class _RlsSessionState:
             self._rls_connections = []
             self._rls_unlisten_all()
             self._rls_dirty = True
+            self._rls_release_task()
         elif transaction.nested:
             # Rolling back to a savepoint reverts settings made inside it.
             self._rls_dirty = True
@@ -337,11 +351,18 @@ class BypassRLSContext:
         self.session = session
 
     def __enter__(self):
-        self.session._rls_change_bypass_depth(1)
+        self.session._rls_check_task()
+        is_outermost = self.session._rls_bypass_depth == 0
+        self.session._rls_bypass_depth += 1
+        if is_outermost:
+            self.session._rls_dirty = True
         return self.session
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self.session._rls_change_bypass_depth(-1)
+        self.session._rls_bypass_depth -= 1
+        if self.session._rls_bypass_depth == 0:
+            self.session._rls_dirty = True
+            self.session._rls_release_task()
 
 
 class AsyncBypassRLSContext:
