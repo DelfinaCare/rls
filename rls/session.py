@@ -1,4 +1,6 @@
+import contextvars
 import typing
+import weakref
 from collections import abc
 
 import pydantic
@@ -9,6 +11,14 @@ from sqlalchemy.ext import asyncio as sa_asyncio
 
 from rls import session_context
 
+# How many bypass_rls() blocks each session is in, in the current context
+# (asyncio task or thread).  The mapping is shared by copies of a context, so it
+# is replaced rather than modified.  It is a single module-level variable because
+# contexts keep the variables set in them alive, which one per session would leak.
+_bypass_depths: contextvars.ContextVar[
+    weakref.WeakKeyDictionary[_RlsSessionState, int]
+] = contextvars.ContextVar("rls_bypass_depths")
+
 
 class _RlsSessionState:
     """Tracks which RLS settings have been applied for an :class:`RlsSession`.
@@ -18,14 +28,14 @@ class _RlsSessionState:
     the next user of a pooled connection.
 
     ``_rls_dirty`` records that the desired settings may differ from what was
-    last sent to the database (bypass was entered or exited, or a transaction
-    or savepoint ended).  Together with the context snapshot it lets us skip
-    the ``set_config`` round trip on every statement where nothing changed.
+    last sent to the database because a transaction or savepoint ended.
+    Together with the context snapshot and the last sent bypass state it lets us
+    skip the ``set_config`` round trip on every statement where nothing changed.
     """
 
     def __init__(self, context: pydantic.BaseModel | None) -> None:
-        self._rls_bypass_depth = 0  # Track RLS bypass nesting depth
         self._rls_dirty = True
+        self._rls_last_set_bypass = False
         self._rls_last_set_context_snapshot: pydantic.BaseModel | None = None
         # Connections participating in the current root transaction.
         self._rls_connections: list[sqlalchemy.Connection] = []
@@ -48,8 +58,27 @@ class _RlsSessionState:
             else session_context.render_no_values
         )
 
+    @property
+    def _rls_bypass_depth(self) -> int:
+        """How many bypass_rls() blocks the current context is in."""
+        depths = _bypass_depths.get(None)
+        return 0 if depths is None else depths.get(self, 0)
+
+    def _rls_change_bypass_depth(self, change: int) -> None:
+        depths = _bypass_depths.get(None)
+        depths = weakref.WeakKeyDictionary() if depths is None else depths.copy()
+        # A block can be exited in another context than the one it was entered in
+        # (e.g. in a generator), where the depth is already 0.
+        depths[self] = max(0, depths.get(self, 0) + change)
+        _bypass_depths.set(depths)
+
     def _rls_needs_apply(self) -> bool:
         if self._rls_dirty:
+            return True
+        # Compared before each statement rather than marked dirty when a block is
+        # entered or exited, since the context running the statements can change
+        # without either happening.
+        if (self._rls_bypass_depth > 0) != self._rls_last_set_bypass:
             return True
         if self._rls_bypass_depth > 0 or self._rls_context_is_immutable:
             return False
@@ -68,7 +97,8 @@ class _RlsSessionState:
         wrap current_setting() with NULLIF(..., '')) treat them as NULL and
         filter out all rows.
         """
-        if self._rls_bypass_depth > 0:
+        self._rls_last_set_bypass = self._rls_bypass_depth > 0
+        if self._rls_last_set_bypass:
             return session_context.BYPASS_STATEMENT, {}
         self._rls_last_set_context_snapshot = (
             self._context.model_copy(deep=True) if self._context else None
@@ -307,16 +337,11 @@ class BypassRLSContext:
         self.session = session
 
     def __enter__(self):
-        is_outermost = self.session._rls_bypass_depth == 0
-        self.session._rls_bypass_depth += 1
-        if is_outermost:
-            self.session._rls_dirty = True
+        self.session._rls_change_bypass_depth(1)
         return self.session
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self.session._rls_bypass_depth -= 1
-        if self.session._rls_bypass_depth == 0:
-            self.session._rls_dirty = True
+        self.session._rls_change_bypass_depth(-1)
 
 
 class AsyncBypassRLSContext:

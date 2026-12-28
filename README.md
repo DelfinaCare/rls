@@ -608,6 +608,8 @@ Context field values are sent to PostgreSQL as text and cast by the policy expre
 
 Settings are applied with `set_config(..., is_local => true)`, so they only last until the end of the current transaction and never leak to the next user of a pooled connection. They are sent once at the start of each transaction, and again only when they change: entering or exiting `bypass_rls()`, changing a mutable context, or rolling back a savepoint.
 
+`bypass_rls()` only applies to the context ([`contextvars`](https://docs.python.org/3/library/contextvars.html)) it was entered in, so it can't leak to another asyncio task or thread that uses the same session. Tasks created inside the block, and code run with `asyncio.to_thread`, get a copy of the context and are bypassed too, even after the block ends. A new `threading.Thread` is only bypassed if it inherits the context, which by default it does only on free-threaded builds. An endpoint is not bypassed when its FastAPI dependency enters `bypass_rls()` in a sync (`def`) generator, since FastAPI runs those with a copy of the context: use an `async def` generator, or enter it in the endpoint. This doesn't make it safe to run statements concurrently on one session, which SQLAlchemy doesn't support.
+
 #### RlsSessioner
 
 For applications that build a session per request or operation, `RlsSessioner` wraps a `sessionmaker` and a `ContextGetter` to produce ready-to-use `RlsSession` instances.

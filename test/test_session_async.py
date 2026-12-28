@@ -137,6 +137,35 @@ class AsyncRLSTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await rls_bypassed(rls_sess))
         await rls_sess.close()
 
+    async def test_bypass_rls_does_not_leak_to_other_tasks(self):
+        """Tasks taking turns on a sync session only see their own bypass."""
+        engine = sqlalchemy.create_engine(self.instance.url)
+        rls_sess = session.RlsSession(models.SampleRlsContext(account_id=1), engine)
+        barrier = asyncio.Barrier(3)
+
+        def user_ids() -> list[int]:
+            return list(rls_sess.execute(_USER_ID_QUERY).scalars())
+
+        async def query() -> list[list[int]]:
+            results = []
+            for _ in range(2):
+                await barrier.wait()
+                results.append(user_ids())
+            await barrier.wait()
+            return results
+
+        async def query_bypassed() -> list[list[int]]:
+            with rls_sess.bypass_rls():
+                return await query()
+
+        with rls_sess.bypass_rls():
+            created_in_block = asyncio.create_task(query())
+        results = await asyncio.gather(query_bypassed(), query(), created_in_block)
+        self.assertEqual(results, [[[1, 2]] * 2, [[1]] * 2, [[1, 2]] * 2])
+        self.assertEqual(user_ids(), [1])
+        rls_sess.close()
+        engine.dispose()
+
     async def test_python_exception_during_bypass_restores_state(self):
         """After a Python exception inside bypass_rls, bypass state is cleared."""
         rls_sess = self._new_session()

@@ -1,6 +1,8 @@
+import contextvars
 import enum
 import typing
 import unittest
+from concurrent import futures
 
 import pydantic
 import sqlalchemy
@@ -144,6 +146,32 @@ class SyncRLSTests(unittest.TestCase):
         # A new transaction should see no bypass
         with rls_sess.begin():
             self.assertFalse(rls_bypassed(rls_sess))
+        rls_sess.close()
+
+    def test_bypass_rls_does_not_leak_to_other_threads(self):
+        """A thread running in another context is not bypassed."""
+        rls_sess = self._new_session()
+        with futures.ThreadPoolExecutor(1) as executor, rls_sess.bypass_rls():
+            self.assertTrue(rls_bypassed(rls_sess))
+            # An empty context, since threads inherit it on free-threaded builds.
+            other_thread = executor.submit(
+                contextvars.Context().run, rls_bypassed, rls_sess
+            )
+            self.assertFalse(other_thread.result())
+            self.assertTrue(rls_bypassed(rls_sess))
+        self.assertFalse(rls_bypassed(rls_sess))
+        rls_sess.close()
+
+    def test_bypass_rls_exited_in_another_context(self):
+        """Exiting where the block was not entered leaves RLS applied."""
+        rls_sess = self._new_session()
+        bypass = rls_sess.bypass_rls()
+        contextvars.copy_context().run(bypass.__enter__)
+        self.assertFalse(rls_bypassed(rls_sess))
+        bypass.__exit__(None, None, None)
+        self.assertFalse(rls_bypassed(rls_sess))
+        with rls_sess.bypass_rls():
+            self.assertTrue(rls_bypassed(rls_sess))
         rls_sess.close()
 
     def test_nested_bypass_rls(self):
