@@ -3,7 +3,6 @@ import contextlib
 import typing
 
 import pydantic
-import starlette.requests
 from sqlalchemy import orm
 from sqlalchemy.ext import asyncio as sa_asyncio
 
@@ -68,10 +67,12 @@ class AsyncRlsSessioner:
             await session.close()
 
 
-# For Fastapi
+# For Fastapi. Starlette is an optional dependency, only needed by these functions.
 
 
 def fastapi_dependency_function(sessioner: RlsSessioner):
+    import starlette.requests
+
     def dependency_function(request: starlette.requests.Request):
         with sessioner(request=request) as session:
             yield session
@@ -80,6 +81,8 @@ def fastapi_dependency_function(sessioner: RlsSessioner):
 
 
 def async_fastapi_dependency_function(sessioner: AsyncRlsSessioner):
+    import starlette.requests
+
     async def dependency_function(request: starlette.requests.Request):
         async with sessioner(request=request) as session:
             yield session

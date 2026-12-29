@@ -34,13 +34,15 @@ class TestRegister(unittest.TestCase):
         self.assertIn("users", models.Base.metadata.info["rls_policies"])
         self.assertIn("items", models.Base.metadata.info["rls_policies"])
 
-    def test_registers_policies_without_alembic(self) -> None:
-        """Alembic is an optional extra, so the runtime must not need it."""
-        # In a subprocess, since alembic is already imported in this one.
+    def test_runtime_without_optional_dependencies(self) -> None:
+        """Alembic and starlette are extras, so the runtime must not need them."""
+        # In a subprocess, since they are already imported in this one.
         script = textwrap.dedent("""
             import sys
 
-            sys.modules["alembic"] = None  # Makes importing alembic fail.
+            # Makes importing them fail.
+            sys.modules["alembic"] = None
+            sys.modules["starlette"] = None
 
             from rls import create_policies, register, rls_sessioner, session
             from test import models
