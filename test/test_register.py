@@ -1,3 +1,6 @@
+import subprocess
+import sys
+import textwrap
 import types
 import typing
 import unittest
@@ -30,6 +33,25 @@ class TestRegister(unittest.TestCase):
         self.assertIn("rls_policies", models.Base.metadata.info)
         self.assertIn("users", models.Base.metadata.info["rls_policies"])
         self.assertIn("items", models.Base.metadata.info["rls_policies"])
+
+    def test_registers_policies_without_alembic(self) -> None:
+        """Alembic is an optional extra, so the runtime must not need it."""
+        # In a subprocess, since alembic is already imported in this one.
+        script = textwrap.dedent("""
+            import sys
+
+            sys.modules["alembic"] = None  # Makes importing alembic fail.
+
+            from rls import create_policies, register, rls_sessioner, session
+            from test import models
+
+            assert "users" in models.Base.metadata.info["rls_policies"]
+            assert "rls.alembic_ops" not in sys.modules
+        """)
+        result = subprocess.run(
+            [sys.executable, "-c", script], check=False, capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_declarations_are_frozen(self) -> None:
         class Base(orm.DeclarativeBase):

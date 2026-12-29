@@ -108,6 +108,9 @@ def base_wrapper(
     metadata available immediately.  This is the recommended way to wire up a
     declarative base for use with the RLS alembic operations.
 
+    Alembic is optional (``pip install "rls[alembic]"``): without it the
+    policies are still registered, but the alembic operations are not.
+
     If you are not using Alembic, you can also create policies by calling
     rls.create_policies.create_policies_no_commit directly (in your own
     transaction, since it does not commit).
@@ -116,8 +119,13 @@ def base_wrapper(
     given, the policies of every model, including ones mapped later, are
     checked to only read fields of it; see ``validate_context``.
     """
-    # Register the alembic operations
-    from rls import alembic_ops as _  # noqa: F401
+    # Register the alembic operations. Alembic is an optional dependency, only
+    # needed where migrations are generated or run.
+    try:
+        from rls import alembic_ops as _  # noqa: F401
+    except ModuleNotFoundError as e:
+        if e.name != "alembic":
+            raise
 
     Base.metadata.info.setdefault("rls_policies", {})
     Base.metadata.info.setdefault("rls_modes", {})

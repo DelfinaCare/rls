@@ -34,6 +34,12 @@ It is **not** a defense against hostile SQL (for example SQL injection or untrus
 pip install rls
 ```
 
+To manage policies with Alembic migrations, install the `alembic` extra where migrations are generated or run. It is not needed to use the policies at runtime:
+
+```bash
+pip install "rls[alembic]"
+```
+
 ## Usage
 
 ### Defining Policies
@@ -555,7 +561,7 @@ Array settings are additionally cast (`CAST((SELECT ...) AS INTEGER[])`), so tha
 
 #### Alembic
 
-RLS policies are stored as SQLAlchemy metadata and managed through Alembic migrations. In your `env.py`, call `register` to wire up your base:
+RLS policies are stored as SQLAlchemy metadata and managed through Alembic migrations, which requires the `alembic` extra (`pip install "rls[alembic]"`). In your `env.py`, call `register` to wire up your base:
 
 ```python
 from rls import register
