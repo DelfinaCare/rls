@@ -34,6 +34,18 @@ It is **not** a defense against hostile SQL (for example SQL injection or untrus
 pip install rls
 ```
 
+To manage policies with Alembic migrations, install the `alembic` extra where migrations are generated or run. It is not needed to use the policies at runtime:
+
+```bash
+pip install "rls[alembic]"
+```
+
+To use the [FastAPI](#fastapi) dependency functions, install the `starlette` extra. Extras can be combined, e.g. `rls[alembic,starlette]`:
+
+```bash
+pip install "rls[starlette]"
+```
+
 ## Usage
 
 ### Defining Policies
@@ -555,7 +567,7 @@ Array settings are additionally cast (`CAST((SELECT ...) AS INTEGER[])`), so tha
 
 #### Alembic
 
-RLS policies are stored as SQLAlchemy metadata and managed through Alembic migrations. In your `env.py`, call `register` to wire up your base:
+RLS policies are stored as SQLAlchemy metadata and managed through Alembic migrations, which requires the `alembic` extra (`pip install "rls[alembic]"`). In your `env.py`, call `register` to wire up your base:
 
 ```python
 from rls import register
@@ -666,7 +678,7 @@ with my_sessioner(account_id=11, provider_id=44) as session:
 
 In a FastAPI application every endpoint that touches the database needs the correct RLS context derived from the incoming request (e.g. the authenticated user's `account_id`). Without a structured approach it is easy for individual routes to set the context inconsistently, or to forget to set it at all.
 
-`fastapi_dependency_function` wraps an `RlsSessioner` as a FastAPI dependency so that the RLS context is populated from the request automatically and uniformly for every endpoint that declares it. The session injected into the handler already has the correct PostgreSQL session variables set, ensuring all queries are transparently scoped to the caller's data without any per-endpoint boilerplate.
+`fastapi_dependency_function` (which requires the `starlette` extra) wraps an `RlsSessioner` as a FastAPI dependency so that the RLS context is populated from the request automatically and uniformly for every endpoint that declares it. The session injected into the handler already has the correct PostgreSQL session variables set, ensuring all queries are transparently scoped to the caller's data without any per-endpoint boilerplate.
 
 For a complete runnable example see [`test/fastapi_sample.py`](test/fastapi_sample.py).
 

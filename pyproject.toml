@@ -35,13 +35,18 @@ classifiers = [
 ]
 
 dependencies = [
-  "alembic >= 1.20.0",
   "pydantic >= 2.9.1",
   "sqlalchemy[asyncio] >= 2.1.0",
-  "starlette >= 1.0.0",
 ]
 [project.optional-dependencies]
+alembic = [
+  "alembic >= 1.20.0",
+]
+starlette = [
+  "starlette >= 1.0.0",
+]
 dev = [
+  "rls[alembic,starlette]",
   "fastapi >= 0.115.0",
   "httpx >= 0.25.1",
   "mypy >=1.11.2",

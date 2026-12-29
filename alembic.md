@@ -2,6 +2,8 @@
 This is a guide on how to setup and use alembic with the rls package.
 
 ## Setting up alembic
+Alembic is an optional dependency, installed with `pip install "rls[alembic]"`.
+
 alembic must be initialized by our extended metadata first to be used when creating policies.
 
 the rls policies are registered as metadata info and can be used with alembic
