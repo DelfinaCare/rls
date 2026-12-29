@@ -608,6 +608,11 @@ Context field values are sent to PostgreSQL as text and cast by the policy expre
 
 Settings are applied with `set_config(..., is_local => true)`, so they only last until the end of the current transaction and never leak to the next user of a pooled connection. They are sent once at the start of each transaction, and again only when they change: entering or exiting `bypass_rls()`, changing a mutable context, or rolling back a savepoint.
 
+Like any SQLAlchemy session, an `RlsSession` or `AsyncRlsSession` must not be shared by concurrent asyncio tasks or threads: they would share a transaction, and one's `bypass_rls()` would apply to the others' statements. Create one session per task. Mistakes raise a `RuntimeError` where they can be detected cheaply:
+
+- **Tasks**: a session belongs to the task that first runs a statement or enters `bypass_rls()`, until its transaction and `bypass_rls()` block have ended. Using it from another task before that raises, unless the first task has finished. This includes awaiting a child task that uses the session, e.g. through `asyncio.gather()`.
+- **Threads**: only two threads applying settings at the same moment raise. Threads taking turns are not detected, because that can be a valid handover: FastAPI may run a sync dependency and its endpoint in different threads.
+
 #### RlsSessioner
 
 For applications that build a session per request or operation, `RlsSessioner` wraps a `sessionmaker` and a `ContextGetter` to produce ready-to-use `RlsSession` instances.

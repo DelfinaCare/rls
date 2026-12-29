@@ -1,10 +1,13 @@
 import enum
+import threading
 import typing
 import unittest
+from concurrent import futures
 
 import pydantic
 import sqlalchemy
 import sqlalchemy.exc
+from sqlalchemy import event
 from sqlalchemy import orm
 
 from rls import create_policies
@@ -144,6 +147,30 @@ class SyncRLSTests(unittest.TestCase):
         # A new transaction should see no bypass
         with rls_sess.begin():
             self.assertFalse(rls_bypassed(rls_sess))
+        rls_sess.close()
+
+    def test_two_threads_at_the_same_time_raise(self):
+        """A second thread raises while the first is applying RLS settings."""
+        rls_sess = self._new_session()
+        applying = threading.Event()
+        proceed = threading.Event()
+
+        def pause(*args: object) -> None:
+            applying.set()
+            proceed.wait(timeout=10)
+
+        connection = rls_sess.connection()
+        with futures.ThreadPoolExecutor(1) as executor:
+            rls_sess.bypass_rls().__enter__()
+            event.listen(connection, "before_cursor_execute", pause, once=True)
+            first = executor.submit(rls_sess.execute, _NOOP_QUERY)
+            try:
+                self.assertTrue(applying.wait(timeout=10))
+                with self.assertRaisesRegex(RuntimeError, "one session per thread"):
+                    rls_sess.execute(_NOOP_QUERY)
+            finally:
+                proceed.set()
+            first.result()
         rls_sess.close()
 
     def test_nested_bypass_rls(self):
