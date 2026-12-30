@@ -276,7 +276,24 @@ class Note(Base):
   Each of these reads only the row and the session, and none raises an error on a row's values: a policy that raises on some rows would let a session learn about rows it cannot see from its errors. That is why arithmetic (overflow, division by zero) and casts (invalid input) are left out; why a `LIKE` pattern must be a literal, checked when the policy is built (Postgres raises when matching reaches a trailing escape character, which depends on the value matched: `'admin' LIKE 'x\'` is false, `'xx' LIKE 'x\'` raises); why regular expressions are left out (Postgres raises on an invalid one for every value but `NULL`, and its syntax cannot be checked beforehand); why `||` only concatenates text (Postgres raises on arrays of different shapes); why a `LIKE` is on text (`bytea` decodes the pattern's escapes first); and why a `LIKE` may not involve a type with a `collation` (a nondeterministic one makes `ILIKE`, and `LIKE` before Postgres 18, raise on every value but `NULL`; a collation set only in the database cannot be seen, so do not give text columns matched in a `where` one). Where Postgres converts an operand to another type, the conversion must not fail either: comparisons of dates with timestamps, and of the integer types with each other, convert nothing, but a numeric compared with a float (`==`, `in_`, `between`, `any_`) is converted to float, which overflows for some values, so comparisons may only mix the same kind of value, integers with numerics or floats, dates with timestamps, or times with each other; and `coalesce` converts all its arguments to one type, so it may only mix integers with numerics or with floats (a date beyond the timestamp range overflows `coalesce(Model.day, func.now())`). Literals take the other operand's type, but their own type flows into `coalesce`'s result (`coalesce(Model.score, 1.5)` is a float, and an integer beyond `bigint` is a numeric; a literal's type is read from the SQL it renders to). Text functions other than `concat` take text. Types are read as Postgres sees them: a type's `postgresql` variant, a `TypeDecorator`'s implementation, a domain's underlying type and an array's element type (of its `postgresql` variant). Each function takes only the argument counts of its built-ins (`now()` and the other date and time functions none, `trim` one or two), and collations are read from the `postgresql` variant too. Function names must render unquoted (no `quoted_name("TRIM")`), so they name the built-ins. Anything else (subqueries, other tables, other functions, casts, `CASE`, arithmetic, JSON or custom operators, SQL text) raises a `ValueError`: write such a policy with `from_sqla`. Every `condition_args` value must be used. While a `where` runs, testing the truth of a SQL comparison raises too, and so does testing the truth of a column (`x if Model.flag else y`: a `where` gets the mapped class, whose attributes would always be true), so Python's `and`, `or`, `not`, chained comparisons and `if` on columns, which would silently keep only one of the conditions, are caught, including in helper functions; plain Python on other values (a factory that picks a `where`, a flag in a closure) is fine.
 - **`from_column(*path, "column", condition_arg=arg)`** is the same as `from_row(*path, where=lambda Model, arg: Model.column == arg, condition_args=[arg])`, and is written the same way, so either form proves the other.
 - **Meaning.** A condition is part of the path, read under the same policies: the `EXISTS` written by hand would have it in its `WHERE` clause. `delegated_access` passes the conditions of its own path on to the terms of `via` and of expansion. `link_policies=True` cannot be combined with conditions.
+- **Written inline**, the conditions of the rows a path reads stay in its subquery, in the order they are declared, as in one written by hand.
 - A `Step` without a relationship is only allowed first. An inheriting class at a position with a condition raises a `ValueError` (use `from_sqla`).
+
+##### Joins without a relationship: Join
+
+Where the models have no relationship to follow, `rls.policy.Join` gives the join itself: a mapped class (or a function returning one that is defined later) and the names of the columns that must be equal. It can take the place of a relationship name anywhere in a path, on its own or in a `Step`:
+
+```python
+Policy.from_column(
+    # note.patient_id = patient_practice.patient_id, without reading patient
+    Join(PatientPractice, local="patient_id", remote="patient_id"),
+    Join(ProviderPractice, local="practice_id", remote="practice_id"),
+    "provider_id",
+    condition_arg=provider_id,
+)
+```
+
+It means what a relationship with that join condition would, and is proven and written the same way. As with a one-to-many relationship, whoever can write to the joined table decides who can access the rows, so give it policies of its own; this is not checked. `link_policies=True` needs a relationship.
 
 ##### Checking the rows written: with_check
 
@@ -550,6 +567,7 @@ __rls_policies__ = [
 
 - `comparator_name`: the name of the context field the value is read from (sent as the `rls.<comparator_name>` setting). It must be a valid Python identifier other than `bypass_rls`.
 - `type`: the SQLAlchemy type the variable is cast to, as a class or, for types that take arguments, an instance
+- `subquery`: whether the setting is read in a scalar subquery, which Postgres evaluates once per statement (default `True`). `False` reads it directly, once per row, which is slower: use it to migrate hand-written policies without changing their SQL (see the [migration guide](./migration.md))
 
 ```python
 from sqlalchemy import DateTime, Enum, Integer

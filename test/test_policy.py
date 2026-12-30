@@ -391,12 +391,11 @@ class TestPolicyRenderPolicy(unittest.TestCase):
         self.assertIn("WITH CHECK", sql_text)
         self.assertNotIn("USING", sql_text)
 
-    def test_update_uses_using_and_with_check(self):
+    def test_update_uses_using(self):
         p = self._make(cmd=policy.Command.update)
         sql_text = str(p.render_policy("users"))
         self.assertIn("FOR UPDATE", sql_text)
         self.assertIn("USING", sql_text)
-        self.assertIn("WITH CHECK", sql_text)
 
     def test_policy_name_in_output(self):
         p = self._make()
@@ -458,7 +457,8 @@ class TestPolicyRenderPolicy(unittest.TestCase):
 
     def test_update_without_check_expr_checks_using_expr(self):
         sql_text = str(self._make(cmd=policy.Command.update).render_policy("users"))
-        self.assertTrue(sql_text.endswith("USING (id = 1) WITH CHECK (id = 1)"))
+        # Postgres checks new rows with USING when there is no WITH CHECK.
+        self.assertTrue(sql_text.endswith("USING (id = 1)"))
 
     def test_check_expr_rejected_for_other_commands(self):
         for cmd in (
