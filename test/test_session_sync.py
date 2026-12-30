@@ -936,16 +936,77 @@ class SyncRLSRegressionTests(unittest.TestCase):
                 conn = rls_sess.connection()
                 self.assertTrue(
                     sqlalchemy.event.contains(
-                        conn, "before_execute", rls_sess._rls_before_execute
+                        conn,
+                        "before_cursor_execute",
+                        rls_sess._rls_before_cursor_execute,
                     )
                 )
                 getattr(rls_sess, end)()
                 self.assertFalse(
                     sqlalchemy.event.contains(
-                        conn, "before_execute", rls_sess._rls_before_execute
+                        conn,
+                        "before_cursor_execute",
+                        rls_sess._rls_before_cursor_execute,
                     )
                 )
-                self.assertEqual(rls_sess._rls_listened_connections, [])
+                self.assertEqual(rls_sess._rls_connections, [])
+
+    def test_exec_driver_sql_sees_bypass_exit(self):
+        with session.RlsSession(
+            context=models.SampleRlsContext(account_id=1), bind=self.engine
+        ) as rls_sess:
+            conn = rls_sess.connection()
+            with rls_sess.bypass_rls():
+                rls_sess.execute(_USER_ID_QUERY)
+            rows = conn.exec_driver_sql("SELECT id FROM users ORDER BY id")
+            self.assertEqual(rows.scalars().all(), [1])
+
+    def test_connection_refreshes_settings_for_raw_cursor(self):
+        with session.RlsSession(
+            context=models.SampleRlsContext(account_id=1), bind=self.engine
+        ) as rls_sess:
+            with rls_sess.bypass_rls():
+                rls_sess.execute(_USER_ID_QUERY)
+            cursor = rls_sess.connection().connection.cursor()
+            cursor.execute("SELECT id FROM users ORDER BY id")
+            self.assertEqual(cursor.fetchall(), [(1,)])
+
+    def test_bulk_update_after_bypass_exit_applies_rls(self):
+        with session.RlsSession(
+            context=models.SampleRlsContext(account_id=1), bind=self.engine
+        ) as rls_sess:
+            with rls_sess.bypass_rls():
+                rls_sess.execute(_USER_ID_QUERY)
+            with self.assertRaises(orm.exc.StaleDataError):
+                rls_sess.bulk_update_mappings(
+                    sqlalchemy.inspect(models.User), [{"id": 2, "username": "taken"}]
+                )
+
+    def test_error_in_bypass_inside_savepoint_keeps_transaction_usable(self):
+        """The savepoint is rolled back before anything else is sent."""
+        with session.RlsSession(
+            context=models.SampleRlsContext(account_id=1), bind=self.engine
+        ) as rls_sess:
+            rls_sess.connection()
+            with (
+                self.assertRaises(sqlalchemy.exc.DataError),
+                rls_sess.begin_nested(),
+                rls_sess.bypass_rls(),
+            ):
+                rls_sess.execute(_ERROR_QUERY)
+            self.assertEqual(rls_sess.scalars(_USER_ID_QUERY).all(), [1])
+
+    def test_connection_savepoint_rollback_does_not_restore_bypass(self):
+        """The session follows savepoints made on the connection, not by it."""
+        with session.RlsSession(
+            context=models.SampleRlsContext(account_id=1), bind=self.engine
+        ) as rls_sess:
+            with rls_sess.bypass_rls():
+                rls_sess.execute(_USER_ID_QUERY)
+                savepoint = rls_sess.connection().begin_nested()
+            self.assertEqual(rls_sess.scalars(_USER_ID_QUERY).all(), [1])
+            savepoint.rollback()
+            self.assertEqual(rls_sess.scalars(_USER_ID_QUERY).all(), [1])
 
     def test_settings_applied_once_per_transaction(self):
         """Repeated statements in one transaction do not re-send settings."""

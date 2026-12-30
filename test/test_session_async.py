@@ -975,14 +975,22 @@ class AsyncRLSRegressionTests(unittest.IsolatedAsyncioTestCase):
             conn = await rls_sess.connection()
             sync_conn = conn.sync_connection
             assert sync_conn is not None
-            listener = rls_sess.sync_session._rls_before_execute
+            listener = rls_sess.sync_session._rls_before_cursor_execute
             self.assertTrue(
-                sqlalchemy.event.contains(sync_conn, "before_execute", listener)
+                sqlalchemy.event.contains(sync_conn, "before_cursor_execute", listener)
             )
             await rls_sess.commit()
             self.assertFalse(
-                sqlalchemy.event.contains(sync_conn, "before_execute", listener)
+                sqlalchemy.event.contains(sync_conn, "before_cursor_execute", listener)
             )
+
+    async def test_exec_driver_sql_sees_bypass_exit(self):
+        async with self._new_session(1) as rls_sess:
+            conn = await rls_sess.connection()
+            async with rls_sess.bypass_rls():
+                await rls_sess.execute(_USER_ID_QUERY)
+            rows = await conn.exec_driver_sql("SELECT id FROM users ORDER BY id")
+            self.assertEqual(rows.scalars().all(), [1])
 
     async def test_rejects_non_rls_sync_session_class(self):
         """sync_session_class must be an RlsSession."""
