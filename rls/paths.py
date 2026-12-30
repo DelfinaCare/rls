@@ -313,7 +313,7 @@ class PathView:
 
 def path_views(metadata: sqlalchemy.MetaData) -> list[PathView]:
     """The views read by the path policies registered on ``metadata``."""
-    policy._resolve_policies(metadata)
+    policy.resolved_policies(metadata)
     views: dict[str, PathView] = {}
     for by_name in metadata.info.get(policy.PATH_VIEWS_KEY, {}).values():
         views.update(
@@ -325,7 +325,7 @@ def path_views(metadata: sqlalchemy.MetaData) -> list[PathView]:
 def path_privilege_checks(metadata: sqlalchemy.MetaData) -> list[PrivilegeCheck]:
     """The privilege check functions that the path policies registered on
     ``metadata``, and their views, call."""
-    policy._resolve_policies(metadata)
+    policy.resolved_policies(metadata)
     checks: dict[str, PrivilegeCheck] = {}
     for by_name in metadata.info.get(policy.PATH_VIEWS_KEY, {}).values():
         checks.update(
