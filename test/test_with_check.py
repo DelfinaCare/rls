@@ -67,7 +67,7 @@ class TestSql(unittest.TestCase):
         self.assertIn("books.published", rendered.split(" WITH CHECK ")[1])
 
     def test_update_checks_with_the_check_only(self) -> None:
-        resolved, *_ = _resolved(
+        (resolved,) = _resolved(
             [
                 policy.Policy.from_column(
                     "author_id",

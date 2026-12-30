@@ -450,23 +450,32 @@ book_tags = Table(
 )
 
 
+def bypass_only(cmd):
+    # Nobody passes the expression, so only bypass_rls() sessions do.
+    return Policy.from_sqla(
+        expr=lambda: false(), condition_args=[], cmd=cmd, name="bypass_only"
+    )
+
+
 register.table_policies(
     book_tags,
     [
-        # Sessions can read the links to the tags they can see, and only
-        # change links with bypass_rls().
+        # Sessions can read the links to the tags they can see ...
         Policy.from_sqla(
             expr=lambda: exists().where(Tag.id == column("tag_id")),
             condition_args=[],
             cmd=Command.select,
         ),
+        # ... but only change links with bypass_rls().
+        bypass_only(Command.insert),
+        bypass_only(Command.delete),
     ],
 )
 ```
 
 `table_policies(table, policies, rls_mode=...)` must be called after `register.base_wrapper(Base)` and accepts `Policy` and `ExternalPolicy` objects. `Policy.from_sqla` compiles its expression right away, so a policy that refers to a model (like `Tag` above) has to be declared after it.
 
-Having policies on the association table is necessary, not sufficient: what they allow is up to you. Be careful with write policies that only look at one side of the link, such as "a session may insert links to tags it can see" or "a session may add itself as a member", since they let a session link itself to any row whose id it knows. A command without a policy, like the writes in the example, is only allowed with [`bypass_rls()`](#commands-without-a-policy).
+Having policies on the association table is necessary, not sufficient: what they allow is up to you. Be careful with write policies that only look at one side of the link, such as "a session may insert links to tags it can see" or "a session may add itself as a member", since they let a session link itself to any row whose id it knows. Because RLS is forced by default and `bypass_rls()` works by being part of each policy's expression, a command with no policy at all is denied even with `bypass_rls()`, which is why the example declares bypass-only write policies rather than none.
 
 **A new row has no links yet.** With a policy whose path starts with a many-to-many or one-to-many relationship, a newly inserted row cannot pass the policy's `INSERT` check, so it can only be inserted with `bypass_rls()`. To let ordinary sessions create rows, add an `INSERT` policy saying who may (permissive policies are combined with `OR`):
 
@@ -640,26 +649,6 @@ Two details of this keep policies cheap as their number grows (see the [load tes
 Array settings are additionally cast (`CAST((SELECT ...) AS INTEGER[])`), so that `column == any_(x)` compares with the array's elements.
 
 **Upgrading**: versions before this rendered `<expression> OR <bypass_rls>` with bare `current_setting` calls. Because a policy's name contains a hash of its expression, the first Alembic autogenerate after upgrading drops and recreates every generated policy under a new name. The policies allow the same rows; apply the migration in one transaction (Alembic's default on Postgres) so that no table is left without policies in between.
-
-##### Commands without a policy
-
-Postgres denies a command that no permissive policy covers, and the `bypass_rls` check is only part of the policies you declare. So for a table with, say, only a `SELECT` policy, the package adds policies for `INSERT`, `UPDATE` and `DELETE` that contain nothing but the `bypass_rls` check. They are named `bypass_rls_<cmd>` (plus the usual hash), and Alembic autogenerate and `create_policies_no_commit` create them along with the declared ones. Other sessions gain no access.
-
-- They are only added to tables where at least one policy allows bypass, and apply to the roles of the policies that do.
-- A permissive policy with `allow_bypass_rls=False` covers its command, so what it denies stays denied.
-- To deny a command to `bypass_rls()` sessions too, such as deleting from an audit log, add a restrictive policy without the check:
-
-  ```python
-  Policy.from_sqla(
-      expr=lambda: false(),
-      condition_args=[],
-      cmd=Command.delete,
-      policy_type=PolicyType.restrictive,
-      allow_bypass_rls=False,
-  )
-  ```
-
-**Upgrading**: earlier versions did not add these policies, so the first Alembic autogenerate after upgrading creates them for tables that need them.
 
 #### Alembic
 

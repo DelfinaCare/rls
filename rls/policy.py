@@ -245,7 +245,7 @@ _GENERATED_LINK_POLICIES_KEY = "rls_generated_link_policies"
 
 def row_visible_functions(metadata: sqlalchemy.MetaData) -> list[RowVisibleFunction]:
     """The helper functions the policies registered on ``metadata`` call."""
-    _resolve_policies(metadata)
+    resolved_policies(metadata)
     functions: dict[str, RowVisibleFunction] = {}
     for by_name in metadata.info.get(_ROW_VISIBLE_FUNCTIONS_KEY, {}).values():
         functions.update(by_name)
@@ -604,10 +604,6 @@ class Policy(pydantic.BaseModel):
     ``comparator_names`` are the context fields the policy reads, used to
     validate the context model (see ``rls.register``).
 
-    ``allow_bypass_rls`` says whether ``expr`` lets ``bypass_rls()`` sessions
-    through.  It describes ``expr`` and does not change it: ``from_sqla``
-    sets it when it adds the bypass clause.
-
     ``plain_name`` is the name without the hash that ``from_sqla`` appends,
     used when hashes are turned off (see ``rls.register.base_wrapper``).
     """
@@ -619,7 +615,6 @@ class Policy(pydantic.BaseModel):
     check_expr: str | None = None
     roles: tuple[str, ...] | None = None
     comparator_names: tuple[str, ...] = ()
-    allow_bypass_rls: bool = False
     plain_name: str | None = None
 
     @pydantic.model_validator(mode="after")
@@ -691,7 +686,6 @@ class Policy(pydantic.BaseModel):
             check_expr=compiled_check_expr,
             roles=roles_tuple,
             comparator_names=tuple(arg.comparator_name for arg in condition_args),
-            allow_bypass_rls=allow_bypass_rls,
             plain_name=name,
         )
 
@@ -1464,64 +1458,17 @@ def _with_plain_name(p: Policy | ExternalPolicy) -> Policy | ExternalPolicy:
     return p.model_copy(update={"name": name.decode("utf-8", "ignore")})
 
 
-def _bypass_gap_policies(
-    policies: abc.Sequence[Policy | ExternalPolicy],
-) -> list[Policy]:
-    """Return policies that let ``bypass_rls()`` sessions run the commands
-    that no permissive policy in ``policies`` covers.
-
-    Postgres rejects a command without a permissive policy, and the bypass
-    clause is only part of the declared policies, so a table with only a
-    ``SELECT`` policy would otherwise be read-only for those sessions too.
-
-    A permissive policy with ``allow_bypass_rls=False`` covers its command:
-    it opted out, which another policy must not undo.  The result is limited
-    to the roles of the policies that allow bypass, and is empty if none
-    does.
-    """
-    declared = [p for p in policies if isinstance(p, Policy)]
-    bypassable = [p for p in declared if p.allow_bypass_rls]
-    if not bypassable:
-        return []
-    covered = {p.cmd for p in declared if p.policy_type is PolicyType.permissive}
-    if Command.all in covered:
-        return []
-    gaps = (
-        [cmd for cmd in Command if cmd is not Command.all and cmd not in covered]
-        if covered
-        else [Command.all]
-    )
-    # None stands for every role, so one policy without roles covers them all.
-    for_everyone = any(p.roles is None for p in bypassable)
-    roles = sorted({role for p in bypassable for role in p.roles or ()})
-    return [
-        Policy.from_sqla(
-            # No session passes the expression, so only the bypass clause does.
-            expr=lambda: sql.false(),
-            condition_args=[],
-            cmd=cmd,
-            name=f"bypass_rls_{cmd.value.lower()}",
-            roles=None if for_everyone else roles,
-        )
-        for cmd in gaps
-    ]
-
-
 def resolved_policies(
     metadata: sqlalchemy.MetaData,
 ) -> dict[str, list[Policy | ExternalPolicy]]:
-    """Return the policies to create for ``metadata``, keyed by table name.
+    """Return the policies registered on ``metadata``, keyed by table name,
+    under the names they are created with (with or without a hash).
 
-    These are the registered policies, with the ones declared with
-    ``Policy.from_column``, ``Policy.from_row`` or ``Policy.delegated_access``
-    resolved (see ``_resolve_policies``), and the policies that let
-    ``bypass_rls()`` sessions run the commands they leave out.  They have the
-    names they are created under, with or without a hash.
+    Policies declared with ``Policy.from_column``, ``Policy.from_row`` or
+    ``Policy.delegated_access`` are resolved first (see
+    ``_resolve_policies``).
     """
-    resolved = {
-        table_name: [*policies, *_bypass_gap_policies(policies)]
-        for table_name, policies in _resolve_policies(metadata).items()
-    }
+    resolved = _resolve_policies(metadata)
     if names_are_hashed(metadata):
         return resolved
     return {

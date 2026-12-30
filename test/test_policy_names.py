@@ -79,8 +79,6 @@ class TestNames(unittest.TestCase):
             [
                 "permissive_owner_id_account_id_select",
                 "permissive_account_id_update",
-                "bypass_rls_insert",
-                "bypass_rls_delete",
             ],
         )
 
@@ -212,8 +210,7 @@ class TestAutogenerate(unittest.TestCase):
             ("bypass", _policy(allow_bypass_rls=False)),
         ):
             with self.subTest(label):
-                ops = [op for op in self._ops(_base(changed)) if "bypass" not in op[1]]
-                self.assertEqual(ops, self._REPLACED)
+                self.assertEqual(self._ops(_base(changed)), self._REPLACED)
 
     def test_changes_made_in_the_database_are_found(self) -> None:
         Base = _base(_policy())
