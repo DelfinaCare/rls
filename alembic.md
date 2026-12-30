@@ -46,7 +46,17 @@ Policies can read other tables and their columns, so when a migration also chang
 
 **Note**: `automatically` creating policies in alembic is supported by the package but it is recommended to always check them before running the upgrade head command
 
-**Note**: generated policy names end with a short base-36 hash (`0-9a-z`) of the policy definition (e.g. `permissive_account_id_select_k3x9q2m7`). Postgres rewrites policy expressions when storing them, so autogenerate detects changes by comparing policy names rather than expressions: when a policy's definition changes, its name changes, and autogenerate drops the old policy and creates the new one.
+**Note**: by default, generated policy names end with a short base-36 hash (`0-9a-z`) of the policy definition (e.g. `permissive_account_id_select_k3x9q2m7`). Postgres rewrites policy expressions when storing them, so autogenerate detects changes by comparing policy names rather than expressions: when a policy's definition changes, its name changes, and autogenerate drops the old policy and creates the new one.
+
+### Plain policy names
+
+With `register.base_wrapper(Base, hash_policy_names=False)`, names have no hash (see [Policy names](./README.md#policy-names)), so autogenerate compares the definitions of policies that have the same name. Since Postgres rewrites expressions when storing them, it creates each declared policy under a temporary name in a savepoint, reads it back, and rolls back. If the two differ, the migration drops the policy and creates it again under the same name.
+
+- This only happens where autogenerate runs (`alembic revision --autogenerate`, `alembic check`), never when a migration is applied.
+- The connection must be allowed to create policies, so it must own the tables or be a superuser.
+- Creating a policy locks its table (`ACCESS EXCLUSIVE`) until the rollback right after, so run autogenerate against a development database rather than one in use.
+- A policy that uses a table, column or function the database does not have yet counts as changed.
+- Switching an existing database from hashed to plain names, or back, drops and re-creates every policy once.
 
 ### op.create_policy(table_name: str, policy_name: str, policy_type: str, cmd: str, expr: str, schemaname: str | None = None, check_expr: str | None = None, roles: list[str] | None = None)
 Creates a policy for a table with the given name, policy type, policy name, command, and expression. The expressions are used as-is, so any `rls.bypass_rls` clause must already be part of them. `check_expr` is an optional separate `WITH CHECK` expression for `UPDATE` and `ALL` policies, and `roles` the roles the policy applies to (`TO ...`, all roles if omitted). Autogenerate only renders `check_expr` and `roles` when they are set.

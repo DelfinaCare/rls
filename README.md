@@ -99,6 +99,19 @@ class Item(Base):
     ]
 ```
 
+#### Policy names
+
+By default, the names policies are created under end with a hash of their definition, such as `permissive_account_id_select_k3x9q2m7`. To create them under the names you give them instead, turn it off when registering the base:
+
+```python
+register.base_wrapper(Base, hash_policy_names=False)
+```
+
+- A `name` is then used exactly as given, including its case (hashed names are lowercase), and generated names lose their hash. Postgres truncates names to 63 bytes, and so does the package.
+- Two policies on a table can no longer share a `name` just because their definitions differ. That raises a `ValueError` when the policies are resolved.
+- Alembic autogenerate compares definitions rather than names. This also finds policies that were changed directly in the database, but it needs more access to the database it runs against: see [Plain policy names](./alembic.md#plain-policy-names).
+- Calling `base_wrapper` again without the argument, such as in `env.py`, keeps the choice.
+
 #### RLS mode
 
 By default, row level security is both enabled and forced on every table with policies (`ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY`), so the table owner is also subject to the policies. Set `__rls_mode__` on a model to choose the mode per table:
@@ -153,7 +166,7 @@ Policy.from_sqla(
 )
 ```
 
-The final policy name always ends with a short hash of the policy definition (type, command, expressions and roles), so changing a policy changes its name (see the [alembic docs](./alembic.md)). Two identical policies with the same name on one table would get the same name, so registering a table whose policies share a name raises `ValueError`; give one of them a different `name` or remove the duplicate.
+By default, the final policy name ends with a short hash of the policy definition (type, command, expressions and roles; see [Policy names](#policy-names) to turn it off), so changing a policy changes its name (see the [alembic docs](./alembic.md)). Two identical policies with the same name on one table would get the same name, so registering a table whose policies share a name raises `ValueError`; give one of them a different `name` or remove the duplicate.
 
 #### Policy.from_column, Policy.from_row and Policy.delegated_access
 

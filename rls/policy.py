@@ -53,6 +53,8 @@ _ROLE_KEYWORDS = frozenset({"PUBLIC", "CURRENT_ROLE", "CURRENT_USER", "SESSION_U
 _POLICIES_KEY = "rls_policies"
 RELATIONSHIP_MAPPERS_KEY = "rls_relationship_mappers"
 DECLARATIONS_KEY = "rls_declarations"
+# Set by ``rls.register.base_wrapper``; see ``names_are_hashed``.
+HASH_POLICY_NAMES_KEY = "rls_hash_policy_names"
 # Memoizes the terms of path policies while ``resolved_policies`` resolves
 # them (see ``rls.paths``).
 TERMS_CACHE_KEY = "rls_path_terms"
@@ -605,6 +607,9 @@ class Policy(pydantic.BaseModel):
     ``allow_bypass_rls`` says whether ``expr`` lets ``bypass_rls()`` sessions
     through.  It describes ``expr`` and does not change it: ``from_sqla``
     sets it when it adds the bypass clause.
+
+    ``plain_name`` is the name without the hash that ``from_sqla`` appends,
+    used when hashes are turned off (see ``rls.register.base_wrapper``).
     """
 
     cmd: Command = Command.all
@@ -615,6 +620,7 @@ class Policy(pydantic.BaseModel):
     roles: tuple[str, ...] | None = None
     comparator_names: tuple[str, ...] = ()
     allow_bypass_rls: bool = False
+    plain_name: str | None = None
 
     @pydantic.model_validator(mode="after")
     def _check_policy(self) -> typing.Self:
@@ -651,7 +657,9 @@ class Policy(pydantic.BaseModel):
         The policy name ends with a short hash of the policy definition
         (type, command, compiled expressions and roles).  Postgres rewrites
         policy expressions when storing them, so alembic autogenerate detects
-        changes by comparing policy names rather than expressions.
+        changes by comparing policy names rather than expressions.  With
+        ``rls.register.base_wrapper(Base, hash_policy_names=False)``, the
+        policy is created under ``name`` itself instead.
         """
         if isinstance(roles, str):
             raise TypeError("roles must be a sequence of role names, not a string")
@@ -666,7 +674,7 @@ class Policy(pydantic.BaseModel):
             name_parts: list[str] = [policy_type.value]
             name_parts.extend(arg.comparator_name for arg in condition_args)
             name_parts.append(cmd.value)
-            name = "_".join(name_parts)
+            name = "_".join(name_parts).lower()
         hashed_name = _hashed_policy_name(
             name.lower(),
             policy_type,
@@ -684,6 +692,7 @@ class Policy(pydantic.BaseModel):
             roles=roles_tuple,
             comparator_names=tuple(arg.comparator_name for arg in condition_args),
             allow_bypass_rls=allow_bypass_rls,
+            plain_name=name,
         )
 
     @classmethod
@@ -966,8 +975,8 @@ def check_unique_policy_names(
 ) -> None:
     """Raise ``ValueError`` if two policies on a table share a name.
 
-    Policy names embed a hash of the definition, so two identical policies
-    with the same base name get the same name, which Postgres rejects.
+    Postgres rejects that.  Names that embed a hash of the definition only
+    collide if the policies are identical, plain ones whenever they are equal.
     Relationship and path policies have no name until they are resolved, so
     unresolved ones are skipped.
     """
@@ -1330,7 +1339,7 @@ class _RelationshipClause(DeferredPolicy):
                 expr=expr,
                 condition_args=[],
                 cmd=cmd,
-                name=f"{base_name}_{cmd.value}",
+                name=f"{base_name}_{cmd.value}".lower(),
                 allow_bypass_rls=self.allow_bypass_rls,
                 roles=self.roles,
             )
@@ -1439,6 +1448,22 @@ def has_resolved_state(metadata: sqlalchemy.MetaData, table_name: str) -> bool:
     )
 
 
+def names_are_hashed(metadata: sqlalchemy.MetaData) -> bool:
+    """Whether the policies of ``metadata`` are created under names that end
+    with a hash of their definition (see ``rls.register.base_wrapper``)."""
+    return metadata.info.get(HASH_POLICY_NAMES_KEY, True)
+
+
+def _with_plain_name(p: Policy | ExternalPolicy) -> Policy | ExternalPolicy:
+    """Return ``p`` under its name without a hash, if it has one."""
+    if isinstance(p, ExternalPolicy) or p.plain_name is None:
+        return p
+    # Postgres truncates longer names, so they would never match the
+    # database's.
+    name = p.plain_name.encode("utf-8")[:_MAX_IDENTIFIER_BYTES]
+    return p.model_copy(update={"name": name.decode("utf-8", "ignore")})
+
+
 def _bypass_gap_policies(
     policies: abc.Sequence[Policy | ExternalPolicy],
 ) -> list[Policy]:
@@ -1475,7 +1500,7 @@ def _bypass_gap_policies(
             expr=lambda: sql.false(),
             condition_args=[],
             cmd=cmd,
-            name=f"bypass_rls_{cmd.value}",
+            name=f"bypass_rls_{cmd.value.lower()}",
             roles=None if for_everyone else roles,
         )
         for cmd in gaps
@@ -1490,11 +1515,18 @@ def resolved_policies(
     These are the registered policies, with the ones declared with
     ``Policy.from_column``, ``Policy.from_row`` or ``Policy.delegated_access``
     resolved (see ``_resolve_policies``), and the policies that let
-    ``bypass_rls()`` sessions run the commands they leave out.
+    ``bypass_rls()`` sessions run the commands they leave out.  They have the
+    names they are created under, with or without a hash.
     """
-    return {
+    resolved = {
         table_name: [*policies, *_bypass_gap_policies(policies)]
         for table_name, policies in _resolve_policies(metadata).items()
+    }
+    if names_are_hashed(metadata):
+        return resolved
+    return {
+        table_name: [_with_plain_name(p) for p in policies]
+        for table_name, policies in resolved.items()
     }
 
 

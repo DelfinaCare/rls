@@ -101,6 +101,7 @@ def table_policies(
 def base_wrapper(
     Base: type[orm.DeclarativeMeta | orm.DeclarativeBase],
     context_model: type[pydantic.BaseModel] | None = None,
+    hash_policy_names: bool | None = None,
 ) -> type[orm.DeclarativeMeta | orm.DeclarativeBase]:
     """Register ``Base`` with the RLS alembic integration.
 
@@ -118,6 +119,15 @@ def base_wrapper(
     If ``context_model`` (the pydantic model used as the session context) is
     given, the policies of every model, including ones mapped later, are
     checked to only read fields of it; see ``validate_context``.
+
+    ``hash_policy_names`` says whether policy names end with a hash of the
+    policy's definition, which is how Alembic autogenerate notices changes.
+    With ``False``, policies are created under the names they are given, and
+    autogenerate compares definitions instead: it creates each policy under
+    a temporary name, reads it back as Postgres stores it, and rolls back.
+    This needs a connection that may create policies on the tables, and
+    locks each table briefly.  ``None`` keeps the choice made when ``Base``
+    was registered before, or hashes names if it was not.
     """
     # Register the alembic operations. Alembic is an optional dependency, only
     # needed where migrations are generated or run.
@@ -131,6 +141,8 @@ def base_wrapper(
     Base.metadata.info.setdefault("rls_modes", {})
     if context_model is not None:
         Base.metadata.info[_CONTEXT_MODEL_KEY] = context_model
+    if hash_policy_names is not None:
+        Base.metadata.info[policy.HASH_POLICY_NAMES_KEY] = hash_policy_names
     # Call the hook for already mapped classes.
     for mapper in Base.registry.mappers:
         base_wrapper_hook(mapper, mapper.class_)
