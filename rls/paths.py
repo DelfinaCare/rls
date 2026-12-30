@@ -408,7 +408,7 @@ def _reads_rows(p: typing.Any) -> bool:
 
 def _value(condition_arg: policy.ConditionArg) -> elements.ColumnElement:
     return policy._wrap_rls_value_setting(
-        condition_arg.comparator_name, condition_arg.type
+        condition_arg.comparator_name, condition_arg.type, condition_arg.subquery
     )
 
 
@@ -1386,7 +1386,7 @@ class _Term:
     means, and what ``Strategy.inline`` writes.
     """
 
-    path: tuple[str, ...]
+    path: tuple[str | policy.Join, ...]
     column: str | None = None
     condition_arg: policy.ConditionArg | None = None
     # The ``Step`` conditions on each position of the path: the row itself,
@@ -1405,7 +1405,7 @@ class _Term:
 
     def prefixed(
         self,
-        path: tuple[str, ...],
+        path: tuple[str | policy.Join, ...],
         filters: tuple[tuple[policy.Step, ...], ...] = (),
     ) -> _Term:
         """The term followed from the end of ``path``, whose conditions
@@ -1541,7 +1541,8 @@ def _gets_link_policies(table: sqlalchemy.Table, metadata: sqlalchemy.MetaData) 
         for p in policies:
             if not getattr(p, "link_policies", False) or len(p.path) != 1:
                 continue
-            prop = mapper.relationships.get(p.path[0])
+            # Policy.delegated_access rejects link_policies with a Join.
+            prop = mapper.relationships.get(typing.cast(str, p.path[0]))
             if prop is not None and prop.secondary is table:
                 return True
     return False
@@ -1747,12 +1748,23 @@ def _policy_goals(p: typing.Any, mapper: orm.Mapper) -> list[_Goal] | None:
         return None
 
 
+def _target(mapper: orm.Mapper, item: str | policy.Join) -> orm.Mapper:
+    """The model a path item that ``_chain`` accepted leads to."""
+    if isinstance(item, policy.Join):
+        return item.mapper()
+    return mapper.relationships[item].mapper
+
+
 def _chain(
     mapper: orm.Mapper,
     term: _Term,
     error: typing.Callable[[orm.Mapper, str], ValueError],
+    keep_session: bool = False,
 ) -> _Chain:
-    """``term``'s path as equalities, every table included."""
+    """``term``'s path as equalities, every table included.
+
+    ``keep_session`` keeps the conditions that read no column on the steps
+    they were declared on."""
     table = typing.cast(sqlalchemy.Table, mapper.local_table)
 
     def end(
@@ -1788,29 +1800,47 @@ def _chain(
             start = column
 
     for position, name in enumerate(term.path, start=1):
-        prop = current_mapper.relationships.get(name)
-        if prop is None:
-            raise error(
-                mapper,
-                f"{current_mapper.class_.__name__} has no relationship {name!r}",
-            )
-        target = prop.mapper
+        prop: orm.RelationshipProperty[typing.Any] | None = None
+        if isinstance(name, policy.Join):
+            target = name.mapper()
+        else:
+            prop = current_mapper.relationships.get(name)
+            if prop is None:
+                raise error(
+                    mapper,
+                    f"{current_mapper.class_.__name__} has no relationship {name!r}",
+                )
+            target = prop.mapper
         if target.inherits is not None:
             raise error(
                 mapper,
                 f"{target.class_.__name__} inherits from another class; use from_sqla",
             )
         target_table = typing.cast(sqlalchemy.Table, target.local_table)
-        if prop.target is not target_table or (
-            prop.secondary is not None
-            and not isinstance(prop.secondary, sqlalchemy.Table)
+        if prop is not None and (
+            prop.target is not target_table
+            or (
+                prop.secondary is not None
+                and not isinstance(prop.secondary, sqlalchemy.Table)
+            )
         ):
             raise error(
                 mapper,
                 f"{name!r} targets an alias or a selectable, not a table; "
                 "use from_sqla",
             )
-        if prop.secondary is None:
+        if prop is None:
+            assert isinstance(name, policy.Join)
+            joined: list[tuple[str, sqlalchemy.Table]] = [
+                (name.local, current_table),
+                (name.remote, target_table),
+            ]
+            for column, on in joined:
+                if column not in on.c:
+                    raise error(mapper, f"{on.fullname!r} has no column {column!r}")
+            leave(current_table.c[name.local])
+            steps.append([target_table, target_table.c[name.remote], None, ()])
+        elif prop.secondary is None:
             pairs = prop.local_remote_pairs or []
             if len(pairs) != 1 or not policy._is_column_equality(
                 prop.primaryjoin, pairs[0][0], pairs[0][1]
@@ -1825,7 +1855,7 @@ def _chain(
             leave(local)
             steps.append([target_table, remote, None, ()])
         else:
-            secondary = prop.secondary
+            secondary = typing.cast(sqlalchemy.Table, prop.secondary)
             # Whoever can write links decides who reaches the rows.
             if not secondary.metadata.info.get("rls_policies", {}).get(
                 secondary.fullname
@@ -1867,7 +1897,7 @@ def _chain(
             steps[-1][3] = tuple(
                 c
                 for c in _position_conjuncts(mapper, term, position, target, error)
-                if c.columns
+                if c.columns or keep_session
             )
     steps[-1][2] = end(current_mapper, current_table)
     assert start is not None
@@ -1901,21 +1931,25 @@ def _goal(
     mapper: orm.Mapper,
     term: _Term,
     error: typing.Callable[[orm.Mapper, str], ValueError],
+    inline: bool = False,
 ) -> _Goal:
     """``term`` as columns and conditions.
 
     A row term whose last row is compared with a context value (``row.c ==
     arg``) becomes the identity term ``from_column`` declares, with the
     other conditions on that row, so that both are written and proven the
-    same way."""
-    chain = _chain(mapper, term, error)
+    same way.
+
+    With ``inline``, the conditions of the rows the path reads all stay where
+    they were declared, in that order, as in a subquery written by hand."""
+    chain = _chain(mapper, term, error, keep_session=inline)
     own = _position_conjuncts(mapper, term, 0, mapper, error) if term.at(0) else []
     session = [c for c in own if not c.columns]
     for position in range(1, len(term.path) + 1):
-        if term.at(position):
+        if term.at(position) and not inline:
             current = mapper
             for name in term.path[:position]:
-                current = current.relationships[name].mapper
+                current = _target(current, name)
             session += [
                 c
                 for c in _position_conjuncts(mapper, term, position, current, error)
@@ -1924,7 +1958,7 @@ def _goal(
     start = tuple(c for c in own if c.columns)
     condition_arg = term.condition_arg
     row = term.row
-    if row:
+    if row and not (inline and chain.steps):
         last = chain.steps[-1].conjuncts if chain.steps else start
         identity = next((c for c in last if c.identity is not None), None)
         if identity is not None:
@@ -2378,7 +2412,9 @@ def _expression(
     expression: elements.ColumnElement | None
     condition_arg = plan.condition_arg
     if plan.kind is _Kind.relationship:
-        clause = policy._RelationshipClause(relationship=plan.term.path[0])
+        clause = policy._RelationshipClause(
+            relationship=typing.cast(str, plan.term.path[0])
+        )
         expression = clause._clause(mapper)[0]()
     else:
         assert plan.chain is not None
@@ -2440,7 +2476,7 @@ class _PathPolicy(policy.DeferredPolicy):
     they are turned into terms, and each term is planned and written by the
     same engine."""
 
-    path: tuple[str, ...] = ()
+    path: tuple[str | policy.Join, ...] = ()
     # The ``Step`` conditions on each position of the path (see ``_Term``).
     filters: tuple[tuple[policy.Step, ...], ...] = ()
     strategy: Strategy = Strategy.auto
@@ -2491,7 +2527,12 @@ class _PathPolicy(policy.DeferredPolicy):
         return [self._plan_term(mapper, term, writer) for term in terms]
 
     def _plan_term(self, mapper: orm.Mapper, term: _Term, writer: _Writer) -> _Plan:
-        if term.delegated and len(term.path) == 1 and not term.at(1):
+        if (
+            term.delegated
+            and len(term.path) == 1
+            and isinstance(term.path[0], str)
+            and not term.at(1)
+        ):
             # One relationship, joined on its own condition, which may be
             # more than a column equality.
             own = (
@@ -2505,7 +2546,7 @@ class _PathPolicy(policy.DeferredPolicy):
                 session=_dedupe(c for c in own if not c.columns),
                 start=tuple(c for c in own if c.columns),
             )
-        goal = _goal(mapper, term, self._error)
+        goal = _goal(mapper, term, self._error, inline=self.strategy is Strategy.inline)
         return _plan(mapper, term, goal, self.strategy, writer)
 
     def _checked_plans(self, mapper: orm.Mapper) -> list[_Plan]:
@@ -2663,7 +2704,9 @@ class _PathPolicy(policy.DeferredPolicy):
         tables: set[str] = set()
         for plan in plans:
             if plan.kind is _Kind.relationship:
-                clause = policy._RelationshipClause(relationship=plan.term.path[0])
+                clause = policy._RelationshipClause(
+                    relationship=typing.cast(str, plan.term.path[0])
+                )
                 tables |= clause.referenced_tables(mapper)
             else:
                 tables |= plan.read_under_policies
@@ -2686,7 +2729,7 @@ class ColumnPolicy(_PathPolicy):
         return [_Term(self.path, self.column, self.condition_arg, self.filters)]
 
     def _default_name(self, mapper: orm.Mapper) -> list[str]:
-        return [*self.path, self.column, self.condition_arg.comparator_name]
+        return [*map(str, self.path), self.column, self.condition_arg.comparator_name]
 
 
 class RowPolicy(_PathPolicy):
@@ -2705,7 +2748,7 @@ class RowPolicy(_PathPolicy):
     def _default_name(self, mapper: orm.Mapper) -> list[str]:
         end = self.filters[-1][-1]
         return [
-            *self.path,
+            *map(str, self.path),
             "where",
             *(arg.comparator_name for arg in end.condition_args),
         ]
@@ -2723,9 +2766,9 @@ class DelegatedPolicy(_PathPolicy):
 
     def _default_name(self, mapper: orm.Mapper) -> list[str]:
         if self.via is None:
-            return [*self.path]
+            return [*map(str, self.path)]
         return [
-            *self.path,
+            *map(str, self.path),
             "via",
             *self.via._default_name(self._end_mapper(mapper)),
         ]
@@ -2756,6 +2799,9 @@ class DelegatedPolicy(_PathPolicy):
     def _end_mapper(self, mapper: orm.Mapper) -> orm.Mapper:
         current = mapper
         for name in self.path:
+            if isinstance(name, policy.Join):
+                current = name.mapper()
+                continue
             prop = current.relationships.get(name)
             if prop is None:
                 raise self._error(
@@ -2769,7 +2815,7 @@ class DelegatedPolicy(_PathPolicy):
     def _validate(self, mapper: orm.Mapper) -> None:
         if self.via is not None:
             return
-        if len(self.path) == 1:
+        if len(self.path) == 1 and isinstance(self.path[0], str):
             policy._RelationshipClause(relationship=self.path[0]).check(mapper)
             return
         end = typing.cast(sqlalchemy.Table, self._end_mapper(mapper).local_table)
@@ -2875,7 +2921,7 @@ class DelegatedPolicy(_PathPolicy):
     def link_table_policies(
         self, mapper: orm.Mapper
     ) -> tuple[str, list[policy.Policy], frozenset[str], policy.RowVisibleFunction]:
-        if len(self.path) != 1:
+        if len(self.path) != 1 or not isinstance(self.path[0], str):
             raise self._error(
                 mapper,
                 "link_policies is only supported for a single many-to-many "

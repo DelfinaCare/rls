@@ -1635,5 +1635,179 @@ class TestPeerPaths(unittest.TestCase):
         )
 
 
+_BARE = policy.ConditionArg(
+    comparator_name="owner_id", type=sqlalchemy.Integer, subquery=False
+)
+_BARE_SETTING = "CAST(nullif(current_setting('rls.owner_id', true), '') AS INTEGER)"
+
+
+class TestBareSettings(unittest.TestCase):
+    """``ConditionArg(subquery=False)`` reads the setting directly."""
+
+    def test_from_sqla(self) -> None:
+        resolved = policy.Policy.from_sqla(
+            expr=lambda owner_id: sqlalchemy.column("id") == owner_id,
+            condition_args=[_BARE],
+            cmd=policy.Command.select,
+            allow_bypass_rls=False,
+        )
+        self.assertEqual(resolved.expr, f"id = {_BARE_SETTING}")
+
+    def test_path(self) -> None:
+        own = policy.Policy.from_column("author_id", condition_arg=_BARE)
+        exprs, _ = _resolve(_library([own]))
+        self.assertEqual(exprs["books"], [f"books.author_id = {_BARE_SETTING}"])
+
+    def test_array(self) -> None:
+        arg = policy.ConditionArg(
+            comparator_name="ids", type=sqlalchemy.ARRAY(sqlalchemy.Integer)
+        )
+        bare = arg.model_copy(update={"subquery": False})
+        for condition_arg, subquery in ((arg, True), (bare, False)):
+            with self.subTest(subquery=subquery):
+                resolved = policy.Policy.from_sqla(
+                    expr=lambda ids: (
+                        sqlalchemy.column("id", sqlalchemy.Integer)
+                        == sqlalchemy.any_(ids)
+                    ),
+                    condition_args=[condition_arg],
+                    cmd=policy.Command.select,
+                    allow_bypass_rls=False,
+                )
+                self.assertEqual("SELECT" in resolved.expr, subquery)
+                self.assertIn("AS INTEGER[])", resolved.expr)
+
+
+class TestJoin(unittest.TestCase):
+    """``policy.Join`` stands for a relationship the models lack."""
+
+    def _exprs(self, make: typing.Any) -> tuple[list[str], list[str]]:
+        models: dict[str, type] = {}
+        base = _library([make(lambda: models["author"], lambda: models["user"])])
+        models.update(user=base.models[0], author=base.models[1])
+        exprs, warned = _resolve(base)
+        return exprs["books"], warned
+
+    def test_same_as_relationships(self) -> None:
+        for strategy in ("auto", "inline"):
+            with self.subTest(strategy=strategy):
+                joined = self._exprs(
+                    lambda author, user, strategy=strategy: policy.Policy.from_column(
+                        policy.Join(author, local="author_id", remote="id"),
+                        policy.Join(user, local="owner_id", remote="id"),
+                        "id",
+                        condition_arg=_OWNER,
+                        strategy=strategy,
+                    )
+                )
+                related = self._exprs(
+                    lambda author, user, strategy=strategy: policy.Policy.from_column(
+                        "author",
+                        "owner",
+                        "id",
+                        condition_arg=_OWNER,
+                        strategy=strategy,
+                    )
+                )
+                self.assertEqual(joined, related)
+
+    def test_delegated_access(self) -> None:
+        exprs, _ = self._exprs(
+            lambda author, _: policy.Policy.delegated_access(
+                policy.Join(author, local="author_id", remote="id"),
+                strategy="inline",
+            )
+        )
+        self.assertEqual(
+            exprs,
+            ["(EXISTS (SELECT 1 FROM authors WHERE authors.id = books.author_id))"],
+        )
+
+    def test_skips_tables(self) -> None:
+        """A join does not have to follow a foreign key."""
+        exprs, _ = self._exprs(
+            lambda author, _: policy.Policy.from_row(
+                policy.Join(author, local="id", remote="owner_id"),
+                where=lambda Author: Author.role == "lead",
+                strategy="inline",
+            )
+        )
+        self.assertEqual(
+            " ".join(exprs),
+            "(EXISTS (SELECT 1 FROM authors WHERE authors.owner_id = books.id "
+            "AND authors.role = 'lead'))",
+        )
+
+    def test_default_name(self) -> None:
+        base = _library([])
+        _, author, book = base.models
+        resolved = policy.Policy.from_column(
+            policy.Join(author, local="author_id", remote="id"),
+            "owner_id",
+            condition_arg=_OWNER,
+            strategy="inline",
+        ).resolve(sqlalchemy.inspect(book))
+        self.assertTrue(
+            resolved.name.startswith("permissive_authors_owner_id_owner_id_all_")
+        )
+
+    def test_unknown_column_raises(self) -> None:
+        for local, remote, table in (
+            ("nope", "id", "books"),
+            ("author_id", "nope", "authors"),
+        ):
+            with (
+                self.subTest(table=table),
+                self.assertRaisesRegex(ValueError, f"'{table}' has no column 'nope'"),
+            ):
+                self._exprs(
+                    lambda author, _, local=local, remote=remote: (
+                        policy.Policy.from_column(
+                            policy.Join(author, local=local, remote=remote),
+                            "owner_id",
+                            condition_arg=_OWNER,
+                        )
+                    )
+                )
+
+    def test_link_policies_raises(self) -> None:
+        with self.assertRaisesRegex(ValueError, "not a Join"):
+            policy.Policy.delegated_access(
+                policy.Join(object, local="a", remote="b"), link_policies=True
+            )
+
+
+class TestInlineOrder(unittest.TestCase):
+    def test_conditions_stay_where_they_are_declared(self) -> None:
+        """Inline writes the conditions of a row in the order of ``where``,
+        session conditions included, as a hand-written subquery would."""
+        role = policy.ConditionArg(comparator_name="role", type=sqlalchemy.String)
+        exprs, _ = _resolve(
+            _library(
+                [
+                    policy.Policy.from_row(
+                        "author",
+                        where=lambda Author, owner_id, role: sqlalchemy.and_(
+                            Author.owner_id == owner_id,
+                            role == "admin",
+                            Author.role == "lead",
+                        ),
+                        condition_args=[_OWNER, role],
+                        strategy="inline",
+                    )
+                ]
+            )
+        )
+        role_setting = (
+            "(SELECT CAST(nullif(current_setting('rls.role', true), '') AS VARCHAR))"
+        )
+        self.assertEqual(
+            " ".join(exprs["books"]),
+            "(EXISTS (SELECT 1 FROM authors WHERE authors.id = books.author_id "
+            f"AND authors.owner_id = {_SETTING} AND {role_setting} = 'admin' "
+            "AND authors.role = 'lead'))",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

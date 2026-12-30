@@ -257,12 +257,17 @@ class ConditionArg(pydantic.BaseModel):
     can be a type class (e.g. ``Integer``) or, when the type needs
     arguments, an instance (e.g. ``DateTime(timezone=True)`` for
     ``timestamptz`` or ``Enum(MyEnum, name="my_enum")`` for a native enum).
+
+    ``subquery=False`` reads the setting directly instead of in a scalar
+    subquery.  Postgres then evaluates it for every row, so only use it to
+    keep the SQL of existing hand-written policies unchanged.
     """
 
     model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
 
     comparator_name: str
     type: type[sql.sqltypes.TypeEngine] | sql.sqltypes.TypeEngine
+    subquery: bool = True
 
     @pydantic.field_validator("comparator_name")
     @classmethod
@@ -275,6 +280,34 @@ class ConditionArg(pydantic.BaseModel):
         if value == BYPASS_RLS_SETTING:
             raise ValueError(f"comparator_name cannot be {BYPASS_RLS_SETTING!r}")
         return value
+
+
+@dataclasses.dataclass(frozen=True)
+class Join:
+    """A path item that joins a model on a column equality, for tables that
+    no relationship connects directly.
+
+    ``Join(UserPractice, local="account_id", remote="account_id")`` leads to
+    the ``UserPractice`` rows whose ``account_id`` equals the ``account_id``
+    of the row the path has reached.  It means what a relationship with that
+    join condition would.  ``local`` and ``remote`` are column names.
+
+    ``model`` is a mapped class, or a function returning one that is defined
+    later.
+    """
+
+    model: type | typing.Callable[[], type]
+    _: dataclasses.KW_ONLY
+    local: str
+    remote: str
+
+    def mapper(self) -> orm.Mapper:
+        model = self.model if isinstance(self.model, type) else self.model()
+        return orm.class_mapper(model)
+
+    def __str__(self) -> str:
+        table = typing.cast(sqlalchemy.Table, self.mapper().local_table)
+        return table.name
 
 
 class Step:
@@ -304,13 +337,13 @@ class Step:
 
     def __init__(
         self,
-        relationship: str | None = None,
+        relationship: str | Join | None = None,
         *,
         where: typing.Callable[..., elements.ColumnElement] | None = None,
         condition_args: abc.Sequence[ConditionArg] = (),
     ) -> None:
-        if relationship is not None and not isinstance(relationship, str):
-            raise TypeError("the relationship of a Step must be a name")
+        if relationship is not None and not isinstance(relationship, str | Join):
+            raise TypeError("the relationship of a Step must be a name or a Join")
         if where is None:
             if relationship is None:
                 raise TypeError("a Step without a relationship needs a where")
@@ -397,12 +430,12 @@ def _with_check(
 
 
 def _split_path(
-    items: abc.Sequence[str | Step], what: str
-) -> tuple[tuple[str, ...], tuple[tuple[Step, ...], ...]]:
-    """Relationship names and, for each position of the path (the policy's
+    items: abc.Sequence[str | Join | Step], what: str
+) -> tuple[tuple[str | Join, ...], tuple[tuple[Step, ...], ...]]:
+    """Relationship names (or ``Join`` items) and, for each position of the path (the policy's
     own row, then the row each relationship leads to), the ``Step``
     conditions on it."""
-    names: list[str] = []
+    names: list[str | Join] = []
     filters: list[list[Step]] = [[]]
     for index, item in enumerate(items):
         if isinstance(item, Step):
@@ -416,12 +449,13 @@ def _split_path(
                 continue
             names.append(item.relationship)
             filters.append([item] if item.where is not None else [])
-        elif isinstance(item, str):
+        elif isinstance(item, str | Join):
             names.append(item)
             filters.append([])
         else:
             raise TypeError(
-                f"{what}: the path holds relationship names and Steps, not {item!r}"
+                f"{what}: the path holds relationship names, Joins and Steps, "
+                f"not {item!r}"
             )
     if not any(filters):
         return tuple(names), ()
@@ -431,12 +465,14 @@ def _split_path(
 def _wrap_rls_value_setting(
     value_name: str,
     value_type: type[sql.sqltypes.TypeEngine] | sql.sqltypes.TypeEngine,
+    subquery: bool = True,
 ) -> elements.ColumnElement:
     """The context value ``value_name``, read from its session setting.
 
     It is wrapped in a scalar subquery, which Postgres evaluates once per
     statement (as an InitPlan).  ``current_setting`` is only ``STABLE``, so
-    a bare call is evaluated again for every row a policy is checked on.
+    a bare call is evaluated again for every row a policy is checked on,
+    which ``subquery=False`` (see ``ConditionArg``) accepts.
     """
     value = sql.func.nullif(
         sql.func.current_setting(f"{_CONDITION_ARGS_PREFIX}.{value_name}", True),
@@ -445,15 +481,17 @@ def _wrap_rls_value_setting(
     compiled = value.compile(
         dialect=_POSTGRES_DIALECT, compile_kwargs={"literal_binds": True}
     )
-    subquery = f"(SELECT {compiled})"
+    if not subquery:
+        return sql.literal_column(str(compiled), type_=value.type)
+    rendered = f"(SELECT {compiled})"
     if isinstance(value.type, sqlalchemy.ARRAY):
         # ``x = ANY ((SELECT ...))`` compares x with the rows of a subquery,
         # however many parentheses surround it.  A cast makes it an
         # expression, so that ANY and ALL see the array; casting to the type
         # the subquery already has costs nothing.
         type_name = value.type.compile(dialect=_POSTGRES_DIALECT)
-        subquery = f"CAST({subquery} AS {type_name})"
-    return sql.literal_column(subquery, type_=value.type)
+        rendered = f"CAST({rendered} AS {type_name})"
+    return sql.literal_column(rendered, type_=value.type)
 
 
 def compile_sqla_expr(
@@ -475,7 +513,9 @@ def compile_sqla_expr(
 
     args = []
     for arg in condition_args or []:
-        args.append(_wrap_rls_value_setting(arg.comparator_name, arg.type))
+        args.append(
+            _wrap_rls_value_setting(arg.comparator_name, arg.type, arg.subquery)
+        )
 
     clause_element = expr(*args)
 
@@ -643,7 +683,7 @@ class Policy(pydantic.BaseModel):
     @classmethod
     def from_column(
         cls,
-        *path_to_column: str | Step,
+        *path_to_column: str | Join | Step,
         condition_arg: ConditionArg,
         cmd: Command = Command.all,
         name: str | None = None,
@@ -666,7 +706,8 @@ class Policy(pydantic.BaseModel):
 
         A relationship can be given as a ``Step`` with a ``where`` condition
         on the row it leads to, and the path can start with a ``Step``
-        without a relationship, a condition on the policy's own row.
+        without a relationship, a condition on the policy's own row.  A
+        ``Join`` stands for a relationship the models do not declare.
 
         The path may read a table more than once, or come back to the
         policy's own table (a peer path, such as the other providers of a
@@ -732,7 +773,7 @@ class Policy(pydantic.BaseModel):
     @classmethod
     def from_row(
         cls,
-        *path: str | Step,
+        *path: str | Join | Step,
         where: typing.Callable[..., elements.ColumnElement],
         condition_args: abc.Sequence[ConditionArg] = (),
         cmd: Command = Command.all,
@@ -800,7 +841,7 @@ class Policy(pydantic.BaseModel):
     @classmethod
     def delegated_access(
         cls,
-        *path_to_table: str | Step,
+        *path_to_table: str | Join | Step,
         via: DeferredPolicy | None = None,
         cmd: Command = Command.all,
         name: str | None = None,
@@ -855,6 +896,8 @@ class Policy(pydantic.BaseModel):
             )
         if via is not None and link_policies:
             raise ValueError("link_policies cannot be combined with via")
+        if link_policies and any(isinstance(item, Join) for item in path):
+            raise ValueError("link_policies needs a relationship, not a Join")
         if filters and link_policies:
             raise ValueError("link_policies cannot be combined with Step conditions")
         checks = _with_check(with_check, cmd, allow_bypass_rls)
@@ -896,11 +939,8 @@ class Policy(pydantic.BaseModel):
                 using, check = self.expr, None
             case Command.insert:
                 using, check = None, self.expr
-            case Command.update:
-                # Postgres would default WITH CHECK to USING; it is spelled
-                # out to keep the generated DDL explicit.
-                using, check = self.expr, self.check_expr or self.expr
-            case Command.all:
+            case Command.update | Command.all:
+                # Without WITH CHECK, Postgres checks new rows with USING.
                 using, check = self.expr, self.check_expr
             case _:
                 raise ValueError(f'Unknown policy command "{self.cmd}"')
