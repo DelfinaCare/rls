@@ -658,7 +658,7 @@ __rls_policies__ = [
 ]
 ```
 
-Use a policy per command (`Command.insert`, `Command.update`, `Command.delete`) instead of `Command.all` to allow only some of them.
+Use a policy per command (`Command.insert`, `Command.update`, `Command.delete`), each with its own `name`, instead of `Command.all` to allow only some of them.
 
 #### Alembic
 
