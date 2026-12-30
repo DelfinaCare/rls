@@ -31,7 +31,7 @@ def _sample_policy(
         condition_args=[
             policy.ConditionArg(comparator_name="account_id", type=sqlalchemy.Integer),
         ],
-        cmd=policy.Command.select,
+        cmd=policy.Command.all,
         expr=expr,
     )
 
@@ -575,7 +575,7 @@ class TestCompareTableLevel(unittest.TestCase):
     def test_drops_policy_when_missing_from_metadata(self):
         db_policy = policy.Policy(
             name="orphan_policy",
-            cmd=policy.Command.select,
+            cmd=policy.Command.all,
             expr="true",
             policy_type=policy.PolicyType.permissive,
         )
@@ -613,7 +613,7 @@ class TestCompareTableLevel(unittest.TestCase):
         """Policies left on a table with RLS disabled are dropped if unwanted."""
         db_policy = policy.Policy(
             name="stale_policy",
-            cmd=policy.Command.select,
+            cmd=policy.Command.all,
             expr="true",
             policy_type=policy.PolicyType.permissive,
         )
@@ -719,7 +719,7 @@ class TestCompareTableLevel(unittest.TestCase):
             op for op in modify_ops.ops if isinstance(op, alembic_ops.CreatePolicyOp)
         ]
         self.assertEqual(len(create_ops), 1)
-        self.assertEqual(create_ops[0].cmd, "SELECT")
+        self.assertEqual(create_ops[0].cmd, "ALL")
 
     def test_table_not_exists_treats_rls_as_disabled(self):
         """If the table doesn't exist yet, rls_enabled_db should be False."""
@@ -857,7 +857,7 @@ class TestCompareTableLevel(unittest.TestCase):
         meta_policy = _sample_policy()
         orphan = policy.Policy(
             name="orphan_policy",
-            cmd=policy.Command.select,
+            cmd=policy.Command.all,
             expr="true",
             policy_type=policy.PolicyType.permissive,
         )
@@ -903,7 +903,7 @@ class TestCompareTableLevel(unittest.TestCase):
         """External policies that exist in the database are left untouched."""
         db_policy = policy.Policy(
             name="legacy_policy",
-            cmd=policy.Command.select,
+            cmd=policy.Command.all,
             expr="true",
             policy_type=policy.PolicyType.permissive,
         )
@@ -927,13 +927,13 @@ class TestCompareTableLevel(unittest.TestCase):
         meta_policy = _sample_policy()
         external_db_policy = policy.Policy(
             name="legacy_policy",
-            cmd=policy.Command.select,
+            cmd=policy.Command.all,
             expr="true",
             policy_type=policy.PolicyType.permissive,
         )
         stale_db_policy = policy.Policy(
             name="stale_policy",
-            cmd=policy.Command.select,
+            cmd=policy.Command.all,
             expr="true",
             policy_type=policy.PolicyType.permissive,
         )
@@ -964,7 +964,7 @@ class TestCompareTableLevel(unittest.TestCase):
         """RLS_SUPPRESS_ALEMBIC_GENERATION disables all RLS autogenerate ops."""
         orphan = policy.Policy(
             name="orphan_policy",
-            cmd=policy.Command.select,
+            cmd=policy.Command.all,
             expr="true",
             policy_type=policy.PolicyType.permissive,
         )
@@ -1196,7 +1196,7 @@ class TestCheckExprAndRoles(unittest.TestCase):
                     comparator_name="account_id", type=sqlalchemy.Integer
                 ),
             ],
-            cmd=policy.Command.update,
+            cmd=policy.Command.all,
             roles=["app"],
         )
         modify_ops = TestCompareTableLevel()._build_context(
