@@ -16,28 +16,28 @@ def _qual(column: str, operator: str) -> str:
 EXPECTED_POLICIES = [
     {
         "tablename": "users",
-        "policyname": "permissive_account_id_all_se18jfd8",
+        "policyname": "permissive_account_id_all",
         "permissive": "PERMISSIVE",
         "cmd": "ALL",
         "qual": _qual("id", "="),
     },
     {
         "tablename": "items",
-        "policyname": "permissive_account_id_all_3crmcndx",
+        "policyname": "permissive_account_id_all",
         "permissive": "PERMISSIVE",
         "cmd": "ALL",
         "qual": _qual("owner_id", "="),
     },
     {
         "tablename": "items",
-        "policyname": "permissive_account_id_select_5s6of0px",
+        "policyname": "permissive_account_id_select",
         "permissive": "PERMISSIVE",
         "cmd": "SELECT",
         "qual": _qual("owner_id", ">"),
     },
     {
         "tablename": "items",
-        "policyname": "permissive_account_id_all_474botms",
+        "policyname": "up_to_account_id",
         "permissive": "PERMISSIVE",
         "cmd": "ALL",
         "qual": _qual("owner_id", "<="),

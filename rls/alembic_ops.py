@@ -838,14 +838,10 @@ def compare_table_level(
             )
         )
 
-    # STEP 5. Compare policies by name. Policy names embed a hash of the
-    # policy definition, so any change to a policy produces a new name.
-    # Postgres rewrites stored policy expressions, so comparing expression
-    # strings directly is unreliable.  Without hashes, policies with the same
-    # name are compared as Postgres stores them.  External policies are
-    # managed elsewhere, so they are never created, but are kept if they exist.
+    # STEP 5. Compare policies by name, and those with the same name as
+    # Postgres stores them.  External policies are managed elsewhere, so they
+    # are never created, but are kept if they exist.
     db_policies = {p.name: p for p in rls_policies_db}
-    names_are_hashed = policy.names_are_hashed(metadata_table.metadata)
     all_metadata_policy_names: set[str] = set()
     changed_policy_names: set[str] = set()
     create_ops: list[CreatePolicyOp] = []
@@ -855,7 +851,7 @@ def compare_table_level(
             continue
         policy_in_db = db_policies.get(policy_meta.name)
         if policy_in_db is not None:
-            if names_are_hashed or _is_stored_as(
+            if _is_stored_as(
                 connection, schemaname, tablename, policy_meta, policy_in_db
             ):
                 continue

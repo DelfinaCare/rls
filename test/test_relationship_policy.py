@@ -271,7 +271,7 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
         self.assertEqual(resolved.cmd, policy.Command.select)
         self.assertEqual(resolved.policy_type, policy.PolicyType.restrictive)
         self.assertEqual(resolved.roles, ("app_user",))
-        self.assertRegex(resolved.name, r"^book author_[0-9a-z]{8}$")
+        self.assertEqual(resolved.name, "Book Author")
 
     def test_default_names(self) -> None:
         Base = _library(
@@ -283,10 +283,8 @@ class TestRelationshipPolicyExpressions(unittest.TestCase):
             ]
         )
         names = [p.name for p in policy.resolved_policies(Base.metadata)["books"]]
-        self.assertRegex(names[0], r"^permissive_author_all_[0-9a-z]{8}$")
-        self.assertRegex(
-            names[1], r"^permissive_tags_id_account_id_select_[0-9a-z]{8}$"
-        )
+        self.assertEqual(names[0], "permissive_author_all")
+        self.assertEqual(names[1], "permissive_tags_id_account_id_select")
 
     def test_mixed_with_other_policies(self) -> None:
         external = policy.ExternalPolicy(name="legacy")
@@ -355,8 +353,8 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
         before = dict(Base.metadata.info["rls_policies"])
         self.assertEqual(policy.resolved_policies(Base.metadata), before)
 
-    def test_changing_the_join_changes_the_name(self) -> None:
-        def name(column: str) -> str:
+    def test_changing_the_join_changes_the_expression(self) -> None:
+        def expr(column: str) -> str:
             Base: typing.Any = _new_base()
 
             class Author(Base):
@@ -375,10 +373,12 @@ class TestRelationshipPolicyResolution(unittest.TestCase):
                     policy.Policy.delegated_access("author")
                 ]
 
-            return policy.resolved_policies(Base.metadata)[Book.__tablename__][0].name
+            [resolved] = policy.resolved_policies(Base.metadata)[Book.__tablename__]
+            assert isinstance(resolved, policy.Policy)
+            return resolved.expr
 
-        self.assertEqual(name("author_id"), name("author_id"))
-        self.assertNotEqual(name("author_id"), name("writer_id"))
+        self.assertEqual(expr("author_id"), expr("author_id"))
+        self.assertNotEqual(expr("author_id"), expr("writer_id"))
 
     def test_roles_must_not_be_a_string(self) -> None:
         with self.assertRaisesRegex(TypeError, "sequence of role names"):
@@ -732,10 +732,7 @@ class TestLinkPolicies(unittest.TestCase):
             ],
         )
         self.assertTrue(
-            all(
-                p.name.startswith(f"link_books_tags_{p.cmd.value.lower()}_")
-                for p in resolved
-            )
+            all(p.name == f"link_books_tags_{p.cmd.value.lower()}" for p in resolved)
         )
         self.assertEqual(
             policy.row_visible_functions(Base.metadata),
@@ -1219,7 +1216,10 @@ class Project(Base):
 def _bypass_only(cmd: policy.Command) -> policy.Policy:
     """Nobody passes the expression, so only bypass_rls() sessions do."""
     return policy.Policy.from_sqla(
-        expr=lambda: sql.false(), condition_args=[], cmd=cmd, name="bypass_only"
+        expr=lambda: sql.false(),
+        condition_args=[],
+        cmd=cmd,
+        name=f"bypass_only_{cmd.value.lower()}",
     )
 
 

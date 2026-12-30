@@ -1110,6 +1110,7 @@ class _Doc(_SchemaBase):
             condition_args=_account_arg(),
             cmd=policy.Command.select,
             roles=[_OTHER_ROLE],
+            name="other_role",
         ),
         policy.Policy.from_sqla(
             expr=lambda x: sqlalchemy.column("owner_id") == x,

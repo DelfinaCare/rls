@@ -103,7 +103,7 @@ class TestSql(unittest.TestCase):
             f"books.author_id = {_SETTING} AND books.published",
         )
 
-    def test_the_name_depends_on_the_check(self) -> None:
+    def test_the_check_does_not_change_the_rest(self) -> None:
         plain, checked = _resolved(
             [
                 policy.Policy.from_column("author_id", condition_arg=_OWNER),
@@ -113,12 +113,11 @@ class TestSql(unittest.TestCase):
                     with_check=policy.Policy.from_row(
                         where=lambda Book: Book.published
                     ),
+                    name="checked",
                 ),
             ]
         )
         self.assertEqual(plain.expr, checked.expr)
-        self.assertNotEqual(plain.name, checked.name)
-        self.assertEqual(plain.name.rsplit("_", 1)[0], checked.name.rsplit("_", 1)[0])
 
     def test_comparator_names_include_the_check(self) -> None:
         declared = policy.Policy.from_column(

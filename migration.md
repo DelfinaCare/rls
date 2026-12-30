@@ -93,4 +93,4 @@ To move the definitions first and change the SQL later, write policies close to 
 - `allow_bypass_rls=False` leaves out the bypass check, if a policy of its own grants it.
 - `Join` follows a join the models have no relationship for.
 
-Compare `pg_policies` before and after: Postgres stores a normalized form, so formatting does not matter. Policy names get a hash unless you register the base with [`hash_policy_names=False`](./README.md#policy-names), which also lets a policy keep its current name: autogenerate then finds nothing to do for a policy whose definition Postgres stores the same way.
+Compare `pg_policies` before and after: Postgres stores a normalized form, so formatting does not matter. If a policy also keeps its name, autogenerate finds nothing to do.

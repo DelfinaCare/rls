@@ -81,6 +81,7 @@ class Item(sa_asyncio.AsyncAttrs, Base):
                 ),
             ],
             cmd=policy.Command.all,
+            name="up_to_account_id",
         ),
     ]
 

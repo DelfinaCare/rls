@@ -465,6 +465,14 @@ class TestCompareTableLevel(unittest.TestCase):
                 alembic_ops, "check_rls_policies", return_value=db_policies
             ),
             mock.patch.object(alembic_ops, "check_rls_forced", return_value=rls_forced),
+            # Asks the database, which test_changed_policies.py covers.
+            mock.patch.object(
+                alembic_ops,
+                "_is_stored_as",
+                side_effect=lambda conn, schemaname, tablename, declared, stored: (
+                    declared.expr == stored.expr
+                ),
+            ),
         ):
             alembic_ops.compare_table_level(
                 autogen_ctx,
@@ -597,7 +605,7 @@ class TestCompareTableLevel(unittest.TestCase):
         db_policy = policy.Policy(
             name=meta_policy.name,
             cmd=meta_policy.cmd,
-            expr="(id = 1)",
+            expr=meta_policy.expr,
             policy_type=meta_policy.policy_type,
         )
         modify_ops = self._build_context(
@@ -629,31 +637,12 @@ class TestCompareTableLevel(unittest.TestCase):
         )
         self.assertEqual(modify_ops.ops[0].policy_name, "stale_policy")
 
-    def test_no_ops_when_names_match_despite_rewritten_expression(self):
-        """Postgres rewrites stored expressions; matching names means no change."""
-        meta_policy = _sample_policy()
-        db_policy = policy.Policy(
-            name=meta_policy.name,
-            cmd=meta_policy.cmd,
-            expr="postgres_rewritten_expression",
-            policy_type=meta_policy.policy_type,
-        )
-
-        modify_ops = self._build_context(
-            table_exists=True,
-            rls_enabled=True,
-            db_policies=[db_policy],
-            meta_policies={"users": [meta_policy]},
-        )
-        self.assertEqual(modify_ops.ops, [])
-
     def test_recreates_policy_when_changed(self):
         """A changed policy should be dropped then re-created."""
         old_policy = _sample_policy(expr=lambda x: sql.column("id") > x)
         meta_policy = _sample_policy()
 
-        # DB policy was created from a different version of the policy, so
-        # its name carries a different hash.
+        # DB policy was created from a different version of the policy.
         db_policy = policy.Policy(
             name=old_policy.name,
             cmd=old_policy.cmd,

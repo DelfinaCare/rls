@@ -38,7 +38,7 @@ When a migration drops a table that has RLS enabled, autogenerate also emits `op
 
 Policies declared as `ExternalPolicy` are managed outside of this package: autogenerate never creates or drops them. Setting the `RLS_SUPPRESS_ALEMBIC_GENERATION` environment variable to `1` (or `true`, `yes`, `on`) disables all RLS autogenerate operations. Both are intended for migrating an existing RLS codebase, see the [migration guide](./migration.md).
 
-Policies declared with `Policy.from_column` or `Policy.delegated_access` are built from the relationships' join conditions when autogenerate runs, which configures the SQLAlchemy mappers. Like any other policy, their name ends with a hash of the generated expression, so changing the relationship's join (e.g. renaming the foreign key column) drops and re-creates the policy.
+Policies declared with `Policy.from_column` or `Policy.delegated_access` are built from the relationships' join conditions when autogenerate runs, which configures the SQLAlchemy mappers. Changing a relationship's join (e.g. joining on another column) therefore drops and re-creates the policy.
 
 Policies can read other tables and their columns, so when a migration also changes the schema, autogenerate drops policies at the start of the migration and creates them at its end, with all other operations in between. That way a policy never reads a table or column that does not exist yet, and never blocks dropping one. A migration that only changes RLS keeps each table's operations together.
 
@@ -46,17 +46,14 @@ Policies can read other tables and their columns, so when a migration also chang
 
 **Note**: `automatically` creating policies in alembic is supported by the package but it is recommended to always check them before running the upgrade head command
 
-**Note**: by default, generated policy names end with a short base-36 hash (`0-9a-z`) of the policy definition (e.g. `permissive_account_id_select_k3x9q2m7`). Postgres rewrites policy expressions when storing them, so autogenerate detects changes by comparing policy names rather than expressions: when a policy's definition changes, its name changes, and autogenerate drops the old policy and creates the new one.
+### How changes are found
 
-### Plain policy names
-
-With `register.base_wrapper(Base, hash_policy_names=False)`, names have no hash (see [Policy names](./README.md#policy-names)), so autogenerate compares the definitions of policies that have the same name. Since Postgres rewrites expressions when storing them, it creates each declared policy under a temporary name in a savepoint, reads it back, and rolls back. If the two differ, the migration drops the policy and creates it again under the same name.
+Autogenerate compares the definitions of policies that have the same name, which also finds policies that were changed directly in the database. Since Postgres rewrites expressions when storing them, it creates each declared policy under a temporary name in a savepoint, reads it back, and rolls back. If the two differ, the migration drops the policy and creates it again under the same name.
 
 - This only happens where autogenerate runs (`alembic revision --autogenerate`, `alembic check`), never when a migration is applied.
 - The connection must be allowed to create policies, so it must own the tables or be a superuser.
 - Creating a policy locks its table (`ACCESS EXCLUSIVE`) until the rollback right after, so run autogenerate against a development database rather than one in use.
 - A policy that uses a table, column or function the database does not have yet counts as changed.
-- Switching an existing database from hashed to plain names, or back, drops and re-creates every policy once.
 
 ### op.create_policy(table_name: str, policy_name: str, policy_type: str, cmd: str, expr: str, schemaname: str | None = None, check_expr: str | None = None, roles: list[str] | None = None)
 Creates a policy for a table with the given name, policy type, policy name, command, and expression. The expressions are used as-is, so any `rls.bypass_rls` clause must already be part of them. `check_expr` is an optional separate `WITH CHECK` expression for `UPDATE` and `ALL` policies, and `roles` the roles the policy applies to (`TO ...`, all roles if omitted). Autogenerate only renders `check_expr` and `roles` when they are set.

@@ -1,5 +1,5 @@
-"""Tests of policies created under plain names, without a hash of their
-definition (``register.base_wrapper(Base, hash_policy_names=False)``)."""
+"""Tests of how autogenerate finds the policies that changed: it compares the
+definitions of policies with the same name, as Postgres stores them."""
 
 import typing
 import unittest
@@ -39,7 +39,6 @@ def _policy(
 
 def _base(
     *policies: typing.Any,
-    hash_policy_names: bool | None = False,
     columns: typing.Sequence[str] = ("owner_id",),
     column_type: typing.Any = sqlalchemy.Integer,
     schema: str | None = None,
@@ -47,7 +46,7 @@ def _base(
     class Base(orm.DeclarativeBase):
         pass
 
-    register.base_wrapper(Base, hash_policy_names=hash_policy_names)
+    register.base_wrapper(Base)
     type(
         "Item",
         (Base,),
@@ -62,49 +61,7 @@ def _base(
     return Base
 
 
-def _names(Base: type[orm.DeclarativeBase]) -> list[str]:
-    return [p.name for p in policy.resolved_policies(Base.metadata)["items"]]
-
-
-class TestNames(unittest.TestCase):
-    def test_given_names_are_used_as_is(self) -> None:
-        self.assertEqual(_names(_base(_policy())), ["Items owner"])
-
-    def test_generated_names_have_no_hash(self) -> None:
-        by_owner = policy.Policy.from_column(
-            "owner_id", condition_arg=_OWNER, cmd=policy.Command.select
-        )
-        self.assertEqual(
-            _names(_base(by_owner, _policy(None, cmd=policy.Command.update))),
-            [
-                "permissive_owner_id_account_id_select",
-                "permissive_account_id_update",
-            ],
-        )
-
-    def test_long_names_are_truncated_like_postgres_does(self) -> None:
-        self.assertEqual(_names(_base(_policy("é" * 40))), ["é" * 31])
-
-    def test_hashed_by_default(self) -> None:
-        for choice in (None, True):
-            with self.subTest(choice):
-                (name,) = _names(_base(_policy(), hash_policy_names=choice))
-                self.assertRegex(name, r"^items owner_[0-9a-z]{8}$")
-
-    def test_registering_again_keeps_the_choice(self) -> None:
-        Base = _base(_policy())
-        register.base_wrapper(Base)
-        self.assertEqual(_names(Base), ["Items owner"])
-        register.base_wrapper(Base, hash_policy_names=True)
-        self.assertRegex(_names(Base)[0], r"^items owner_[0-9a-z]{8}$")
-
-    def test_policies_without_a_plain_name_are_unchanged(self) -> None:
-        written = policy.Policy(name="Written", expr="true")
-        external = policy.ExternalPolicy(name="External")
-        self.assertEqual(_names(_base(written, external)), ["Written", "External"])
-
-
-class TestAutogenerate(unittest.TestCase):
+class TestChangedPolicies(unittest.TestCase):
     postgresql: testing.postgresql.Postgresql
     engine: sqlalchemy.Engine
     url: sqlalchemy.URL
@@ -259,13 +216,6 @@ class TestAutogenerate(unittest.TestCase):
         self.addCleanup(reader.dispose)
         with self.assertRaisesRegex(exc.ProgrammingError, "must be owner"):
             self._script(Base, reader)
-
-    def test_policies_that_share_a_name(self) -> None:
-        # Their hashes differ, so this is only a problem without them.
-        policies = (_policy(), _policy(cmd=policy.Command.select))
-        self._create(_base(*policies, hash_policy_names=True))
-        with self.assertRaisesRegex(ValueError, "Duplicate RLS policy names"):
-            self._script(_base(*policies))
 
 
 if __name__ == "__main__":
