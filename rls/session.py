@@ -87,7 +87,7 @@ class _RlsSessionState:
     def _rls_needs_apply(self) -> bool:
         if self._rls_dirty:
             return True
-        if self._rls_bypass_depth > 0 or self._rls_context_is_immutable:
+        if self._rls_context_is_immutable:
             return False
         return self._context != self._rls_last_set_context_snapshot
 
@@ -103,15 +103,18 @@ class _RlsSessionState:
         are stored as an empty string so that the RLS policy expressions (which
         wrap current_setting() with NULLIF(..., '')) treat them as NULL and
         filter out all rows.
+
+        The context is sent while bypassing RLS too, since triggers, column
+        defaults and policies without a bypass clause can read it.
         """
-        if self._rls_bypass_depth > 0:
-            return session_context.BYPASS_STATEMENT, {}
         self._rls_last_set_context_snapshot = (
             self._context.model_copy(deep=True) if self._context else None
         )
-        return self._rls_set_statement, self._rls_render_values(
-            self._rls_last_set_context_snapshot
+        params = self._rls_render_values(self._rls_last_set_context_snapshot)
+        params[session_context.BYPASS_PARAM] = (
+            "true" if self._rls_bypass_depth > 0 else "false"
         )
+        return self._rls_set_statement, params
 
     def _rls_sync(self, new_connection: sqlalchemy.Connection | None = None) -> None:
         """Apply RLS settings to the connections of the current transaction.

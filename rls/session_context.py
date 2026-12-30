@@ -44,13 +44,8 @@ RenderValues = abc.Callable[[pydantic.BaseModel | None], dict[str, str]]
 
 _ValueRenderer = abc.Callable[[object], str]
 
-BYPASS_STATEMENT = sqlalchemy.select(
-    sqlalchemy.func.set_config(
-        sqlalchemy.literal("rls.bypass_rls"),
-        sqlalchemy.literal("true"),
-        sqlalchemy.true(),
-    )
-)
+# Cannot clash with the parameters of context fields, which start with "value_".
+BYPASS_PARAM = "bypass_rls"
 
 
 def is_context_immutable(context: pydantic.BaseModel | None) -> bool:
@@ -192,7 +187,7 @@ def set_statement_template(
     set_config_calls = [
         sqlalchemy.func.set_config(
             sqlalchemy.literal("rls.bypass_rls"),
-            sqlalchemy.literal("false"),
+            sqlalchemy.bindparam(BYPASS_PARAM),
             sqlalchemy.true(),
         )
     ]

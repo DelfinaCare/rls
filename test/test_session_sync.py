@@ -947,6 +947,33 @@ class SyncRLSRegressionTests(unittest.TestCase):
                 )
                 self.assertEqual(rls_sess._rls_listened_connections, [])
 
+    def test_bypass_sends_current_context(self):
+        """Triggers and column defaults can read the context inside bypass_rls()."""
+        for new_context in (
+            models.SampleRlsContext,
+            models.ImmutableSampleRlsContext,
+        ):
+            with (
+                self.subTest(context=new_context.__name__),
+                session.RlsSession(
+                    context=new_context(account_id=1), bind=self.engine
+                ) as rls_sess,
+            ):
+                for _ in range(2):
+                    with rls_sess.bypass_rls():
+                        self.assertEqual(rls_setting(rls_sess, "account_id"), "1")
+                        self.assertTrue(rls_bypassed(rls_sess))
+
+    def test_context_changed_inside_bypass_is_sent(self):
+        context = models.SampleRlsContext(account_id=1)
+        with session.RlsSession(context=context, bind=self.engine) as rls_sess:
+            with rls_sess.bypass_rls():
+                rls_sess.execute(_USER_ID_QUERY)
+                context.account_id = 2
+                self.assertEqual(rls_setting(rls_sess, "account_id"), "2")
+                self.assertEqual(rls_sess.scalars(_USER_ID_QUERY).all(), [1, 2])
+            self.assertEqual(rls_sess.scalars(_USER_ID_QUERY).all(), [2])
+
     def test_settings_applied_once_per_transaction(self):
         """Repeated statements in one transaction do not re-send settings."""
         statements = self._count_set_config()
