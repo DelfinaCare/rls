@@ -18,15 +18,22 @@ _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 # a declared one.
 _COMPARISON_POLICY_NAME = "rls_autogenerate_comparison"
 
-# Errors of a policy that uses a table, column, function, type or schema that
-# does not exist (yet), or whose type is different.
+# Errors of a policy that uses a table, column, function, type, enum value or
+# schema that does not exist (yet), or whose type is different: Postgres reads
+# a literal as the type of the column it is compared to.
 _MISSING_OBJECT_SQLSTATES = frozenset(
     {
+        "22003",  # numeric_value_out_of_range
+        "22007",  # invalid_datetime_format
+        "22008",  # datetime_field_overflow
+        "22P02",  # invalid_text_representation
         "3F000",  # invalid_schema_name
         "42P01",  # undefined_table
         "42703",  # undefined_column
         "42704",  # undefined_object
         "42804",  # datatype_mismatch
+        "42809",  # wrong_object_type
+        "42846",  # cannot_coerce
         "42883",  # undefined_function
     }
 )
@@ -666,22 +673,28 @@ def check_rls_policies(
     for row in result:
         policy_data = dict(zip(columns, row))
         cmd = policy.Command(policy_data["cmd"])
+        policy_type = policy.PolicyType(policy_data["permissive"])
         qual = policy_data["qual"]
         with_check = policy_data["with_check"]
+        # Postgres ignores a policy where it lacks the expression that applies:
+        # a permissive one then allows no rows, a restrictive one all of them.
+        missing = "false" if policy_type == policy.PolicyType.permissive else "true"
+        if cmd == policy.Command.insert:
+            expr = with_check or missing
+        else:
+            expr = qual or missing
         # INSERT policies only have a WITH CHECK expression; other policies
         # only have a separate one if it differs from USING.
         separate_check = (
             with_check
-            if cmd in (policy.Command.all, policy.Command.update)
-            and qual is not None
-            and with_check != qual
+            if cmd in (policy.Command.all, policy.Command.update) and with_check != expr
             else None
         )
         p = policy.Policy(
             name=policy_data["policyname"],
             cmd=cmd,
-            expr=qual or with_check or "",
-            policy_type=policy.PolicyType(policy_data["permissive"]),
+            expr=expr,
+            policy_type=policy_type,
             check_expr=separate_check,
             roles=_roles_from_db(policy_data["roles"]),
         )

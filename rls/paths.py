@@ -2637,11 +2637,8 @@ class _PathPolicy(policy.DeferredPolicy):
                 PathPolicyWarning,
                 stacklevel=2,
             )
-        name = (
-            self.base_name
-            or "_".join(
-                [self.policy_type.value, *self._default_name(mapper), self.cmd.value]
-            ).lower()
+        name = self.base_name or policy._generated_name(
+            [self.policy_type.value, *self._default_name(mapper)], self.cmd
         )
         resolved = policy.Policy.from_sqla(
             expr=lambda: sqlalchemy.or_(

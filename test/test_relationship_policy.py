@@ -745,6 +745,40 @@ class TestLinkPolicies(unittest.TestCase):
         # The relationship policy itself is unchanged.
         self.assertEqual(len(_exprs(Base, "books")), 1)
 
+    def test_long_names_keep_the_command(self) -> None:
+        Base: typing.Any = _new_base()
+        relationship = "every_tag_that_was_ever_given_to_the_book_by_a_reader"
+        book_tags = sqlalchemy.Table(
+            "book_tags",
+            Base.metadata,
+            sqlalchemy.Column("book_id", sqlalchemy.ForeignKey("books.id")),
+            sqlalchemy.Column("tag_id", sqlalchemy.ForeignKey("tags.id")),
+        )
+
+        class Tag(Base):
+            __tablename__ = "tags"
+            id = sqlalchemy.Column(sqlalchemy.Integer, primary_key=True)
+            __rls_policies__ = _owner_policies()
+
+        type(
+            "Book",
+            (Base,),
+            {
+                "__tablename__": "books",
+                "id": sqlalchemy.Column(sqlalchemy.Integer, primary_key=True),
+                relationship: orm.relationship(Tag, secondary=book_tags),
+                "__rls_policies__": [
+                    policy.Policy.delegated_access(relationship, link_policies=True)
+                ],
+            },
+        )
+        names = [p.name for p in policy.resolved_policies(Base.metadata)["book_tags"]]
+        self.assertEqual(
+            [name.rsplit("_", 1)[1] for name in names],
+            ["select", "insert", "update", "delete"],
+        )
+        self.assertEqual({len(name) for name in names}, {63})
+
     def test_replaced_declarations_drop_their_link_policies(self) -> None:
         Base = _library(
             [policy.Policy.delegated_access("tags", link_policies=True)],

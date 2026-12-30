@@ -297,6 +297,17 @@ class TestPolicyFromSqla(unittest.TestCase):
         # Not in the middle of a character.
         self.assertEqual(self._make(name="é" * 40).name, "é" * 31)
 
+    def test_long_default_names_keep_the_command(self):
+        arg = policy.ConditionArg(comparator_name="a" * 60, type=sqlalchemy.Integer)
+        names = {
+            policy.Policy.from_sqla(
+                expr=lambda x: sql.column("id") == x, condition_args=[arg], cmd=cmd
+            ).name
+            for cmd in policy.Command
+        }
+        self.assertEqual(len(names), len(policy.Command))
+        self.assertEqual({len(name) for name in names}, {63})
+
 
 class TestPolicyRenderPolicy(unittest.TestCase):
     def _make(

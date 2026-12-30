@@ -37,6 +37,21 @@ def _policy(
     )
 
 
+def _fixed(
+    using: typing.Any, check: typing.Any = None, **kw: typing.Any
+) -> policy.Policy:
+    """A policy of expressions that do not depend on the context."""
+    return policy.Policy.from_sqla(
+        expr=lambda: using,
+        condition_args=[],
+        cmd=kw.pop("cmd", policy.Command.all),
+        name="Items owner",
+        check_expr=None if check is None else lambda: check,
+        allow_bypass_rls=False,
+        **kw,
+    )
+
+
 def _base(
     *policies: typing.Any,
     columns: typing.Sequence[str] = ("owner_id",),
@@ -175,6 +190,35 @@ class TestChangedPolicies(unittest.TestCase):
         self._execute('ALTER POLICY "Items owner" ON items USING (true)')
         self.assertEqual(self._ops(Base), self._REPLACED)
 
+    def test_policies_without_using(self) -> None:
+        # Postgres reads no USING as false if permissive, true if restrictive.
+        owner = sql.column("owner_id") > 0
+        for policy_type, using in (
+            (policy.PolicyType.permissive, sql.false()),
+            (policy.PolicyType.restrictive, sql.true()),
+        ):
+            for cmd in (policy.Command.all, policy.Command.update):
+                with self.subTest(policy_type=policy_type, cmd=cmd):
+                    self._create(_base())
+                    self._execute(
+                        f'CREATE POLICY "Items owner" ON items AS {policy_type.value} '
+                        f"FOR {cmd.value} WITH CHECK (owner_id > 0)"
+                    )
+                    changed = _base(_fixed(owner, cmd=cmd, policy_type=policy_type))
+                    self.assertEqual(self._ops(changed), self._REPLACED)
+                    same = _fixed(using, owner, cmd=cmd, policy_type=policy_type)
+                    self.assertEqual(self._ops(_base(same)), [])
+                    # The downgrade restores what the policy did.
+                    script = self._script(changed)
+                    assert script.upgrade_ops is not None
+                    assert script.downgrade_ops is not None
+                    self._apply(script.upgrade_ops)
+                    self._apply(script.downgrade_ops)
+                    [stored] = self._stored()
+                    self.assertEqual(
+                        stored[-2:], (str(using.compile()), "(owner_id > 0)")
+                    )
+
     def test_replacing_applies_and_reverts(self) -> None:
         self._create(_base(_policy()))
         before = self._stored()
@@ -206,6 +250,33 @@ class TestChangedPolicies(unittest.TestCase):
     def test_policy_using_a_column_whose_type_changes(self) -> None:
         self._create(_base(_policy(column="id"), column_type=sqlalchemy.Text))
         self.assertEqual(self._ops(_base(_policy())), self._REPLACED)
+
+    def test_policy_using_a_literal_of_the_new_type(self) -> None:
+        # The database still has the old type, which cannot hold the literal.
+        for old, literal in (
+            (sqlalchemy.Integer, "open"),
+            (sqlalchemy.Integer, "3000000000"),
+            (sqlalchemy.Date, "open"),
+            (sqlalchemy.Date, "2020-13-45"),
+            (sqlalchemy.Enum("open", name="status"), "closed"),
+        ):
+            with self.subTest(old=old, literal=literal):
+                self._create(_base(_policy(column="id"), column_type=old))
+                changed = _fixed(sql.column("owner_id") == literal)
+                self.assertEqual(
+                    self._ops(_base(changed, column_type=sqlalchemy.Text)),
+                    self._REPLACED,
+                )
+
+    def test_policy_casting_a_column_whose_type_changes(self) -> None:
+        self._create(_base(_policy(column="id")))
+        changed = _fixed(
+            sql.cast(sql.column("owner_id"), sqlalchemy.Uuid)
+            == sql.func.gen_random_uuid()
+        )
+        self.assertEqual(
+            self._ops(_base(changed, column_type=sqlalchemy.Text)), self._REPLACED
+        )
 
     def test_other_errors_are_raised(self) -> None:
         # Without the privileges to compare, nothing is known to have changed.

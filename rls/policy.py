@@ -556,6 +556,17 @@ def _stored_name(name: str) -> str:
     return name.encode("utf-8")[:_MAX_IDENTIFIER_BYTES].decode("utf-8", "ignore")
 
 
+def _generated_name(parts: abc.Iterable[str], cmd: Command) -> str:
+    """Return the name of a policy that was not given one.  Long names are
+    shortened before the command, which often is all that tells the policies
+    of a table apart."""
+    suffix = f"_{cmd.value.lower()}"
+    prefix = "_".join(parts).lower().encode()
+    return (
+        prefix[: _MAX_IDENTIFIER_BYTES - len(suffix)].decode(errors="ignore") + suffix
+    )
+
+
 class Policy(pydantic.BaseModel):
     """A single row-level security policy attached to a database table.
 
@@ -626,8 +637,7 @@ class Policy(pydantic.BaseModel):
         if name is None:
             name_parts: list[str] = [policy_type.value]
             name_parts.extend(arg.comparator_name for arg in condition_args)
-            name_parts.append(cmd.value)
-            name = "_".join(name_parts).lower()
+            name = _generated_name(name_parts, cmd)
         return cls(
             expr=compiled_expr,
             cmd=cmd,
@@ -918,8 +928,8 @@ def check_unique_policy_names(
 ) -> None:
     """Raise ``ValueError`` if two policies on a table share a name.
 
-    Postgres rejects that.  Relationship and path policies have no name until they are resolved, so
-    unresolved ones are skipped.
+    Postgres rejects that.  Relationship and path policies have no name until
+    they are resolved, so unresolved ones are skipped.
     """
     seen: set[str] = set()
     duplicates: set[str] = set()
@@ -1274,13 +1284,13 @@ class _RelationshipClause(DeferredPolicy):
             )
             return sql.and_(source_visible, target_visible())
 
-        base_name = f"link_{source_table.name}_{self.relationship}"
+        name_parts = ["link", source_table.name, self.relationship]
         link_policies = [
             Policy.from_sqla(
                 expr=expr,
                 condition_args=[],
                 cmd=cmd,
-                name=f"{base_name}_{cmd.value}".lower(),
+                name=_generated_name(name_parts, cmd),
                 allow_bypass_rls=self.allow_bypass_rls,
                 roles=self.roles,
             )
