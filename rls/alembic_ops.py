@@ -14,6 +14,30 @@ from . import policy
 SUPPRESS_ALEMBIC_GENERATION_ENV_VAR = "RLS_SUPPRESS_ALEMBIC_GENERATION"
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 
+# The policy autogenerate creates, and rolls back, to see how Postgres stores
+# a declared one.
+_COMPARISON_POLICY_NAME = "rls_autogenerate_comparison"
+
+# Errors of a policy that uses a table, column, function, type, enum value or
+# schema that does not exist (yet), or whose type is different: Postgres reads
+# a literal as the type of the column it is compared to.
+_MISSING_OBJECT_SQLSTATES = frozenset(
+    {
+        "22003",  # numeric_value_out_of_range
+        "22007",  # invalid_datetime_format
+        "22008",  # datetime_field_overflow
+        "22P02",  # invalid_text_representation
+        "3F000",  # invalid_schema_name
+        "42P01",  # undefined_table
+        "42703",  # undefined_column
+        "42704",  # undefined_object
+        "42804",  # datatype_mismatch
+        "42809",  # wrong_object_type
+        "42846",  # cannot_coerce
+        "42883",  # undefined_function
+    }
+)
+
 
 def alembic_generation_suppressed() -> bool:
     """Return whether RLS alembic autogenerate is disabled by the environment.
@@ -649,22 +673,28 @@ def check_rls_policies(
     for row in result:
         policy_data = dict(zip(columns, row))
         cmd = policy.Command(policy_data["cmd"])
+        policy_type = policy.PolicyType(policy_data["permissive"])
         qual = policy_data["qual"]
         with_check = policy_data["with_check"]
+        # Postgres ignores a policy where it lacks the expression that applies:
+        # a permissive one then allows no rows, a restrictive one all of them.
+        missing = "false" if policy_type == policy.PolicyType.permissive else "true"
+        if cmd == policy.Command.insert:
+            expr = with_check or missing
+        else:
+            expr = qual or missing
         # INSERT policies only have a WITH CHECK expression; other policies
         # only have a separate one if it differs from USING.
         separate_check = (
             with_check
-            if cmd in (policy.Command.all, policy.Command.update)
-            and qual is not None
-            and with_check != qual
+            if cmd in (policy.Command.all, policy.Command.update) and with_check != expr
             else None
         )
         p = policy.Policy(
             name=policy_data["policyname"],
             cmd=cmd,
-            expr=qual or with_check or "",
-            policy_type=policy.PolicyType(policy_data["permissive"]),
+            expr=expr,
+            policy_type=policy_type,
             check_expr=separate_check,
             roles=_roles_from_db(policy_data["roles"]),
         )
@@ -821,21 +851,25 @@ def compare_table_level(
             )
         )
 
-    # STEP 5. Compare policies by name. Policy names embed a hash of the
-    # policy definition, so any change to a policy produces a new name.
-    # Postgres rewrites stored policy expressions, so comparing expression
-    # strings directly is unreliable.  External policies are managed
-    # elsewhere, so they are never created, but are kept if they exist.
-    db_policy_names = {p.name for p in rls_policies_db}
+    # STEP 5. Compare policies by name, and those with the same name as
+    # Postgres stores them.  External policies are managed elsewhere, so they
+    # are never created, but are kept if they exist.
+    db_policies = {p.name: p for p in rls_policies_db}
     all_metadata_policy_names: set[str] = set()
+    changed_policy_names: set[str] = set()
     create_ops: list[CreatePolicyOp] = []
     for policy_meta in rls_policies_meta:
         all_metadata_policy_names.add(policy_meta.name)
         if isinstance(policy_meta, policy.ExternalPolicy):
             continue
-        if policy_meta.name in db_policy_names:
-            continue
-        # Policy exists in metadata but not in the database, so create it
+        policy_in_db = db_policies.get(policy_meta.name)
+        if policy_in_db is not None:
+            if _is_stored_as(
+                connection, schemaname, tablename, policy_meta, policy_in_db
+            ):
+                continue
+            changed_policy_names.add(policy_meta.name)
+        # The policy is not in the database, or not as declared, so create it.
         create_ops.append(
             CreatePolicyOp(
                 table_name=tablename,
@@ -852,9 +886,61 @@ def compare_table_level(
     # Step 6. Drop policies in the database that are not in the metadata
     # (including outdated versions of changed policies) before creating new ones.
     for policy_db in rls_policies_db:
-        if policy_db.name not in all_metadata_policy_names:
+        if (
+            policy_db.name not in all_metadata_policy_names
+            or policy_db.name in changed_policy_names
+        ):
             modify_ops.ops.append(_drop_policy_op(tablename, schemaname, policy_db))
     modify_ops.ops.extend(create_ops)
+
+
+def _definition(p: policy.Policy) -> tuple[typing.Any, ...]:
+    """What to compare of two policies read from the database."""
+    roles = sorted(p.roles) if p.roles is not None else None
+    return (p.cmd, p.policy_type, p.expr, p.check_expr, roles)
+
+
+def _is_stored_as(
+    connection: sa.Connection,
+    schemaname: str | None,
+    tablename: str,
+    declared: policy.Policy,
+    stored: policy.Policy,
+) -> bool:
+    """Whether creating ``declared`` would store what ``stored`` holds.
+
+    Postgres rewrites expressions when it stores them, so ``declared`` is
+    created under a temporary name to read back how it is stored.  The
+    savepoint is always rolled back, which also releases the table's lock.
+    """
+    temporary = declared.model_copy(update={"name": _COMPARISON_POLICY_NAME})
+    savepoint = connection.begin_nested()
+    try:
+        connection.execute(temporary.render_policy(tablename, schemaname=schemaname))
+        (created,) = (
+            p
+            for p in check_rls_policies(connection, schemaname, tablename)
+            if p.name == _COMPARISON_POLICY_NAME
+        )
+    except sa.exc.DBAPIError as e:
+        if _is_missing_object_error(e):
+            # The policy uses something this migration is yet to create or
+            # change, which the stored policy therefore cannot use.
+            return False
+        raise
+    finally:
+        savepoint.rollback()
+    return _definition(created) == _definition(stored)
+
+
+def _is_missing_object_error(error: sa.exc.DBAPIError) -> bool:
+    """Whether Postgres rejected a statement because of the names or types
+    it uses, rather than e.g. for lack of privileges."""
+    # psycopg and asyncpg call it sqlstate, psycopg2 pgcode.
+    sqlstate = getattr(error.orig, "sqlstate", None) or getattr(
+        error.orig, "pgcode", None
+    )
+    return sqlstate in _MISSING_OBJECT_SQLSTATES
 
 
 def _drop_policy_op(

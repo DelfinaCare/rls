@@ -622,10 +622,7 @@ class TestFromRow(unittest.TestCase):
             ]
         )
         names = [p.name for p in policy.resolved_policies(Base.metadata)["books"]]
-        self.assertTrue(names[0].startswith("admin_"), names)
-        self.assertTrue(
-            names[1].startswith("permissive_author_where_owner_id_all_"), names
-        )
+        self.assertEqual(names, ["admin", "permissive_author_where_owner_id_all"])
 
 
 class TestConditions(unittest.TestCase):
@@ -654,6 +651,7 @@ class TestConditions(unittest.TestCase):
             "owner",
             "id",
             condition_arg=test_paths._OWNER,
+            name="published",
         )
         exprs, _ = test_paths._resolve(test_paths._library([p, test_paths._BOOK_PATH]))
         self.assertEqual(exprs["books"][0], f"books.published AND {exprs['books'][1]}")
@@ -666,6 +664,7 @@ class TestConditions(unittest.TestCase):
             "owner",
             "id",
             condition_arg=test_paths._OWNER,
+            name="typed",
         )
         Base = test_paths._library([typed, test_paths._BOOK_PATH])
         exprs, _ = test_paths._resolve(Base)
@@ -764,6 +763,7 @@ class TestConditions(unittest.TestCase):
             "owner",
             "id",
             condition_arg=test_paths._OWNER,
+            name="editor",
         )
         Base = test_paths._library(
             [policy.Policy.delegated_access("author", via=editor)],

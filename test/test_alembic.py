@@ -90,7 +90,12 @@ class TestAlembicOperations(unittest.TestCase):
 
             for expected in expectations.EXPECTED_POLICIES:
                 matched_policy = next(
-                    (p for p in policies if p["policyname"] == expected["policyname"]),
+                    (
+                        p
+                        for p in policies
+                        if (p["tablename"], p["policyname"])
+                        == (expected["tablename"], expected["policyname"])
+                    ),
                     None,
                 )
 
@@ -182,7 +187,7 @@ class TestAlembicOperations(unittest.TestCase):
             name="renamed_policy",
         )
         new_policy_name = new_policy.name
-        self.assertTrue(new_policy_name.startswith("renamed_policy_"))
+        self.assertEqual(new_policy_name, "renamed_policy")
 
         old_policies = models.Item.__rls_policies__
         try:
@@ -204,37 +209,6 @@ class TestAlembicOperations(unittest.TestCase):
         names = self._policy_names("items")
         self.assertIn(old_policy_name, names)
         self.assertNotIn(new_policy_name, names)
-
-    def test_migrates_policies_from_legacy_names(self):
-        """Policies named with the pre-hash scheme are replaced by hashed names."""
-        self._autogenerate_and_upgrade("ensure policies exist")
-        expected_names = {
-            p["policyname"]
-            for p in expectations.EXPECTED_POLICIES
-            if p["tablename"] == "users"
-        }
-        self.assertEqual(self._policy_names("users"), expected_names)
-
-        # Simulate a database created before policy names carried a hash.
-        legacy_names = set()
-        with self.admin_engine.begin() as conn:
-            for ix, name in enumerate(sorted(expected_names)):
-                legacy_name = f"users_equal_to_accountid_policy_all_policy_{ix}"
-                legacy_names.add(legacy_name)
-                conn.execute(
-                    sqlalchemy.text(
-                        f"ALTER POLICY {name} ON users RENAME TO {legacy_name}"
-                    )
-                )
-        self.assertEqual(self._policy_names("users"), legacy_names)
-
-        dropped, created = self._pending_policy_ops()
-        self.assertEqual(set(dropped), legacy_names)
-        self.assertEqual(set(created), expected_names)
-
-        self._autogenerate_and_upgrade("migrate legacy policy names")
-        self.assertEqual(self._policy_names("users"), expected_names)
-        self.assertEqual(self._pending_policy_ops(), ([], []))
 
     def _rls_flags(self, tablename: str, schemaname: str = "public") -> tuple:
         with self.admin_engine.connect() as conn:

@@ -356,7 +356,7 @@ class TestStrategy(unittest.TestCase):
     def test_default_names(self) -> None:
         Base = _library([_BOOK_PATH])
         names = [p.name for p in policy.resolved_policies(Base.metadata)["books"]]
-        self.assertTrue(names[0].startswith("permissive_author_owner_id_owner_id_all_"))
+        self.assertEqual(names, ["permissive_author_owner_id_owner_id_all"])
 
     def test_gaia_shape(self) -> None:
         """The provider's patients: one join of the two association tables,
@@ -1747,9 +1747,7 @@ class TestJoin(unittest.TestCase):
             condition_arg=_OWNER,
             strategy="inline",
         ).resolve(sqlalchemy.inspect(book))
-        self.assertTrue(
-            resolved.name.startswith("permissive_authors_owner_id_owner_id_all_")
-        )
+        self.assertEqual(resolved.name, "permissive_authors_owner_id_owner_id_all")
 
     def test_unknown_column_raises(self) -> None:
         for local, remote, table in (

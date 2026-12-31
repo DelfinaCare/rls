@@ -137,7 +137,7 @@ Policies declared on an unmapped mixin apply to every model using the mixin.
 - `expr`: a lambda returning a SQLAlchemy boolean expression (see [Expressions](#expressions))
 - `condition_args`: the `ConditionArg`s passed to `expr`
 - `cmd`: the `Command` the policy applies to (one policy per command)
-- `name`: optional name prefix; defaults to `<policy_type>_<comparator names>_<cmd>`
+- `name`: optional name; defaults to `<policy_type>_<comparator names>_<cmd>`
 - `policy_type`: `PolicyType.permissive` (default) or `PolicyType.restrictive`
 - `allow_bypass_rls`: whether the policy can be bypassed with `bypass_rls()` (default `True`)
 - `check_expr`: optional separate `WITH CHECK` expression for `update` and `all` policies, called with the same `condition_args` as `expr`. `expr` is the `USING` expression, which selects the existing rows the policy applies to, while `check_expr` validates the new rows written. Without it, new rows are checked with `expr`. Passing it for other commands raises `ValueError`.
@@ -153,7 +153,7 @@ Policy.from_sqla(
 )
 ```
 
-The final policy name always ends with a short hash of the policy definition (type, command, expressions and roles), so changing a policy changes its name (see the [alembic docs](./alembic.md)). Two identical policies with the same name on one table would get the same name, so registering a table whose policies share a name raises `ValueError`; give one of them a different `name` or remove the duplicate.
+The policy is created under the `name` you give it, including its case, truncated to 63 bytes as Postgres does. Two policies on a table cannot share a name, so registering a table whose policies do raises `ValueError`; policies that get the same default name need a `name` of their own.
 
 #### Policy.from_column, Policy.from_row and Policy.delegated_access
 
@@ -440,7 +440,10 @@ book_tags = Table(
 def bypass_only(cmd):
     # Nobody passes the expression, so only bypass_rls() sessions do.
     return Policy.from_sqla(
-        expr=lambda: false(), condition_args=[], cmd=cmd, name="bypass_only"
+        expr=lambda: false(),
+        condition_args=[],
+        cmd=cmd,
+        name=f"bypass_only_{cmd.value.lower()}",
     )
 
 
@@ -634,8 +637,6 @@ Two details of this keep policies cheap as their number grows (see the [load tes
 - The `bypass_rls` check comes first. Postgres stops at the first true argument of an `OR`, so a `bypass_rls()` session does not evaluate the rest of the policy, including any subquery in it (such as the `EXISTS` of a [path policy](#policyfrom_column-policyfrom_row-and-policydelegated_access)).
 
 Array settings are additionally cast (`CAST((SELECT ...) AS INTEGER[])`), so that `column == any_(x)` compares with the array's elements.
-
-**Upgrading**: versions before this rendered `<expression> OR <bypass_rls>` with bare `current_setting` calls. Because a policy's name contains a hash of its expression, the first Alembic autogenerate after upgrading drops and recreates every generated policy under a new name. The policies allow the same rows; apply the migration in one transaction (Alembic's default on Postgres) so that no table is left without policies in between.
 
 #### Alembic
 

@@ -266,10 +266,6 @@ class TestPolicyFromSqla(unittest.TestCase):
         p = self._make(policy_type=policy.PolicyType.restrictive)
         self.assertEqual(p.policy_type, policy.PolicyType.restrictive)
 
-    def test_name_is_lowercase(self):
-        p = self._make()
-        self.assertEqual(p.name, p.name.lower())
-
     def test_name_auto_generated(self):
         p = self._make()
         self.assertIsNotNone(p.name)
@@ -277,11 +273,11 @@ class TestPolicyFromSqla(unittest.TestCase):
 
     def test_auto_generated_name_format(self):
         p = self._make()
-        self.assertRegex(p.name, r"^permissive_account_id_select_[0-9a-z]{8}$")
+        self.assertEqual(p.name, "permissive_account_id_select")
 
-    def test_explicit_name_used_as_prefix(self):
-        p = self._make(name="My_Policy")
-        self.assertRegex(p.name, r"^my_policy_[0-9a-z]{8}$")
+    def test_explicit_name_used_as_is(self):
+        p = self._make(name="My Policy")
+        self.assertEqual(p.name, "My Policy")
 
     def test_bypass_rls_in_expr_by_default(self):
         p = self._make()
@@ -291,66 +287,26 @@ class TestPolicyFromSqla(unittest.TestCase):
         p = self._make(allow_bypass_rls=False)
         self.assertNotIn("bypass_rls", p.expr)
 
-    def test_same_exprs_produce_same_name(self):
-        p1 = self._make()
-        p2 = self._make()
+    def test_name_does_not_depend_on_the_definition(self):
+        p1 = self._make(name="p")
+        p2 = self._make(name="p", expr=lambda x: sql.column("id") > x)
         self.assertEqual(p1.name, p2.name)
 
-    def test_different_exprs_produce_different_names(self):
-        p1 = self._make(expr=lambda x: sql.column("id") == x)
-        p2 = self._make(expr=lambda x: sql.column("id") > x)
-        self.assertNotEqual(p1.name, p2.name)
+    def test_long_names_are_truncated_like_postgres_does(self):
+        self.assertEqual(self._make(name="x" * 100).name, "x" * 63)
+        # Not in the middle of a character.
+        self.assertEqual(self._make(name="é" * 40).name, "é" * 31)
 
-    def test_name_changes_when_bypass_changes(self):
-        p1 = self._make()
-        p2 = self._make(allow_bypass_rls=False)
-        self.assertNotEqual(p1.name, p2.name)
-
-    def test_name_changes_when_cmd_changes_with_explicit_name(self):
-        p1 = self._make(name="p", cmd=policy.Command.select)
-        p2 = self._make(name="p", cmd=policy.Command.update)
-        self.assertNotEqual(p1.name, p2.name)
-
-    def test_name_changes_when_policy_type_changes_with_explicit_name(self):
-        p1 = self._make(name="p")
-        p2 = self._make(name="p", policy_type=policy.PolicyType.restrictive)
-        self.assertNotEqual(p1.name, p2.name)
-
-    def test_name_changes_when_expr_changes_with_explicit_name(self):
-        p1 = self._make(name="p", expr=lambda x: sql.column("id") == x)
-        p2 = self._make(name="p", expr=lambda x: sql.column("id") > x)
-        self.assertNotEqual(p1.name, p2.name)
-
-    def test_long_name_fits_postgres_identifier_limit(self):
-        p = self._make(name="x" * 100)
-        self.assertLessEqual(len(p.name.encode("utf-8")), 63)
-        self.assertRegex(p.name, r"_[0-9a-z]{8}$")
-
-
-class TestHashedPolicyName(unittest.TestCase):
-    def _name(self, **kwargs):
-        args = {
-            "base_name": "p",
-            "policy_type": policy.PolicyType.permissive,
-            "cmd": policy.Command.select,
-            "expr": "true",
+    def test_long_default_names_keep_the_command(self):
+        arg = policy.ConditionArg(comparator_name="a" * 60, type=sqlalchemy.Integer)
+        names = {
+            policy.Policy.from_sqla(
+                expr=lambda x: sql.column("id") == x, condition_args=[arg], cmd=cmd
+            ).name
+            for cmd in policy.Command
         }
-        args.update(kwargs)
-        return policy._hashed_policy_name(**args)
-
-    def test_stable_for_same_content(self):
-        self.assertEqual(self._name(), self._name())
-
-    def test_changes_with_expr(self):
-        self.assertNotEqual(self._name(), self._name(expr="false"))
-
-    def test_changes_with_cmd(self):
-        self.assertNotEqual(self._name(), self._name(cmd=policy.Command.update))
-
-    def test_changes_with_policy_type(self):
-        self.assertNotEqual(
-            self._name(), self._name(policy_type=policy.PolicyType.restrictive)
-        )
+        self.assertEqual(len(names), len(policy.Command))
+        self.assertEqual({len(name) for name in names}, {63})
 
 
 class TestPolicyRenderPolicy(unittest.TestCase):
@@ -517,26 +473,6 @@ class TestPolicyCheckExprAndRoles(unittest.TestCase):
         )
         assert p.check_expr is not None
         self.assertNotIn("bypass_rls", p.check_expr)
-
-    def test_check_expr_and_roles_change_name(self):
-        base = _from_sqla()
-        with_check = _from_sqla(check_expr=lambda x: sql.column("owner_id") == x)
-        with_roles = _from_sqla(roles=["app"])
-        other_roles = _from_sqla(roles=["other"])
-        names = {base.name, with_check.name, with_roles.name, other_roles.name}
-        self.assertEqual(len(names), 4)
-        for p in (with_check, with_roles, other_roles):
-            self.assertTrue(p.name.startswith("permissive_account_id_update_"))
-
-    def test_name_unchanged_without_check_expr_or_roles(self):
-        """Policies that do not use the new options keep their names."""
-        expected = policy._hashed_policy_name(
-            "permissive_account_id_update",
-            policy.PolicyType.permissive,
-            policy.Command.update,
-            _from_sqla().expr,
-        )
-        self.assertEqual(_from_sqla().name, expected)
 
     def test_roles_stored_as_tuple(self):
         self.assertEqual(_from_sqla(roles=["a", "b"]).roles, ("a", "b"))
