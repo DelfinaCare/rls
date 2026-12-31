@@ -151,6 +151,9 @@ class _RlsSessionState:
             targets = [new_connection]
         else:
             return
+        # Stays set if applying the settings fails, so that the next statement tries
+        # again instead of running with the previous settings.
+        self._rls_dirty = True
         if targets:
             statement, params = self._pending_rls_statements()
             for connection in targets:

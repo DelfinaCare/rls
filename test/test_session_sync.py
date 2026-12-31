@@ -363,6 +363,28 @@ class SyncRLSTests(unittest.TestCase):
             self.assertEqual(second_rows, [2])
         rls_sess.close()
 
+    def test_failure_to_apply_changed_context_does_not_keep_old_context(self):
+        class Context(pydantic.BaseModel):
+            account_id: int
+            label: str = ""
+
+        context = Context(account_id=1)
+        with session.RlsSession(context=context, bind=self.engine) as sess:
+            self.assertEqual(sess.scalars(_USER_ID_QUERY).all(), [1])
+
+            # psycopg rejects NUL bytes before sending anything, so the transaction is
+            # not aborted and the database still has the settings of account 1. Queries
+            # must keep failing rather than run with those, until the settings of
+            # account 2 can be applied.
+            context.account_id = 2
+            context.label = "\x00"
+            for _ in range(2):
+                with self.assertRaises(sqlalchemy.exc.DataError):
+                    sess.scalars(_USER_ID_QUERY)
+
+            context.label = ""
+            self.assertEqual(sess.scalars(_USER_ID_QUERY).all(), [2])
+
     def test_immutable_context_only_sets_rls_setting_once_per_transaction(self):
         """An immutable context avoids redundant RLS setting re-application."""
         context = models.ImmutableEqGuardRlsContext(account_id=1)
