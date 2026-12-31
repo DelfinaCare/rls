@@ -462,7 +462,7 @@ register.table_policies(
 
 `table_policies(table, policies, rls_mode=...)` must be called after `register.base_wrapper(Base)` and accepts `Policy` and `ExternalPolicy` objects. `Policy.from_sqla` compiles its expression right away, so a policy that refers to a model (like `Tag` above) has to be declared after it.
 
-Having policies on the association table is necessary, not sufficient: what they allow is up to you. Be careful with write policies that only look at one side of the link, such as "a session may insert links to tags it can see" or "a session may add itself as a member", since they let a session link itself to any row whose id it knows. Because RLS is forced by default and `bypass_rls()` works by being part of each policy's expression, a command with no policy at all is denied even with `bypass_rls()`, which is why the example declares bypass-only write policies rather than none.
+Having policies on the association table is necessary, not sufficient: what they allow is up to you. Be careful with write policies that only look at one side of the link, such as "a session may insert links to tags it can see" or "a session may add itself as a member", since they let a session link itself to any row whose id it knows. Because RLS is forced by default and `bypass_rls()` works by being part of each policy's expression, a command with no policy at all is denied even with `bypass_rls()`, which is why the example declares [bypass-only](#commands-without-a-policy) write policies rather than none.
 
 **A new row has no links yet.** With a policy whose path starts with a many-to-many or one-to-many relationship, a newly inserted row cannot pass the policy's `INSERT` check, so it can only be inserted with `bypass_rls()`. To let ordinary sessions create rows, add an `INSERT` policy saying who may (permissive policies are combined with `OR`):
 
@@ -636,6 +636,29 @@ Two details of this keep policies cheap as their number grows (see the [load tes
 Array settings are additionally cast (`CAST((SELECT ...) AS INTEGER[])`), so that `column == any_(x)` compares with the array's elements.
 
 **Upgrading**: versions before this rendered `<expression> OR <bypass_rls>` with bare `current_setting` calls. Because a policy's name contains a hash of its expression, the first Alembic autogenerate after upgrading drops and recreates every generated policy under a new name. The policies allow the same rows; apply the migration in one transaction (Alembic's default on Postgres) so that no table is left without policies in between.
+
+##### Commands without a policy
+
+`bypass_rls()` works through the policies you declare, and Postgres denies a command that no permissive policy covers. So on a table with, say, only a `SELECT` policy, a `bypass_rls()` session can read every row, but its `INSERT` fails, and its `UPDATE` and `DELETE` change no rows without raising an error.
+
+To let `bypass_rls()` sessions write to such a table, add a policy whose expression is `false()`. With the `bypass_rls` check added to it, only those sessions pass:
+
+```python
+from sqlalchemy import false
+
+__rls_policies__ = [
+    Policy.from_column("owner_id", condition_arg=account_id, cmd=Command.select),
+    # Only bypass_rls() sessions can write.
+    Policy.from_sqla(
+        expr=lambda: false(),
+        condition_args=[],
+        cmd=Command.all,
+        name="bypass_only",
+    ),
+]
+```
+
+Use a policy per command (`Command.insert`, `Command.update`, `Command.delete`), each with its own `name`, instead of `Command.all` to allow only some of them.
 
 #### Alembic
 
