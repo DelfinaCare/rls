@@ -37,11 +37,10 @@ class _RlsSessionState:
         self._rls_bypass_depth = 0  # Track RLS bypass nesting depth
         self._rls_dirty = True
         self._rls_last_set_context_snapshot: pydantic.BaseModel | None = None
-        # Connections participating in the current root transaction.
+        # Connections participating in the current root transaction.  Each has a
+        # before_cursor_execute listener applying RLS changes to every statement
+        # SQLAlchemy runs on it.
         self._rls_connections: list[sqlalchemy.Connection] = []
-        # Connections handed out by connection() that have a before_execute
-        # listener applying RLS changes to statements run directly on them.
-        self._rls_listened_connections: list[sqlalchemy.Connection] = []
         # Re-entrancy guard: _rls_sync() itself executes statements.
         self._rls_syncing_thread: int | None = None
         # The asyncio task using the session, from its first statement or
@@ -145,6 +144,11 @@ class _RlsSessionState:
         needs_apply = self._rls_needs_apply()
         if new_connection is not None:
             self._rls_connections.append(new_connection)
+            event.listen(
+                new_connection,
+                "before_cursor_execute",
+                self._rls_before_cursor_execute,
+            )
         if needs_apply:
             targets = self._rls_connections
         elif new_connection is not None:
@@ -157,32 +161,36 @@ class _RlsSessionState:
                 connection.execute(statement, params)
         self._rls_dirty = False
 
-    def _rls_before_execute(
+    def _rls_before_cursor_execute(
         self,
         connection: sqlalchemy.Connection,
-        clauseelement: object,
-        multiparams: object,
-        params: object,
-        execution_options: object,
+        cursor: object,
+        statement: str,
+        parameters: object,
+        context: object,
+        executemany: bool,
     ) -> None:
+        # Session events miss some statements, such as bulk_save_objects() and
+        # exec_driver_sql(), but they all get here.
+        if statement.lstrip()[:8].upper() == "ROLLBACK":
+            # The transaction may be aborted, and then Postgres rejects anything
+            # else until this has run.  Rolling back to a savepoint also reverts
+            # the settings applied since.
+            self._rls_dirty = True
+            return
         self._rls_sync()
 
-    def _rls_listen(self, connection: sqlalchemy.Connection) -> None:
-        """Apply RLS changes to statements executed directly on ``connection``."""
-        if connection not in self._rls_listened_connections:
-            event.listen(connection, "before_execute", self._rls_before_execute)
-            self._rls_listened_connections.append(connection)
-
     def _rls_unlisten_all(self) -> None:
-        for connection in self._rls_listened_connections:
-            event.remove(connection, "before_execute", self._rls_before_execute)
-        self._rls_listened_connections = []
+        for connection in self._rls_connections:
+            event.remove(
+                connection, "before_cursor_execute", self._rls_before_cursor_execute
+            )
 
     def _rls_transaction_ended(self, transaction: orm.SessionTransaction) -> None:
         if transaction.parent is None:
             # Transaction-local settings are gone with the transaction.
-            self._rls_connections = []
             self._rls_unlisten_all()
+            self._rls_connections = []
             self._rls_dirty = True
             self._rls_release_task()
         elif transaction.nested:
@@ -400,7 +408,6 @@ class RlsSession(_RlsSessionState, orm.Session):
     def connection(self, *args, **kwargs) -> sqlalchemy.Connection:
         connection = super().connection(*args, **kwargs)
         self._rls_sync()
-        self._rls_listen(connection)
         return connection
 
     def commit(self):

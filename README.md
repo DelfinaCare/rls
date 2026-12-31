@@ -686,7 +686,9 @@ with session.bypass_rls() as session:
     res2 = session.execute(text("SELECT * FROM items")).fetchall()
 ```
 
-The context is applied to everything the session sends to the database: `execute`/`scalar(s)`, `get`, `refresh`, lazy loads, ORM flushes and `session.connection()` (including later changes to the context or `bypass_rls()` state for statements run directly on that connection). `AsyncRlsSession` behaves the same way.
+The context is applied to everything the session sends to the database: `execute`/`scalar(s)`, `get`, `refresh`, lazy loads, ORM flushes, bulk operations such as `bulk_save_objects`, and statements run directly on `session.connection()`, including with `exec_driver_sql` (they follow later changes to the context or `bypass_rls()` state too). `AsyncRlsSession` behaves the same way.
+
+Statements run on a raw driver cursor (`session.connection().connection.cursor()`) are the exception, since SQLAlchemy does not see them: they run with the settings last applied, so for example `bypass_rls()` can still be in effect after its block has ended. Use `exec_driver_sql` instead, or call `session.connection()` again right before using the cursor, which applies any changes.
 
 Context field values are sent to PostgreSQL as text and cast by the policy expression. Supported field types are `str`, `int`, `float`, `bool`, `Decimal`, `UUID`, `datetime`, `date`, `time`, and enums whose values are `str` or `int` (sent by their `.value`, e.g. `"admin"` rather than `"Role.admin"`), as well as `Optional`/`Union` combinations of these. Constrained or aliased forms of these types (e.g. `Annotated[int, ...]`, `pydantic.PositiveInt`, `NewType`, `type` aliases) are also supported, including inside `Optional`. A `None` value matches no rows. Other types (e.g. lists, dicts, `Literal`, nested models, or a field that can only be `None`) raise `TypeError` when the session is created.
 
